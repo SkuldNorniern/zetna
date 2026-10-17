@@ -1,4 +1,5 @@
 mod dense;
+mod hybrid;
 mod kernels;
 mod plan;
 
@@ -10,6 +11,7 @@ use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
 pub use dense::GpuModel;
+pub use hybrid::HybridGpuModel;
 
 #[derive(Debug)]
 pub enum GpuModelError {

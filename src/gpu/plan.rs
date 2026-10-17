@@ -90,13 +90,13 @@ impl Gpu {
         Ok(w.buf)
     }
 
-    fn shader(&mut self, src: &str) -> Result<ShaderHandle, GpuError> {
+    pub fn shader(&mut self, src: &str) -> Result<ShaderHandle, GpuError> {
         let s = self.device.create_shader(ShaderDesc::hip(src))?;
         self.shaders.push(s);
         Ok(s)
     }
 
-    fn pipe(
+    pub fn pipe(
         &mut self,
         shader: ShaderHandle,
         entry: &str,
@@ -111,7 +111,7 @@ impl Gpu {
         Ok(p)
     }
 
-    fn zsl(&mut self, z: &ZslShader, block: u32) -> Result<PipelineHandle, GpuError> {
+    pub fn zsl(&mut self, z: &ZslShader, block: u32) -> Result<PipelineHandle, GpuError> {
         let (shader, entry) = z.create(&*self.device)?;
         self.shaders.push(shader);
         self.pipe(shader, entry, block)
@@ -188,6 +188,7 @@ pub(super) struct Matmul {
 }
 
 pub(super) struct Kernels {
+    pub hip: ShaderHandle,
     mm: HashMap<GgmlType, Matmul>,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
@@ -225,6 +226,7 @@ impl Kernels {
         }
         let wide = head_dim == 256;
         Ok(Self {
+            hip,
             mm,
             attn: gpu.pipe(hip, "attention", 128)?,
             combine: gpu.pipe(hip, "attention_combine", 128)?,
