@@ -5,6 +5,7 @@ use std::time::Duration;
 use zengpu_hal::{
     Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeOp, ComputePipelineDesc,
     DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar, ShaderDesc, ShaderHandle,
+    Submission,
 };
 use zengpu_spirv::ZslShader;
 
@@ -144,6 +145,10 @@ impl Gpu {
     }
 
     pub fn submit(&self, ops: &[Op]) -> Result<(), GpuError> {
+        self.submit_async(ops)?.wait(Duration::MAX)
+    }
+
+    pub fn submit_async(&self, ops: &[Op]) -> Result<Submission, GpuError> {
         let launches: Vec<ComputeOp<'_>> = ops
             .iter()
             .map(|op| match op {
@@ -165,9 +170,7 @@ impl Gpu {
                 Op::Copy(c) => ComputeOp::CopyBuffer(*c),
             })
             .collect();
-        self.device
-            .submit_compute_ops(0, &launches)?
-            .wait(Duration::MAX)
+        self.device.submit_compute_ops(0, &launches)
     }
 }
 

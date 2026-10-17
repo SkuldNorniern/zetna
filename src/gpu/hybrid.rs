@@ -1,7 +1,8 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
-use zengpu_hal::{BufferHandle, GpuDevice, GpuError, PipelineHandle, Scalar};
+use zengpu_hal::{BufferHandle, GpuDevice, GpuError, PipelineHandle, Scalar, Submission};
 
 use super::GpuModelError;
 use super::dense::{AttnShape, CHUNK, MAX_SPLITS, attention};
@@ -217,33 +218,49 @@ impl HybridGpuModel {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
         let h = self.cfg.hidden;
+        let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
+        let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
+            if let Some(s) = sub.take() {
+                s.wait(Duration::MAX)?;
+            }
+            Ok(())
+        };
         for chunk in tokens.chunks(CHUNK) {
             let n = chunk.len();
-            let ids: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
-            self.stages[0]
-                .gpu
-                .device
-                .write_buffer(self.stages[0].s.ids, 0, &ids)?;
+            let pos = self.pos as u32;
             for si in 0..self.stages.len() {
-                if si > 0 {
+                let x = if si == 0 {
+                    None
+                } else {
+                    finish(&mut pending[si - 1])?;
                     let prev = &self.stages[si - 1];
-                    let x = prev
-                        .gpu
-                        .device
-                        .read_buffer(prev.s.x, 0, (n * h * 4) as u64)?;
-                    let st = &self.stages[si];
-                    st.gpu.device.write_buffer(st.s.x, 0, &x)?;
-                }
+                    Some(
+                        prev.gpu
+                            .device
+                            .read_buffer(prev.s.x, 0, (n * h * 4) as u64)?,
+                    )
+                };
+                finish(&mut pending[si])?;
                 let st = &self.stages[si];
+                match x {
+                    Some(x) => st.gpu.device.write_buffer(st.s.x, 0, &x)?,
+                    None => {
+                        let ids: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+                        st.gpu.device.write_buffer(st.s.ids, 0, &ids)?;
+                    }
+                }
                 let mut plan = Plan::new(&st.k, n as u32);
                 plan.dequant = st.dequant;
-                st.plan(&mut plan, &self.cfg, self.pos as u32);
+                st.plan(&mut plan, &self.cfg, pos);
                 if argmax && st.head.is_some() {
                     plan.argmax(st.s.logits, st.s.best, st.s.best_at, self.cfg.vocab as u32);
                 }
-                st.gpu.submit(&plan.ops)?;
+                pending[si] = Some(st.gpu.submit_async(&plan.ops)?);
             }
             self.pos += n;
+        }
+        for sub in &mut pending {
+            finish(sub)?;
         }
         Ok(())
     }
