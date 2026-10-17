@@ -106,6 +106,7 @@ struct Head {
 
 /// Contiguous blocks on one device.
 struct Stage {
+    dequant: Option<BufferHandle>,
     blocks: Vec<Block>,
     embed: Option<Weight>,
     head: Option<Head>,
@@ -235,6 +236,7 @@ impl HybridGpuModel {
                 }
                 let st = &self.stages[si];
                 let mut plan = Plan::new(&st.k, n as u32);
+                plan.dequant = st.dequant;
                 st.plan(&mut plan, &self.cfg, self.pos as u32);
                 if argmax && st.head.is_some() {
                     plan.argmax(st.s.logits, st.s.best, st.s.best_at, self.cfg.vocab as u32);
@@ -349,7 +351,12 @@ impl Stage {
             best_at: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
             logits: gpu.buffer(c.vocab * 4)?,
         };
+        let dequant = match gpu.widest {
+            0 => None,
+            elems => Some(gpu.buffer(elems * 2)?),
+        };
         Ok(Self {
+            dequant,
             blocks,
             embed,
             head,

@@ -229,6 +229,72 @@ __device__ void embed(const unsigned char* w, const unsigned int* ids, float* ou
     for (int l = 0; l < 32; ++l) out[(size_t)row * hidden + c * 32 + l] = v[l];
 }
 
+template <int T>
+__device__ void dequant(const unsigned char* w, _Float16* out, unsigned int rows, unsigned int cols) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int per = cols / 32;
+    if (i >= rows * per) return;
+    unsigned int row = i / per, c = i % per;
+    float v[32];
+    chunk<T>(row_ptr<T>(w, row, cols), c, v);
+    h8* dst = (h8*)(out + (size_t)row * cols + c * 32);
+    for (int q = 0; q < 4; ++q) {
+        h8 h;
+        for (int e = 0; e < 8; ++e) h[e] = (_Float16)v[q * 8 + e];
+        dst[q] = h;
+    }
+}
+
+#if ZETNA_WMMA
+extern "C" __global__ __launch_bounds__(256) void gemm_f16(
+    const _Float16* w, const float* x, float* y, unsigned int n, unsigned int rows,
+    unsigned int cols) {
+    __shared__ _Float16 as[128][40];
+    __shared__ _Float16 bs[128][40];
+    unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    unsigned int wm = wave >> 1, wn = wave & 1;
+    unsigned int m0 = blockIdx.y * 128, o0 = blockIdx.x * 128;
+    unsigned int r = tid >> 1, k0 = (tid & 1) * 16;
+    f8 acc[2][4] = {};
+    for (unsigned int c = 0; c < cols; c += 32) {
+        {
+            const float* src = x + (size_t)(m0 + r) * cols + c + k0;
+            bool live = m0 + r < n;
+            for (int e = 0; e < 16; ++e) as[r][k0 + e] = live ? (_Float16)src[e] : (_Float16)0.f;
+            if (o0 + r < rows) {
+                const h8* wsrc = (const h8*)(w + (size_t)(o0 + r) * cols + c + k0);
+                *(h8*)&bs[r][k0] = wsrc[0];
+                *(h8*)&bs[r][k0 + 8] = wsrc[1];
+            } else {
+                *(h8*)&bs[r][k0] = h8{};
+                *(h8*)&bs[r][k0 + 8] = h8{};
+            }
+        }
+        __syncthreads();
+        for (int kk = 0; kk < 2; ++kk) {
+            h8 a[2], b[4];
+            for (int i = 0; i < 2; ++i)
+                a[i] = *(const h8*)&as[(wm * 2 + i) * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8];
+            for (int j = 0; j < 4; ++j)
+                b[j] = *(const h8*)&bs[(wn * 4 + j) * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8];
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 4; ++j) {
+            unsigned int col = o0 + (wn * 4 + j) * 16 + (lane & 15);
+            if (col >= rows) continue;
+            for (int e = 0; e < 8; ++e) {
+                unsigned int row = m0 + (wm * 2 + i) * 16 + (lane >> 4) * 8 + e;
+                if (row < n) y[(size_t)row * rows + col] = acc[i][j][e];
+            }
+        }
+}
+#endif
+
 #define PICKED_ARGS                                                                               \
     const unsigned char *w0, const unsigned char *w1, const unsigned char *w2, const float *x,    \
         float *y0, float *y1, float *y2, unsigned int r0, unsigned int r1, unsigned int r2
@@ -259,6 +325,10 @@ __device__ void embed(const unsigned char* w, const unsigned int* ids, float* ou
         const unsigned char* w, const unsigned int* ids, float* out, unsigned int n,              \
         unsigned int hidden) {                                                                    \
         embed<T>(w, ids, out, n, hidden);                                                         \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(256) void dequant_##NAME(                            \
+        const unsigned char* w, _Float16* out, unsigned int rows, unsigned int cols) {            \
+        dequant<T>(w, out, rows, cols);                                                           \
     }
 MATMUL_BASE(q8_0, Q8_0)
 #if ZETNA_WMMA

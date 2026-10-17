@@ -169,10 +169,25 @@ mod tests {
                 )
                 .unwrap();
             let yb = gpu.buffer(rows * 4).unwrap();
+            let x3: Vec<u8> = x
+                .iter()
+                .chain(&x)
+                .chain(&x)
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let x3b = gpu.buffer(x3.len()).unwrap();
+            gpu.device.write_buffer(x3b, 0, &x3).unwrap();
+            let y3b = gpu.buffer(3 * rows * 4).unwrap();
+            let scratch = gpu.buffer(rows * cols * 2).unwrap();
             let mut p = Plan::new(&k, 1);
             p.matmul(Weight { buf: wb, ty }, xb, yb, rows as u32, cols as u32);
             gpu.submit(&p.ops).unwrap();
+            let mut p = Plan::new(&k, 3);
+            p.dequant = Some(scratch);
+            p.matmul(Weight { buf: wb, ty }, x3b, y3b, rows as u32, cols as u32);
+            gpu.submit(&p.ops).unwrap();
             let got = gpu.read_f32(yb, rows).unwrap();
+            let got3 = gpu.read_f32(y3b, 3 * rows).unwrap();
             for r in 0..rows {
                 let want: f32 = w[r * cols..(r + 1) * cols]
                     .iter()
@@ -183,6 +198,11 @@ mod tests {
                     (got[r] - want).abs() <= 1e-3 * want.abs().max(1.0),
                     "{name} row {r}: {} vs {want}",
                     got[r]
+                );
+                let wide = got3[2 * rows + r];
+                assert!(
+                    (wide - want).abs() <= 2e-2 * want.abs().max(1.0),
+                    "{name} gemm row {r}: {wide} vs {want}"
                 );
             }
         }
