@@ -1,21 +1,9 @@
 use zengpu_spirv::{ZslShader, zsl};
 
-pub(super) const HIP_DECODE: &str = include_str!("../../kernels/hip/decode.hip");
-
-pub(super) const EMBED_Q8_0: ZslShader = zsl!(
-    push P { n: u32, hidden: u32 }
-    @workgroup_size(256)
-    kernel embed_q8_0(table: device buffer<u32>, scales: device buffer<f16>, ids: device buffer<u32>, out: device mut buffer<f32>, p: P, id: global_id) {
-        let i = id.x
-        if i < p.n * p.hidden {
-            let row = i / p.hidden
-            let col = i - row * p.hidden
-            let b = ids[row] * (p.hidden >> 5) + (col >> 5)
-            let at = b * 34 + 2 + (col & 31)
-            let q = (table[at >> 2] >> ((at & 3) << 3)) & 255
-            out[i] = scales[b * 17] * (f32(q) - 256.0 * f32(q >> 7))
-        }
-    }
+pub(super) const HIP: &str = concat!(
+    include_str!("../../kernels/hip/common.hip"),
+    include_str!("../../kernels/hip/quant.hip"),
+    include_str!("../../kernels/hip/attention.hip"),
 );
 
 pub(super) const RMS_NORM: ZslShader = zsl!(
