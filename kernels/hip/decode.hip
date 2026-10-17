@@ -185,3 +185,68 @@ extern "C" __global__ __launch_bounds__(128) void attention_combine(
         out[((size_t)r * heads + h) * d + i] = a / l;
     }
 }
+
+#if defined(__GFX12__) && (!defined(__AMDGCN_WAVEFRONT_SIZE__) || __AMDGCN_WAVEFRONT_SIZE__ == 32)
+typedef _Float16 h8 __attribute__((ext_vector_type(8)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+
+extern "C" __global__ __launch_bounds__(128) void gemm_q8_0_wmma(
+    const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const float* x,
+    float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1, unsigned int r2,
+    unsigned int n, unsigned int cols) {
+    __shared__ _Float16 as[64][40];
+    __shared__ _Float16 bs[64][40];
+    __shared__ float ds[64];
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 64);
+    unsigned int rows = m.rows;
+    unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    unsigned int wm = wave >> 1, wn = wave & 1;
+    unsigned int m0 = blockIdx.y * 64, o0 = m.block * 64;
+    unsigned int blocks = cols / 32;
+    unsigned int slot = tid >> 1, k0 = (tid & 1) * 16;
+    f8 acc[2][2] = {};
+    for (unsigned int b = 0; b < blocks; ++b) {
+        if (m0 + slot < n) {
+            const float* src = x + (size_t)(m0 + slot) * cols + b * 32 + k0;
+            for (int j = 0; j < 16; ++j) as[slot][k0 + j] = (_Float16)src[j];
+        } else {
+            for (int j = 0; j < 16; ++j) as[slot][k0 + j] = (_Float16)0.f;
+        }
+        if (o0 + slot < rows) {
+            const unsigned char* blk = m.w + ((size_t)(o0 + slot) * blocks + b) * 34;
+            if (k0 == 0) {
+                unsigned short bits = (unsigned short)(blk[0] | (blk[1] << 8));
+                ds[slot] = (float)__builtin_bit_cast(_Float16, bits);
+            }
+            const signed char* q = (const signed char*)(blk + 2);
+            for (int j = 0; j < 16; ++j) bs[slot][k0 + j] = (_Float16)q[k0 + j];
+        } else {
+            if (k0 == 0) ds[slot] = 0.f;
+            for (int j = 0; j < 16; ++j) bs[slot][k0 + j] = (_Float16)0.f;
+        }
+        __syncthreads();
+        for (int i = 0; i < 2; ++i) {
+            h8 a0 = *(const h8*)&as[(wm * 2 + i) * 16 + (lane & 15)][(lane >> 4) * 8];
+            h8 a1 = *(const h8*)&as[(wm * 2 + i) * 16 + (lane & 15)][16 + (lane >> 4) * 8];
+            for (int j = 0; j < 2; ++j) {
+                unsigned int o = (wn * 2 + j) * 16 + (lane & 15);
+                h8 b0 = *(const h8*)&bs[o][(lane >> 4) * 8];
+                h8 b1 = *(const h8*)&bs[o][16 + (lane >> 4) * 8];
+                f8 t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, f8{});
+                t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, t);
+                acc[i][j] += ds[o] * t;
+            }
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) {
+            unsigned int col = o0 + (wn * 2 + j) * 16 + (lane & 15);
+            if (col >= rows) continue;
+            for (int e = 0; e < 8; ++e) {
+                unsigned int r = m0 + (wm * 2 + i) * 16 + (lane >> 4) * 8 + e;
+                if (r < n) m.y[(size_t)r * rows + col] = acc[i][j][e];
+            }
+        }
+}
+#endif
