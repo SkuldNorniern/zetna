@@ -70,7 +70,7 @@ mod tests {
     use super::*;
     use crate::gguf::GgufFile;
     use crate::quant::dequantize;
-    use crate::reference::{CpuModel, log_softmax};
+    use crate::reference::{CpuModel, HybridCpuModel, log_softmax};
 
     #[test]
     fn matches_cpu_reference_on_qwen3() {
@@ -185,6 +185,58 @@ mod tests {
                     got[r]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hybrid_matches_cpu_reference_on_qwen35() {
+        let Some(home) = env::var_os("HOME") else {
+            return;
+        };
+        let path = PathBuf::from(home)
+            .join(".lmstudio/models/lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf");
+        let Ok(inst) = HipInstance::new() else { return };
+        if !path.exists() {
+            return;
+        }
+        let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
+        let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
+        let g = GgufFile::open(&path).unwrap();
+        let mut gpu = HybridGpuModel::load(&[device], &g, 1024).unwrap();
+        let mut cpu = HybridCpuModel::load(&g).unwrap();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
+        let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();
+        let prompt: Vec<u32> = fixture
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .skip(1)
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let prompt = prompt.repeat(8);
+        let close = |a: &[f32], b: &[f32]| {
+            let (a, b) = (log_softmax(a), log_softmax(b));
+            a.iter()
+                .zip(&b)
+                .filter(|(_, b)| **b > -10.0)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max)
+        };
+        let mut want = Vec::new();
+        for &t in &prompt {
+            want = cpu.step(t);
+        }
+        let worst = close(&gpu.forward(&prompt).unwrap(), &want);
+        assert!(worst < 0.05, "prefill logprob off by {worst}");
+        let mut next = prompt[0];
+        for i in 0..4 {
+            let (got, want) = (gpu.forward(&[next]).unwrap(), cpu.step(next));
+            let worst = close(&got, &want);
+            assert!(worst < 0.05, "decode {i}: logprob off by {worst}");
+            next = (0..want.len())
+                .max_by(|&a, &b| want[a].total_cmp(&want[b]))
+                .unwrap() as u32;
         }
     }
 }
