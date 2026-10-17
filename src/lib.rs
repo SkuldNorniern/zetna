@@ -1,5 +1,6 @@
 //! Zetna: LLM inference on ZenGPU.
 
+pub mod chat;
 pub mod gguf;
 #[cfg(feature = "hip")]
 pub mod gpu;
