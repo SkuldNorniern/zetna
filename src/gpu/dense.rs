@@ -7,7 +7,7 @@ use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, Plan, Weight, flat};
 use crate::gguf::GgufFile;
 use crate::model::DenseConfig;
 
-pub(super) const CHUNK: usize = 512;
+pub(super) const CHUNK: usize = 2048;
 pub(super) const MAX_SPLITS: u32 = 64;
 
 struct Block {

@@ -249,29 +249,34 @@ __device__ void dequant(const unsigned char* w, _Float16* out, unsigned int rows
 extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     const _Float16* w, const float* x, float* y, unsigned int n, unsigned int rows,
     unsigned int cols) {
-    __shared__ _Float16 as[128][40];
-    __shared__ _Float16 bs[128][40];
+    __shared__ _Float16 as[128][72];
+    __shared__ _Float16 bs[128][72];
     unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     unsigned int wm = wave >> 1, wn = wave & 1;
     unsigned int m0 = blockIdx.y * 128, o0 = blockIdx.x * 128;
-    unsigned int r = tid >> 1, k0 = (tid & 1) * 16;
+    unsigned int r = tid >> 1, k0 = (tid & 1) * 32;
+    bool a_live = m0 + r < n, b_live = o0 + r < rows;
+    const float4* xa = (const float4*)(x + (size_t)min(m0 + r, n - 1) * cols + k0);
+    const h8* wb = (const h8*)(w + (size_t)min(o0 + r, rows - 1) * cols + k0);
+    float4 ra[8];
+    h8 rb[4];
+    auto load = [&](unsigned int c) {
+        for (int v = 0; v < 8; ++v) ra[v] = a_live ? xa[c / 4 + v] : float4{0.f, 0.f, 0.f, 0.f};
+        for (int v = 0; v < 4; ++v) rb[v] = b_live ? wb[c / 8 + v] : h8{};
+    };
     f8 acc[2][4] = {};
-    for (unsigned int c = 0; c < cols; c += 32) {
-        {
-            const float* src = x + (size_t)(m0 + r) * cols + c + k0;
-            bool live = m0 + r < n;
-            for (int e = 0; e < 16; ++e) as[r][k0 + e] = live ? (_Float16)src[e] : (_Float16)0.f;
-            if (o0 + r < rows) {
-                const h8* wsrc = (const h8*)(w + (size_t)(o0 + r) * cols + c + k0);
-                *(h8*)&bs[r][k0] = wsrc[0];
-                *(h8*)&bs[r][k0 + 8] = wsrc[1];
-            } else {
-                *(h8*)&bs[r][k0] = h8{};
-                *(h8*)&bs[r][k0 + 8] = h8{};
-            }
+    load(0);
+    for (unsigned int c = 0; c < cols; c += 64) {
+        for (int v = 0; v < 4; ++v) {
+            float4 p = ra[2 * v], q = ra[2 * v + 1];
+            h8 h = {(_Float16)p.x, (_Float16)p.y, (_Float16)p.z, (_Float16)p.w,
+                    (_Float16)q.x, (_Float16)q.y, (_Float16)q.z, (_Float16)q.w};
+            *(h8*)&as[r][k0 + v * 8] = h;
         }
+        for (int v = 0; v < 4; ++v) *(h8*)&bs[r][k0 + v * 8] = rb[v];
         __syncthreads();
-        for (int kk = 0; kk < 2; ++kk) {
+        if (c + 64 < cols) load(c + 64);
+        for (int kk = 0; kk < 4; ++kk) {
             h8 a[2], b[4];
             for (int i = 0; i < 2; ++i)
                 a[i] = *(const h8*)&as[(wm * 2 + i) * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8];
