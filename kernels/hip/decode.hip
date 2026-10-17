@@ -41,6 +41,31 @@ extern "C" __global__ __launch_bounds__(256) void gemv_q8_0(
     if (lane == 0) y[row] = sum;
 }
 
+extern "C" __global__ __launch_bounds__(256) void gemv_q8_0_silu(
+    const unsigned char* w, const float* gate, const float* up, float* y, unsigned int rows,
+    unsigned int cols) {
+    unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
+    unsigned int row = blockIdx.x * 8 + g;
+    if (row >= rows) return;
+    unsigned int blocks = cols / 32;
+    const unsigned char* r = w + (size_t)row * blocks * 34;
+    float sum = 0.f;
+    for (unsigned int b = lane; b < blocks; b += 32) {
+        const unsigned char* blk = r + b * 34;
+        unsigned short bits = (unsigned short)(blk[0] | (blk[1] << 8));
+        float d = (float)__builtin_bit_cast(_Float16, bits);
+        const signed char* q = (const signed char*)(blk + 2);
+        float s = 0.f;
+        for (int j = 0; j < 32; ++j) {
+            float gv = gate[b * 32 + j];
+            s += (float)q[j] * (gv / (1.f + __expf(-gv)) * up[b * 32 + j]);
+        }
+        sum += d * s;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (lane == 0) y[row] = sum;
+}
+
 __device__ float block_reduce(float v, float* red, bool max) {
     red[threadIdx.x] = v;
     __syncthreads();

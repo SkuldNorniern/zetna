@@ -44,17 +44,29 @@ pub(super) const RMS_NORM: ZslShader = zsl!(
 );
 
 pub(super) const HEAD_NORM_ROPE: ZslShader = zsl!(
-    push P { d: u32, heads: u32, pos: u32, base: f32, eps: f32 }
+    push P { d: u32, heads: u32, kv_heads: u32, pos: u32, base: f32, eps: f32 }
     @workgroup_size(64)
-    kernel head_norm_rope(x: device mut buffer<f32>, w: device buffer<f32>, p: P) {
+    kernel head_norm_rope(x: device mut buffer<f32>, w: device buffer<f32>, xk: device mut buffer<f32>, wk: device buffer<f32>, p: P) {
         shared t: array<f32, 512>
+        shared nw: array<f32, 512>
         let lx = local_id().x
-        let off = group_id().x * p.d
+        let all = p.heads + p.kv_heads
+        let row = group_id().x / all
+        let slot = group_id().x - row * all
+        let q_off = (row * p.heads + slot) * p.d
+        let k_off = (row * p.kv_heads + slot - p.heads) * p.d
         let s: f32 = 0.0
         for j in 0..(p.d + 63) / 64 {
             let i = lx + j * 64
             if i < p.d {
-                let v = x[off + i]
+                let v: f32 = 0.0
+                if slot < p.heads {
+                    v = x[q_off + i]
+                    nw[i] = w[i]
+                } else {
+                    v = xk[k_off + i]
+                    nw[i] = wk[i]
+                }
                 t[i] = v
                 s = s + v * v
             }
@@ -63,16 +75,22 @@ pub(super) const HEAD_NORM_ROPE: ZslShader = zsl!(
         barrier()
         let inv = 1.0 / sqrt(total / f32(p.d) + p.eps)
         let half = p.d / 2
+        let theta0 = f32(p.pos + row)
         for j in 0..(half + 63) / 64 {
             let i = lx + j * 64
             if i < half {
-                let a = t[i] * inv * w[i]
-                let b = t[i + half] * inv * w[i + half]
-                let theta = f32(p.pos + group_id().x / p.heads) * pow(p.base, -2.0 * f32(i) / f32(p.d))
+                let a = t[i] * inv * nw[i]
+                let b = t[i + half] * inv * nw[i + half]
+                let theta = theta0 * pow(p.base, -2.0 * f32(i) / f32(p.d))
                 let c = cos(theta)
                 let sn = sin(theta)
-                x[off + i] = a * c - b * sn
-                x[off + i + half] = a * sn + b * c
+                if slot < p.heads {
+                    x[q_off + i] = a * c - b * sn
+                    x[q_off + i + half] = a * sn + b * c
+                } else {
+                    xk[k_off + i] = a * c - b * sn
+                    xk[k_off + i + half] = a * sn + b * c
+                }
             }
         }
     }
@@ -152,6 +170,32 @@ pub(super) const ARGMAX: ZslShader = zsl!(
         if lx == 0 {
             best[group_id().x] = sv[0]
             at[group_id().x] = u32(si[0])
+        }
+    }
+);
+
+pub(super) const ADD_RMS_NORM: ZslShader = zsl!(
+    push P { n: u32, eps: f32 }
+    @workgroup_size(256)
+    kernel add_rms_norm(x: device mut buffer<f32>, y: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, p: P) {
+        let lx = local_id().x
+        let base = group_id().x * p.n
+        let s: f32 = 0.0
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                let v = x[base + i] + y[base + i]
+                x[base + i] = v
+                s = s + v * v
+            }
+        }
+        let total = workgroup_reduce_add(s)
+        let inv = 1.0 / sqrt(total / f32(p.n) + p.eps)
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                out[base + i] = x[base + i] * inv * w[i]
+            }
         }
     }
 );

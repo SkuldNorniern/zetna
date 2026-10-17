@@ -70,6 +70,8 @@ struct Pipelines {
     store_kv: PipelineHandle,
     decode: PipelineHandle,
     argmax: PipelineHandle,
+    add_rms: PipelineHandle,
+    gemv_silu: PipelineHandle,
     shaders: Vec<ShaderHandle>,
 }
 
@@ -189,6 +191,8 @@ impl Pipelines {
             silu: zsl(&kernels::SILU_MUL, 256)?,
             store_kv: zsl(&kernels::STORE_KV, 256)?,
             argmax: zsl(&kernels::ARGMAX, 256)?,
+            add_rms: zsl(&kernels::ADD_RMS_NORM, 256)?,
+            gemv_silu: pipe(hip, "gemv_q8_0_silu", 256)?,
             decode: pipe(
                 hip,
                 if head_dim == 256 {
@@ -439,36 +443,40 @@ impl GpuModel {
             )
         };
         let add = |x, y, count: u32| launch(p.add, &[x, y], vec![Scalar::U32(count)], flat(count));
-        let head = |x, w, heads: usize| {
+        let add_rms = |x, y, w, out| {
             launch(
-                p.head,
-                &[x, w],
-                vec![
-                    Scalar::U32(d),
-                    Scalar::U32(heads as u32),
-                    Scalar::U32(pos),
-                    Scalar::F32(c.rope_base),
-                    Scalar::F32(c.norm_eps),
-                ],
-                [n * heads as u32, 1, 1],
+                p.add_rms,
+                &[x, y, w, out],
+                vec![Scalar::U32(h), Scalar::F32(c.norm_eps)],
+                [n, 1, 1],
             )
         };
-
         let mut ops = vec![launch(
             p.embed,
             &[self.embed, self.embed, s.ids, s.x],
             vec![Scalar::U32(n), Scalar::U32(h)],
             flat(n * h),
         )];
-        for b in &self.blocks {
-            ops.push(rms(s.x, b.attn_norm, s.normed, n));
+        ops.push(rms(s.x, self.blocks[0].attn_norm, s.normed, n));
+        for (li, b) in self.blocks.iter().enumerate() {
             ops.push(matmuls(
                 &[(b.q, s.q, qd), (b.k, s.k, kvd), (b.v, s.v, kvd)],
                 s.normed,
                 h,
             ));
-            ops.push(head(s.q, b.q_norm, c.heads));
-            ops.push(head(s.k, b.k_norm, c.kv_heads));
+            ops.push(launch(
+                p.head,
+                &[s.q, b.q_norm, s.k, b.k_norm],
+                vec![
+                    Scalar::U32(d),
+                    Scalar::U32(c.heads as u32),
+                    Scalar::U32(c.kv_heads as u32),
+                    Scalar::U32(pos),
+                    Scalar::F32(c.rope_base),
+                    Scalar::F32(c.norm_eps),
+                ],
+                [n * (c.heads + c.kv_heads) as u32, 1, 1],
+            ));
             ops.push(launch(
                 p.store_kv,
                 &[s.k, s.v, b.keys, b.values],
@@ -532,21 +540,32 @@ impl GpuModel {
                 ));
             }
             ops.push(matmul(b.o, s.attn, s.tmp, h, qd));
-            ops.push(add(s.x, s.tmp, n * h));
-            ops.push(rms(s.x, b.ffn_norm, s.normed, n));
+            ops.push(add_rms(s.x, s.tmp, b.ffn_norm, s.normed));
             ops.push(matmuls(
                 &[(b.gate, s.gate, ffn), (b.up, s.up, ffn)],
                 s.normed,
                 h,
             ));
-            ops.push(launch(
-                p.silu,
-                &[s.gate, s.up, s.act],
-                vec![Scalar::U32(n * ffn)],
-                flat(n * ffn),
-            ));
-            ops.push(matmul(b.down, s.act, s.tmp, h, ffn));
-            ops.push(add(s.x, s.tmp, n * h));
+            if n == 1 {
+                ops.push(launch(
+                    p.gemv_silu,
+                    &[b.down, s.gate, s.up, s.tmp],
+                    vec![Scalar::U32(h), Scalar::U32(ffn)],
+                    [h.div_ceil(8), 1, 1],
+                ));
+            } else {
+                ops.push(launch(
+                    p.silu,
+                    &[s.gate, s.up, s.act],
+                    vec![Scalar::U32(n * ffn)],
+                    flat(n * ffn),
+                ));
+                ops.push(matmul(b.down, s.act, s.tmp, h, ffn));
+            }
+            match self.blocks.get(li + 1) {
+                Some(next) => ops.push(add_rms(s.x, s.tmp, next.attn_norm, s.normed)),
+                None => ops.push(add(s.x, s.tmp, n * h)),
+            }
         }
         ops.push(Op::Copy(BufferCopyOp {
             src: s.x,
@@ -628,8 +647,20 @@ impl Drop for GpuModel {
         }
         let p = &self.pipes;
         for pipe in [
-            p.gemv, p.gemm.0, p.attn, p.combine, p.embed, p.rms, p.head, p.add, p.silu, p.store_kv,
-            p.decode, p.argmax,
+            p.gemv,
+            p.gemm.0,
+            p.attn,
+            p.combine,
+            p.embed,
+            p.rms,
+            p.head,
+            p.add,
+            p.silu,
+            p.store_kv,
+            p.decode,
+            p.argmax,
+            p.add_rms,
+            p.gemv_silu,
         ] {
             d.destroy_pipeline(pipe);
         }
