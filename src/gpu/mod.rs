@@ -61,6 +61,7 @@ struct Pipelines {
     gemm: (PipelineHandle, u32),
     attn: PipelineHandle,
     combine: PipelineHandle,
+    prefill: Option<PipelineHandle>,
     embed: PipelineHandle,
     rms: PipelineHandle,
     head: PipelineHandle,
@@ -158,7 +159,7 @@ fn upload(
 }
 
 impl Pipelines {
-    fn new(device: &dyn GpuDevice) -> Result<Self, GpuError> {
+    fn new(device: &dyn GpuDevice, head_dim: usize) -> Result<Self, GpuError> {
         let mut shaders = Vec::new();
         let hip = device.create_shader(ShaderDesc::hip(kernels::HIP_DECODE))?;
         shaders.push(hip);
@@ -187,6 +188,11 @@ impl Pipelines {
             },
             attn: pipe(hip, "attention", 128)?,
             combine: pipe(hip, "attention_combine", 128)?,
+            prefill: match head_dim {
+                128 => pipe(hip, "attention_wmma_128", 128).ok(),
+                256 => pipe(hip, "attention_wmma_256", 128).ok(),
+                _ => None,
+            },
             shaders,
         })
     }
@@ -210,7 +216,7 @@ impl GpuModel {
     ) -> Result<Self, GpuModelError> {
         let cfg = DenseConfig::from_gguf(g)?;
         let dev = &*device;
-        let pipes = Pipelines::new(dev)?;
+        let pipes = Pipelines::new(dev, cfg.head_dim)?;
         let q8 = [GgmlType::Q8_0];
         let f32s = [GgmlType::F32];
         let kv_row = cfg.kv_heads * cfg.head_dim * 4;
@@ -423,20 +429,36 @@ impl GpuModel {
                     len: u64::from(n) * row,
                 }));
             }
-            ops.push(launch(
-                p.attn,
-                &[s.q, b.keys, b.values, s.attn, s.part],
-                vec![
-                    Scalar::U32(pos),
-                    Scalar::U32(d),
-                    Scalar::U32(c.heads as u32),
-                    Scalar::U32((c.heads / c.kv_heads) as u32),
-                    Scalar::U32(kvd),
-                    Scalar::U32(split),
-                    Scalar::F32(1.0 / (c.head_dim as f32).sqrt()),
-                ],
-                [c.heads as u32, n, splits],
-            ));
+            if let (true, Some(prefill)) = (n > 1, p.prefill) {
+                ops.push(launch(
+                    prefill,
+                    &[s.q, b.keys, b.values, s.attn],
+                    vec![
+                        Scalar::U32(pos),
+                        Scalar::U32(n),
+                        Scalar::U32(c.heads as u32),
+                        Scalar::U32((c.heads / c.kv_heads) as u32),
+                        Scalar::U32(kvd),
+                        Scalar::F32(1.0 / (c.head_dim as f32).sqrt()),
+                    ],
+                    [c.heads as u32, n.div_ceil(64), 1],
+                ));
+            } else {
+                ops.push(launch(
+                    p.attn,
+                    &[s.q, b.keys, b.values, s.attn, s.part],
+                    vec![
+                        Scalar::U32(pos),
+                        Scalar::U32(d),
+                        Scalar::U32(c.heads as u32),
+                        Scalar::U32((c.heads / c.kv_heads) as u32),
+                        Scalar::U32(kvd),
+                        Scalar::U32(split),
+                        Scalar::F32(1.0 / (c.head_dim as f32).sqrt()),
+                    ],
+                    [c.heads as u32, n, splits],
+                ));
+            }
             if splits > 1 {
                 ops.push(launch(
                     p.combine,
@@ -546,6 +568,9 @@ impl Drop for GpuModel {
         for pipe in [
             p.gemv, p.gemm.0, p.attn, p.combine, p.embed, p.rms, p.head, p.add, p.silu,
         ] {
+            d.destroy_pipeline(pipe);
+        }
+        if let Some(pipe) = p.prefill {
             d.destroy_pipeline(pipe);
         }
         for &sh in &p.shaders {

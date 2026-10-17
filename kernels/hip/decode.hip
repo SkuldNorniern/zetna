@@ -249,4 +249,110 @@ extern "C" __global__ __launch_bounds__(128) void gemm_q8_0_wmma(
             }
         }
 }
+template <int D>
+__device__ void attention_wmma(
+    const float* q, const float* keys, const float* values, float* out, unsigned int pos0,
+    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
+    constexpr int F = D / 16;
+    __shared__ _Float16 ks[32][D + 8];
+    __shared__ _Float16 vt[D][40];
+    __shared__ _Float16 ps[4][16][40];
+    unsigned int h = blockIdx.x, q0 = blockIdx.y * 64, tid = threadIdx.x;
+    unsigned int lane = tid & 31, wave = tid >> 5;
+    unsigned int qrow0 = q0 + wave * 16;
+    unsigned int kv = (h / group) * D;
+    h8 qa[F];
+    {
+        unsigned int r = qrow0 + (lane & 15);
+        for (int f = 0; f < F; ++f) {
+            const float* src = q + ((size_t)r * heads + h) * D + f * 16 + (lane >> 4) * 8;
+            h8 v = {};
+            if (r < n)
+                for (int e = 0; e < 8; ++e) v[e] = (_Float16)(src[e] * scale);
+            qa[f] = v;
+        }
+    }
+    f8 o[F];
+    for (int f = 0; f < F; ++f) o[f] = f8{};
+    float mrow[8], lrow[8];
+    for (int e = 0; e < 8; ++e) {
+        mrow[e] = -__builtin_inff();
+        lrow[e] = 0.f;
+    }
+    unsigned int kend = pos0 + min(q0 + 64, n);
+    for (unsigned int c = 0; c < kend; c += 32) {
+        __syncthreads();
+        for (unsigned int e = tid; e < 32 * D; e += 128) {
+            unsigned int t = e / D, j = e % D;
+            bool valid = c + t < kend;
+            size_t at = (size_t)(c + t) * kv_stride + kv + j;
+            ks[t][j] = valid ? (_Float16)keys[at] : (_Float16)0.f;
+            vt[j][t] = valid ? (_Float16)values[at] : (_Float16)0.f;
+        }
+        __syncthreads();
+        f8 s[2];
+        for (int nf = 0; nf < 2; ++nf) {
+            f8 acc = {};
+            for (int f = 0; f < F; ++f) {
+                h8 b = *(const h8*)&ks[nf * 16 + (lane & 15)][f * 16 + (lane >> 4) * 8];
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[f], b, acc);
+            }
+            s[nf] = acc;
+        }
+        float corr[8];
+        for (int e = 0; e < 8; ++e) {
+            unsigned int rr = (lane >> 4) * 8 + e;
+            unsigned int qpos = pos0 + qrow0 + rr;
+            float rmax = -__builtin_inff();
+            for (int nf = 0; nf < 2; ++nf) {
+                unsigned int t = c + nf * 16 + (lane & 15);
+                if (t > qpos || t >= kend) s[nf][e] = -__builtin_inff();
+                rmax = fmaxf(rmax, s[nf][e]);
+            }
+            for (int off = 8; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor(rmax, off, 16));
+            float mn = fmaxf(mrow[e], rmax);
+            float cr = mrow[e] == -__builtin_inff() ? 0.f : __expf(mrow[e] - mn);
+            float psum = 0.f;
+            for (int nf = 0; nf < 2; ++nf) {
+                float p = s[nf][e] == -__builtin_inff() ? 0.f : __expf(s[nf][e] - mn);
+                ps[wave][rr][nf * 16 + (lane & 15)] = (_Float16)p;
+                psum += p;
+            }
+            for (int off = 8; off > 0; off >>= 1) psum += __shfl_xor(psum, off, 16);
+            lrow[e] = lrow[e] * cr + psum;
+            mrow[e] = mn;
+            corr[e] = cr;
+        }
+        for (int f = 0; f < F; ++f)
+            for (int e = 0; e < 8; ++e) o[f][e] *= corr[e];
+        __syncthreads();
+        h8 pa0 = *(const h8*)&ps[wave][lane & 15][(lane >> 4) * 8];
+        h8 pa1 = *(const h8*)&ps[wave][lane & 15][16 + (lane >> 4) * 8];
+        for (int f = 0; f < F; ++f) {
+            h8 v0 = *(const h8*)&vt[f * 16 + (lane & 15)][(lane >> 4) * 8];
+            h8 v1 = *(const h8*)&vt[f * 16 + (lane & 15)][16 + (lane >> 4) * 8];
+            o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa0, v0, o[f]);
+            o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa1, v1, o[f]);
+        }
+    }
+    for (int e = 0; e < 8; ++e) {
+        unsigned int r = qrow0 + (lane >> 4) * 8 + e;
+        if (r >= n) continue;
+        float inv = 1.f / lrow[e];
+        for (int f = 0; f < F; ++f)
+            out[((size_t)r * heads + h) * D + f * 16 + (lane & 15)] = o[f][e] * inv;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void attention_wmma_128(
+    const float* q, const float* keys, const float* values, float* out, unsigned int pos0,
+    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
+    attention_wmma<128>(q, keys, values, out, pos0, n, heads, group, kv_stride, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128) void attention_wmma_256(
+    const float* q, const float* keys, const float* values, float* out, unsigned int pos0,
+    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
+    attention_wmma<256>(q, keys, values, out, pos0, n, heads, group, kv_stride, scale);
+}
 #endif
