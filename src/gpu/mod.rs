@@ -58,6 +58,7 @@ impl From<GpuError> for GpuModelError {
 
 struct Pipelines {
     gemv: PipelineHandle,
+    gemm: PipelineHandle,
     attn: PipelineHandle,
     embed: PipelineHandle,
     rms: PipelineHandle,
@@ -94,9 +95,12 @@ struct Scratch {
     gate: BufferHandle,
     up: BufferHandle,
     act: BufferHandle,
-    scores: BufferHandle,
+    last: BufferHandle,
+    ids: BufferHandle,
     logits: BufferHandle,
 }
+
+const CHUNK: usize = 512;
 
 pub struct GpuModel {
     device: Arc<dyn GpuDevice>,
@@ -174,7 +178,8 @@ impl Pipelines {
             add: zsl(&kernels::ADD, 256)?,
             silu: zsl(&kernels::SILU_MUL, 256)?,
             gemv: pipe(hip, "gemv_q8_0", 256)?,
-            attn: pipe(hip, "attn_decode", 256)?,
+            gemm: pipe(hip, "gemm_q8_0", 256)?,
+            attn: pipe(hip, "attention", 128)?,
             shaders,
         })
     }
@@ -185,7 +190,7 @@ enum Op {
         pipeline: PipelineHandle,
         buffers: Vec<u32>,
         scalars: Vec<Scalar>,
-        grid: u32,
+        grid: [u32; 3],
     },
     Copy(BufferCopyOp),
 }
@@ -228,7 +233,7 @@ impl GpuModel {
             Some(_) => upload(dev, g, "output.weight", &q8)?,
             None => embed,
         };
-        let f = |n: usize| buffer(dev, n * 4);
+        let f = |n: usize| buffer(dev, n * 4 * CHUNK);
         let s = Scratch {
             x: f(cfg.hidden)?,
             normed: f(cfg.hidden)?,
@@ -240,8 +245,9 @@ impl GpuModel {
             gate: f(cfg.ffn)?,
             up: f(cfg.ffn)?,
             act: f(cfg.ffn)?,
-            scores: f(cfg.heads * ctx)?,
-            logits: f(cfg.vocab)?,
+            last: buffer(dev, cfg.hidden * 4)?,
+            ids: f(1)?,
+            logits: buffer(dev, cfg.vocab * 4)?,
         };
         Ok(Self {
             out_norm: upload(dev, g, "output_norm.weight", &f32s)?,
@@ -262,35 +268,43 @@ impl GpuModel {
     }
 
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, GpuModelError> {
-        if self.pos >= self.ctx {
+        self.forward(&[token])
+    }
+
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
+        if self.pos + tokens.len() > self.ctx {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
-        let ops = self.plan(token);
-        let launches: Vec<ComputeOp<'_>> = ops
-            .iter()
-            .map(|op| match op {
-                Op::Launch {
-                    pipeline,
-                    buffers,
-                    scalars,
-                    grid,
-                } => ComputeOp::Dispatch(DispatchOp {
-                    pipeline: *pipeline,
-                    bindings: Bindings {
+        for chunk in tokens.chunks(CHUNK) {
+            let ids: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            self.device.write_buffer(self.s.ids, 0, &ids)?;
+            let ops = self.plan(chunk.len() as u32);
+            let launches: Vec<ComputeOp<'_>> = ops
+                .iter()
+                .map(|op| match op {
+                    Op::Launch {
+                        pipeline,
                         buffers,
                         scalars,
-                        textures: &[],
-                        images: &[],
-                    },
-                    grid: [*grid, 1, 1],
-                }),
-                Op::Copy(c) => ComputeOp::CopyBuffer(*c),
-            })
-            .collect();
-        self.device
-            .submit_compute_ops(0, &launches)?
-            .wait(Duration::MAX)?;
-        self.pos += 1;
+                        grid,
+                    } => ComputeOp::Dispatch(DispatchOp {
+                        pipeline: *pipeline,
+                        bindings: Bindings {
+                            buffers,
+                            scalars,
+                            textures: &[],
+                            images: &[],
+                        },
+                        grid: *grid,
+                    }),
+                    Op::Copy(c) => ComputeOp::CopyBuffer(*c),
+                })
+                .collect();
+            self.device
+                .submit_compute_ops(0, &launches)?
+                .wait(Duration::MAX)?;
+            self.pos += chunk.len();
+        }
         let bytes = self
             .device
             .read_buffer(self.s.logits, 0, (self.cfg.vocab * 4) as u64)?;
@@ -300,7 +314,7 @@ impl GpuModel {
             .collect())
     }
 
-    fn plan(&self, token: u32) -> Vec<Op> {
+    fn plan(&self, n: u32) -> Vec<Op> {
         let c = &self.cfg;
         let (p, s) = (&self.pipes, &self.s);
         let (h, d) = (c.hidden as u32, c.head_dim as u32);
@@ -310,56 +324,66 @@ impl GpuModel {
         );
         let ffn = c.ffn as u32;
         let pos = self.pos as u32;
-        let ix = |b: BufferHandle| b.index();
         let launch =
-            |pipeline, buffers: &[BufferHandle], scalars: Vec<Scalar>, grid: u32| Op::Launch {
+            |pipeline, buffers: &[BufferHandle], scalars: Vec<Scalar>, grid: [u32; 3]| Op::Launch {
                 pipeline,
-                buffers: buffers.iter().map(|&b| ix(b)).collect(),
+                buffers: buffers.iter().map(|b| b.index()).collect(),
                 scalars,
                 grid,
             };
-        let gemv = |w, x, y, rows: u32, cols: u32| {
-            launch(
-                p.gemv,
-                &[w, x, y],
-                vec![Scalar::U32(rows), Scalar::U32(cols)],
-                rows.div_ceil(8),
-            )
+        let flat = |count: u32| [count.div_ceil(256), 1, 1];
+        let matmul = |w, x, y, rows: u32, cols: u32, n: u32| {
+            if n == 1 {
+                launch(
+                    p.gemv,
+                    &[w, x, y],
+                    vec![Scalar::U32(rows), Scalar::U32(cols)],
+                    [rows.div_ceil(8), 1, 1],
+                )
+            } else {
+                launch(
+                    p.gemm,
+                    &[w, x, y],
+                    vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
+                    [rows.div_ceil(64), n.div_ceil(64), 1],
+                )
+            }
         };
-        let rms = |x, w, out, n: u32| {
+        let rms = |x, w, out, rows: u32| {
             launch(
                 p.rms,
                 &[x, w, out],
-                vec![Scalar::U32(n), Scalar::F32(c.norm_eps)],
-                1,
+                vec![Scalar::U32(h), Scalar::F32(c.norm_eps)],
+                [rows, 1, 1],
             )
         };
-        let add = |x, y, n: u32| launch(p.add, &[x, y], vec![Scalar::U32(n)], n.div_ceil(256));
+        let add = |x, y, count: u32| launch(p.add, &[x, y], vec![Scalar::U32(count)], flat(count));
         let head = |x, w, heads: usize| {
             launch(
                 p.head,
                 &[x, w],
                 vec![
                     Scalar::U32(d),
+                    Scalar::U32(heads as u32),
                     Scalar::U32(pos),
                     Scalar::F32(c.rope_base),
                     Scalar::F32(c.norm_eps),
                 ],
-                heads as u32,
+                [n * heads as u32, 1, 1],
             )
         };
 
         let mut ops = vec![launch(
             p.embed,
-            &[self.embed, self.embed, s.x],
-            vec![Scalar::U32(token), Scalar::U32(h)],
-            h.div_ceil(256),
+            &[self.embed, self.embed, s.ids, s.x],
+            vec![Scalar::U32(n), Scalar::U32(h)],
+            flat(n * h),
         )];
         for b in &self.blocks {
-            ops.push(rms(s.x, b.attn_norm, s.normed, h));
-            ops.push(gemv(b.q, s.normed, s.q, qd, h));
-            ops.push(gemv(b.k, s.normed, s.k, kvd, h));
-            ops.push(gemv(b.v, s.normed, s.v, kvd, h));
+            ops.push(rms(s.x, b.attn_norm, s.normed, n));
+            ops.push(matmul(b.q, s.normed, s.q, qd, h, n));
+            ops.push(matmul(b.k, s.normed, s.k, kvd, h, n));
+            ops.push(matmul(b.v, s.normed, s.v, kvd, h, n));
             ops.push(head(s.q, b.q_norm, c.heads));
             ops.push(head(s.k, b.k_norm, c.kv_heads));
             let row = u64::from(kvd) * 4;
@@ -369,38 +393,52 @@ impl GpuModel {
                     src_offset: 0,
                     dst,
                     dst_offset: u64::from(pos) * row,
-                    len: row,
+                    len: u64::from(n) * row,
                 }));
             }
             ops.push(launch(
                 p.attn,
-                &[s.q, b.keys, b.values, s.attn, s.scores],
+                &[s.q, b.keys, b.values, s.attn],
                 vec![
-                    Scalar::U32(pos + 1),
+                    Scalar::U32(pos),
                     Scalar::U32(d),
+                    Scalar::U32(c.heads as u32),
                     Scalar::U32((c.heads / c.kv_heads) as u32),
                     Scalar::U32(kvd),
-                    Scalar::U32(self.ctx as u32),
                     Scalar::F32(1.0 / (c.head_dim as f32).sqrt()),
                 ],
-                c.heads as u32,
+                [c.heads as u32, n, 1],
             ));
-            ops.push(gemv(b.o, s.attn, s.tmp, h, qd));
-            ops.push(add(s.x, s.tmp, h));
-            ops.push(rms(s.x, b.ffn_norm, s.normed, h));
-            ops.push(gemv(b.gate, s.normed, s.gate, ffn, h));
-            ops.push(gemv(b.up, s.normed, s.up, ffn, h));
+            ops.push(matmul(b.o, s.attn, s.tmp, h, qd, n));
+            ops.push(add(s.x, s.tmp, n * h));
+            ops.push(rms(s.x, b.ffn_norm, s.normed, n));
+            ops.push(matmul(b.gate, s.normed, s.gate, ffn, h, n));
+            ops.push(matmul(b.up, s.normed, s.up, ffn, h, n));
             ops.push(launch(
                 p.silu,
                 &[s.gate, s.up, s.act],
-                vec![Scalar::U32(ffn)],
-                ffn.div_ceil(256),
+                vec![Scalar::U32(n * ffn)],
+                flat(n * ffn),
             ));
-            ops.push(gemv(b.down, s.act, s.tmp, h, ffn));
-            ops.push(add(s.x, s.tmp, h));
+            ops.push(matmul(b.down, s.act, s.tmp, h, ffn, n));
+            ops.push(add(s.x, s.tmp, n * h));
         }
-        ops.push(rms(s.x, self.out_norm, s.normed, h));
-        ops.push(gemv(self.output, s.normed, s.logits, c.vocab as u32, h));
+        ops.push(Op::Copy(BufferCopyOp {
+            src: s.x,
+            src_offset: u64::from((n - 1) * h) * 4,
+            dst: s.last,
+            dst_offset: 0,
+            len: u64::from(h) * 4,
+        }));
+        ops.push(rms(s.last, self.out_norm, s.normed, 1));
+        ops.push(matmul(
+            self.output,
+            s.normed,
+            s.logits,
+            c.vocab as u32,
+            h,
+            1,
+        ));
         ops
     }
 }
@@ -420,7 +458,8 @@ impl Drop for GpuModel {
             s.gate,
             s.up,
             s.act,
-            s.scores,
+            s.last,
+            s.ids,
             s.logits,
             self.embed,
             self.out_norm,
@@ -449,7 +488,9 @@ impl Drop for GpuModel {
             d.destroy_buffer(b);
         }
         let p = &self.pipes;
-        for pipe in [p.gemv, p.attn, p.embed, p.rms, p.head, p.add, p.silu] {
+        for pipe in [
+            p.gemv, p.gemm, p.attn, p.embed, p.rms, p.head, p.add, p.silu,
+        ] {
             d.destroy_pipeline(pipe);
         }
         for &sh in &p.shaders {
@@ -483,7 +524,7 @@ mod tests {
         let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
         let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = GpuModel::load(device, &g, 256).unwrap();
+        let mut gpu = GpuModel::load(device, &g, 1024).unwrap();
         let mut cpu = CpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3-0.6b.txt")).unwrap();
@@ -495,18 +536,30 @@ mod tests {
             .skip(1)
             .map(|t| t.parse().unwrap())
             .collect();
-        for (i, &t) in prompt.iter().enumerate() {
-            let (a, b) = (
-                log_softmax(&gpu.step(t).unwrap()),
-                log_softmax(&cpu.step(t)),
-            );
-            let worst = a
-                .iter()
+        let close = |a: &[f32], b: &[f32]| {
+            let (a, b) = (log_softmax(a), log_softmax(b));
+            a.iter()
                 .zip(&b)
                 .filter(|(_, b)| **b > -10.0)
                 .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
-            assert!(worst < 1e-3, "position {i}: logprob off by {worst}");
+                .fold(0f32, f32::max)
+        };
+        let prompt = prompt.repeat(8);
+        let mut want = Vec::new();
+        for &t in &prompt {
+            want = cpu.step(t);
+        }
+        let got = gpu.forward(&prompt).unwrap();
+        let worst = close(&got, &want);
+        assert!(worst < 1e-3, "prefill logprob off by {worst}");
+        let mut next = prompt[0];
+        for i in 0..4 {
+            let (got, want) = (gpu.step(next).unwrap(), cpu.step(next));
+            let worst = close(&got, &want);
+            assert!(worst < 1e-3, "decode {i}: logprob off by {worst}");
+            next = (0..want.len())
+                .max_by(|&a, &b| want[a].total_cmp(&want[b]))
+                .unwrap() as u32;
         }
     }
 }

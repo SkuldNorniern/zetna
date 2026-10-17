@@ -28,10 +28,7 @@ pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> 
     let mut model = GpuModel::load(device, &g, ctx).map_err(CliError::Model)?;
 
     let start = Instant::now();
-    let mut logits = Vec::new();
-    for &t in &ids {
-        logits = model.step(t).map_err(CliError::Model)?;
-    }
+    let mut logits = model.forward(&ids).map_err(CliError::Model)?;
     let prefill = start.elapsed();
     let start = Instant::now();
     let mut out = io::stdout();
