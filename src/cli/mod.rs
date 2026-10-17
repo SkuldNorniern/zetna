@@ -2,12 +2,18 @@ mod device;
 mod inspect;
 #[cfg(feature = "hip")]
 mod run;
+#[cfg(feature = "hip")]
+mod serve;
 
 use std::{error, fmt};
 
+#[cfg(feature = "hip")]
+use zetna::chat::ChatError;
 use zetna::gguf::GgufError;
 #[cfg(feature = "hip")]
 use zetna::gpu::GpuModelError;
+#[cfg(feature = "hip")]
+use zetna::server::ServerError;
 #[cfg(feature = "hip")]
 use zetna::tokenizer::TokenizerError;
 
@@ -16,7 +22,9 @@ const USAGE: &str = "usage:
   zetna inspect <file.gguf>     show model metadata and tensor sizes
           [--tensors]           also list every tensor
   zetna run <file.gguf> <prompt> greedy generate on gpu
-          [--tokens N]          tokens to generate (default 128)";
+          [--tokens N]          tokens to generate (default 128)
+  zetna serve <file.gguf>       OpenAI-compatible server
+          [--host H] [--port P] [--ctx N]   default 127.0.0.1, 1235, 32768";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -34,6 +42,10 @@ pub enum CliError {
     BadNumber(String),
     #[cfg(feature = "hip")]
     Model(GpuModelError),
+    #[cfg(feature = "hip")]
+    Chat(ChatError),
+    #[cfg(feature = "hip")]
+    Server(ServerError),
 }
 
 impl fmt::Display for CliError {
@@ -53,6 +65,10 @@ impl fmt::Display for CliError {
             CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
             #[cfg(feature = "hip")]
             CliError::Model(e) => write!(f, "{e}"),
+            #[cfg(feature = "hip")]
+            CliError::Chat(e) => write!(f, "{e}"),
+            #[cfg(feature = "hip")]
+            CliError::Server(e) => write!(f, "{e}"),
         }
     }
 }
@@ -123,6 +139,33 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 return Err(CliError::MissingArgument("GGUF file path and prompt"));
             };
             run::run(path, prompt, tokens)
+        }
+        #[cfg(feature = "hip")]
+        "serve" => {
+            let (mut host, mut port, mut ctx) = ("127.0.0.1".to_string(), 1235u16, 32768usize);
+            let mut path = None;
+            let mut it = rest.iter();
+            while let Some(arg) = it.next() {
+                let mut value =
+                    |name: &'static str| it.next().cloned().ok_or(CliError::MissingArgument(name));
+                match arg.as_str() {
+                    "--host" => host = value("--host value")?,
+                    "--port" => {
+                        let v = value("--port value")?;
+                        port = v.parse().map_err(|_| CliError::BadNumber(v))?;
+                    }
+                    "--ctx" => {
+                        let v = value("--ctx value")?;
+                        ctx = v.parse().map_err(|_| CliError::BadNumber(v))?;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(CliError::UnknownFlag(flag.to_string()));
+                    }
+                    file => path = Some(file.to_string()),
+                }
+            }
+            let path = path.ok_or(CliError::MissingArgument("GGUF file path"))?;
+            serve::run(&path, &format!("{host}:{port}"), ctx)
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");

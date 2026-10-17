@@ -181,6 +181,10 @@ pub struct Reply {
 /// Split generated text into reasoning, visible content and tool calls.
 /// `thinking` is whether the prompt left a `<think>` block open.
 pub fn parse_reply(text: &str, thinking: bool) -> Reply {
+    let (text, thinking) = match text.trim_start().strip_prefix("<think>") {
+        Some(rest) => (rest, true),
+        None => (text, thinking),
+    };
     let (reasoning, rest) = match text.find("</think>") {
         Some(i) => (
             Some(text[..i].trim().to_string()),

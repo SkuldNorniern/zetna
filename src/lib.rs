@@ -10,4 +10,6 @@ pub mod json;
 pub mod model;
 pub mod quant;
 pub mod reference;
+#[cfg(feature = "hip")]
+pub mod server;
 pub mod tokenizer;
