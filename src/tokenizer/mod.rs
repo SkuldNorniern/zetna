@@ -1,0 +1,365 @@
+mod pretokenize;
+mod unicode_tables;
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::{error, fmt};
+
+use crate::gguf::{Array, GgufFile, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Normal,
+    Unknown,
+    Control,
+    UserDefined,
+    Unused,
+    Byte,
+}
+
+impl TokenKind {
+    fn from_gguf(v: i32) -> Self {
+        match v {
+            2 => TokenKind::Unknown,
+            3 => TokenKind::Control,
+            4 => TokenKind::UserDefined,
+            5 => TokenKind::Unused,
+            6 => TokenKind::Byte,
+            _ => TokenKind::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenizerError {
+    MissingKey(&'static str),
+    WrongType(&'static str),
+    UnsupportedModel(String),
+    UnsupportedPreTokenizer(String),
+    TypeCount { tokens: usize, types: usize },
+    BadMerge(usize),
+    DuplicateToken(u32),
+}
+
+impl fmt::Display for TokenizerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenizerError::MissingKey(k) => write!(f, "tokenizer: missing {k}"),
+            TokenizerError::WrongType(k) => write!(f, "tokenizer: {k} has the wrong type"),
+            TokenizerError::UnsupportedModel(m) => write!(f, "tokenizer: unsupported model {m:?}"),
+            TokenizerError::UnsupportedPreTokenizer(p) => {
+                write!(f, "tokenizer: unsupported pre-tokenizer {p:?}")
+            }
+            TokenizerError::TypeCount { tokens, types } => {
+                write!(f, "tokenizer: {tokens} tokens but {types} token types")
+            }
+            TokenizerError::BadMerge(i) => write!(f, "tokenizer: merge {i} is not two tokens"),
+            TokenizerError::DuplicateToken(id) => write!(f, "tokenizer: token {id} is a duplicate"),
+        }
+    }
+}
+
+impl error::Error for TokenizerError {}
+
+const PRE_TOKENIZERS: [&str; 2] = ["qwen2", "qwen35"];
+
+pub struct Tokenizer {
+    pieces: Vec<String>,
+    kinds: Vec<TokenKind>,
+    index: HashMap<String, u32>,
+    merges: HashMap<(u32, u32), (u32, u32)>,
+    byte_token: [Option<u32>; 256],
+    char_byte: HashMap<char, u8>,
+    byte_char: [char; 256],
+    special: Vec<(String, u32, TokenKind)>,
+    pub bos: Option<u32>,
+    pub eos: Option<u32>,
+    pub add_bos: bool,
+}
+
+fn byte_alphabet() -> [char; 256] {
+    let printable = |b: u32| {
+        (0x21..=0x7E).contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b)
+    };
+    let mut map = ['\0'; 256];
+    let mut next = 256u32;
+    for b in 0..256u32 {
+        let c = if printable(b) {
+            b
+        } else {
+            next += 1;
+            next - 1
+        };
+        map[b as usize] = char::from_u32(c).unwrap_or('\u{FFFD}');
+    }
+    map
+}
+
+fn strings<'a>(g: &'a GgufFile, key: &'static str) -> Result<&'a [String], TokenizerError> {
+    match g.get(key) {
+        Some(Value::Array(Array::Str(v))) => Ok(v),
+        Some(_) => Err(TokenizerError::WrongType(key)),
+        None => Err(TokenizerError::MissingKey(key)),
+    }
+}
+
+fn token_id(g: &GgufFile, key: &str) -> Option<u32> {
+    g.get(key)?.as_u64().and_then(|v| u32::try_from(v).ok())
+}
+
+impl Tokenizer {
+    pub fn from_gguf(g: &GgufFile) -> Result<Self, TokenizerError> {
+        let model = g
+            .get("tokenizer.ggml.model")
+            .and_then(Value::as_str)
+            .ok_or(TokenizerError::MissingKey("tokenizer.ggml.model"))?;
+        if model != "gpt2" {
+            return Err(TokenizerError::UnsupportedModel(model.to_string()));
+        }
+        let pre = g
+            .get("tokenizer.ggml.pre")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        if !PRE_TOKENIZERS.contains(&pre) {
+            return Err(TokenizerError::UnsupportedPreTokenizer(pre.to_string()));
+        }
+
+        let pieces = strings(g, "tokenizer.ggml.tokens")?.to_vec();
+        let kinds: Vec<TokenKind> = match g.get("tokenizer.ggml.token_type") {
+            Some(Value::Array(Array::I32(v))) => {
+                v.iter().map(|&t| TokenKind::from_gguf(t)).collect()
+            }
+            Some(_) => return Err(TokenizerError::WrongType("tokenizer.ggml.token_type")),
+            None => vec![TokenKind::Normal; pieces.len()],
+        };
+        if kinds.len() != pieces.len() {
+            return Err(TokenizerError::TypeCount {
+                tokens: pieces.len(),
+                types: kinds.len(),
+            });
+        }
+
+        let mut index = HashMap::with_capacity(pieces.len());
+        for (id, piece) in pieces.iter().enumerate() {
+            if index.insert(piece.clone(), id as u32).is_some() {
+                return Err(TokenizerError::DuplicateToken(id as u32));
+            }
+        }
+
+        let mut merges = HashMap::new();
+        for (rank, merge) in strings(g, "tokenizer.ggml.merges")?.iter().enumerate() {
+            let bad = TokenizerError::BadMerge(rank);
+            let split = merge
+                .char_indices()
+                .skip(1)
+                .find(|&(_, c)| c == ' ')
+                .ok_or(bad.clone())?
+                .0;
+            let (left, right) = (&merge[..split], &merge[split + 1..]);
+            let (Some(&l), Some(&r)) = (index.get(left), index.get(right)) else {
+                return Err(bad);
+            };
+            if let Some(&merged) = index.get(&format!("{left}{right}")) {
+                merges.entry((l, r)).or_insert((rank as u32, merged));
+            }
+        }
+
+        let byte_char = byte_alphabet();
+        let mut byte_token = [None; 256];
+        let mut char_byte = HashMap::with_capacity(256);
+        for (b, &c) in byte_char.iter().enumerate() {
+            byte_token[b] = index.get(c.encode_utf8(&mut [0; 4]) as &str).copied();
+            char_byte.insert(c, b as u8);
+        }
+
+        let mut special: Vec<(String, u32, TokenKind)> = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| matches!(k, TokenKind::Control | TokenKind::UserDefined))
+            .map(|(id, &k)| (pieces[id].clone(), id as u32, k))
+            .filter(|(text, ..)| !text.is_empty())
+            .collect();
+        special.sort_by_key(|(text, ..)| Reverse(text.len()));
+
+        Ok(Self {
+            bos: token_id(g, "tokenizer.ggml.bos_token_id"),
+            eos: token_id(g, "tokenizer.ggml.eos_token_id"),
+            add_bos: matches!(
+                g.get("tokenizer.ggml.add_bos_token"),
+                Some(Value::Bool(true))
+            ),
+            pieces,
+            kinds,
+            index,
+            merges,
+            byte_token,
+            char_byte,
+            byte_char,
+            special,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn kind(&self, id: u32) -> Option<TokenKind> {
+        self.kinds.get(id as usize).copied()
+    }
+
+    pub fn token(&self, text: &str) -> Option<u32> {
+        self.index.get(text).copied()
+    }
+
+    pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.add_bos
+            && let Some(bos) = self.bos
+        {
+            out.push(bos);
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            match self.find_special(rest, parse_special) {
+                Some((at, len, id)) => {
+                    self.encode_plain(&rest[..at], &mut out);
+                    out.push(id);
+                    rest = &rest[at + len..];
+                }
+                None => {
+                    self.encode_plain(rest, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn find_special(&self, text: &str, parse_special: bool) -> Option<(usize, usize, u32)> {
+        let usable = |k: TokenKind| parse_special || k == TokenKind::UserDefined;
+        text.char_indices().find_map(|(at, _)| {
+            let tail = &text[at..];
+            self.special
+                .iter()
+                .find(|(s, _, k)| usable(*k) && tail.starts_with(s.as_str()))
+                .map(|(s, id, _)| (at, s.len(), *id))
+        })
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        for (a, b) in pretokenize::split(text) {
+            self.encode_word(&text.as_bytes()[a..b], out);
+        }
+    }
+
+    fn encode_word(&self, word: &[u8], out: &mut Vec<u32>) {
+        let mut symbols: Vec<u32> = Vec::with_capacity(word.len());
+        for &b in word {
+            match self.byte_token[usize::from(b)] {
+                Some(id) => symbols.push(id),
+                None => return,
+            }
+        }
+        loop {
+            let best = symbols
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| {
+                    self.merges
+                        .get(&(w[0], w[1]))
+                        .map(|&(rank, id)| (rank, i, id))
+                })
+                .min();
+            let Some((_, i, id)) = best else { break };
+            symbols[i] = id;
+            symbols.remove(i + 1);
+        }
+        out.extend(symbols);
+    }
+
+    pub fn decode_token(&self, id: u32, out: &mut Vec<u8>) {
+        let Some(piece) = self.pieces.get(id as usize) else {
+            return;
+        };
+        match self.kinds[id as usize] {
+            TokenKind::Normal | TokenKind::Byte => {
+                for c in piece.chars() {
+                    match self.char_byte.get(&c) {
+                        Some(&b) => out.push(b),
+                        None => out.extend(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    }
+                }
+            }
+            TokenKind::Control | TokenKind::UserDefined => out.extend(piece.as_bytes()),
+            TokenKind::Unknown | TokenKind::Unused => {}
+        }
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            self.decode_token(id, &mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    pub fn byte_char(&self, b: u8) -> char {
+        self.byte_char[usize::from(b)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::{env, fs};
+
+    use super::*;
+
+    fn local(model: &str) -> Option<Tokenizer> {
+        let home = env::var_os("HOME")?;
+        let path = PathBuf::from(home).join(".lmstudio/models").join(model);
+        if !path.exists() {
+            return None;
+        }
+        let g = GgufFile::open(path).unwrap();
+        Some(Tokenizer::from_gguf(&g).unwrap())
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn qwen3() -> Option<Tokenizer> {
+        local("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
+    }
+
+    fn check_fixture(tok: &Tokenizer, fixture: &str) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenizer");
+        let cases = fs::read_to_string(dir.join(fixture)).unwrap();
+        for line in cases.lines() {
+            let (text, ids) = line.split_once('\t').unwrap();
+            let text = String::from_utf8(hex(text)).unwrap();
+            let want: Vec<u32> = ids.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            let got = tok.encode(&text, true);
+            assert_eq!(got, want, "{text:?}");
+            assert_eq!(tok.decode(&got), text, "round trip {text:?}");
+        }
+    }
+
+    #[test]
+    fn matches_llama_cpp_on_qwen3() {
+        if let Some(tok) = qwen3() {
+            check_fixture(&tok, "qwen3.txt");
+        }
+    }
+
+    #[test]
+    fn matches_llama_cpp_on_qwen35() {
+        if let Some(tok) = local("unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q5_K_M.gguf") {
+            check_fixture(&tok, "qwen35.txt");
+        }
+    }
+}
