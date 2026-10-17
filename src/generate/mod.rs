@@ -12,7 +12,7 @@ use crate::tokenizer::{TokenKind, Tokenizer};
 
 pub enum Model {
     Dense(Box<GpuModel>),
-    Hybrid(HybridGpuModel),
+    Hybrid(Box<HybridGpuModel>),
 }
 
 impl Model {
@@ -22,13 +22,22 @@ impl Model {
         ctx: usize,
     ) -> Result<Self, GpuModelError> {
         if g.architecture() == Some("qwen35") {
-            Ok(Model::Hybrid(HybridGpuModel::load(devices, g, ctx)?))
+            Ok(Model::Hybrid(Box::new(HybridGpuModel::load(
+                devices, g, ctx,
+            )?)))
         } else {
             Ok(Model::Dense(Box::new(GpuModel::load(
                 devices[0].clone(),
                 g,
                 ctx,
             )?)))
+        }
+    }
+
+    pub fn rewind(&mut self, keep: usize) -> Result<usize, GpuModelError> {
+        match self {
+            Model::Dense(m) => Ok(m.rewind(keep)),
+            Model::Hybrid(m) => m.rewind(keep),
         }
     }
 
@@ -91,6 +100,7 @@ pub enum Finish {
 pub struct Outcome {
     pub text: String,
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
     pub completion_tokens: usize,
     pub finish: Finish,
 }
@@ -162,8 +172,6 @@ pub fn stop_tokens(tok: &Tokenizer) -> Vec<u32> {
     ids
 }
 
-/// Run `prompt` and stream decoded text to `emit`, which returns false to
-/// stop. The model starts from an empty context.
 /// Constrains the reply after any reasoning block to a grammar.
 pub struct Constraint {
     pub matcher: Matcher,
@@ -207,24 +215,67 @@ fn pick(
     Ok(Some(next))
 }
 
-/// Run `prompt` and stream decoded text to `emit`, which returns false to
-/// stop. The model starts from an empty context.
-pub fn generate(
+/// A model and the tokens its context holds, so a prompt sharing a prefix
+/// with the last one skips that prefix.
+pub struct Session {
+    pub model: Model,
+    cache: Vec<u32>,
+}
+
+impl Session {
+    pub fn new(model: Model) -> Self {
+        Self {
+            model,
+            cache: Vec::new(),
+        }
+    }
+
+    /// Run `prompt` and stream decoded text to `emit`, which returns false
+    /// to stop.
+    pub fn generate(
+        &mut self,
+        tok: &Tokenizer,
+        prompt: &[u32],
+        p: &Params,
+        constraint: Option<Constraint>,
+        cancel: &AtomicBool,
+        emit: impl FnMut(&str) -> bool,
+    ) -> Result<Outcome, GpuModelError> {
+        generate(
+            &mut self.model,
+            tok,
+            prompt,
+            p,
+            constraint,
+            &mut self.cache,
+            cancel,
+            emit,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate(
     model: &mut Model,
     tok: &Tokenizer,
     prompt: &[u32],
     p: &Params,
     mut constraint: Option<Constraint>,
+    cache: &mut Vec<u32>,
     cancel: &AtomicBool,
     mut emit: impl FnMut(&str) -> bool,
 ) -> Result<Outcome, GpuModelError> {
-    model.reset()?;
+    let common = cache.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let start = model.rewind(common.min(prompt.len() - 1))?;
+    cache.truncate(start);
+    cache.extend_from_slice(&prompt[start..]);
+    let prompt_tail = &prompt[start..];
     let stops = stop_tokens(tok);
     let mut rng = Rng(p.seed | 1);
     let mut active = constraint.as_ref().is_some_and(|c| !c.after_think);
     let mut next = match pick(
         model,
-        prompt,
+        prompt_tail,
         p,
         &mut rng,
         constraint
@@ -237,6 +288,7 @@ pub fn generate(
             return Ok(Outcome {
                 text: String::new(),
                 prompt_tokens: prompt.len(),
+                cached_tokens: start,
                 completion_tokens: 0,
                 finish: Finish::Stop,
             });
@@ -293,6 +345,7 @@ pub fn generate(
         if active && constraint.as_ref().is_some_and(|c| c.matcher.is_stopped()) {
             break Finish::Stop;
         }
+        cache.push(next);
         next = match pick(
             model,
             &[next],
@@ -313,7 +366,76 @@ pub fn generate(
     Ok(Outcome {
         text,
         prompt_tokens: prompt.len(),
+        cached_tokens: start,
         completion_tokens: count,
         finish,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::{env, fs};
+
+    use zengpu_hal::{DeviceRequest, GpuInstance};
+    use zengpu_hip::HipInstance;
+
+    use super::*;
+
+    #[test]
+    fn shared_prefix_gives_same_reply_as_fresh_context() {
+        let Some(home) = env::var_os("HOME") else {
+            return;
+        };
+        let Ok(inst) = HipInstance::new() else { return };
+        let models = [
+            "lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf",
+            "lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf",
+        ];
+        let text =
+            fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/gguf/mod.rs"))
+                .unwrap();
+        for name in models {
+            let path = PathBuf::from(&home).join(".lmstudio/models").join(name);
+            if !path.exists() {
+                continue;
+            }
+            let g = GgufFile::open(&path).unwrap();
+            let tok = Tokenizer::from_gguf(&g).unwrap();
+            let devices: Vec<Arc<dyn GpuDevice>> = inst
+                .enumerate_adapters()
+                .into_iter()
+                .take(1)
+                .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
+                .collect();
+            let prefix = &tok.encode(&text, false)[..2500];
+            let ask = |tail: &str| [prefix, &tok.encode(tail, false)].concat();
+            let (a, b) = (
+                ask("\nSummarize the code above."),
+                ask("\nList the error variants."),
+            );
+            let p = Params {
+                max_tokens: 12,
+                ..Params::default()
+            };
+            let cancel = AtomicBool::new(false);
+            let mut warm = Session::new(Model::load(&devices, &g, 4096).unwrap());
+            warm.generate(&tok, &a, &p, None, &cancel, |_| true)
+                .unwrap();
+            let reused = warm
+                .generate(&tok, &b, &p, None, &cancel, |_| true)
+                .unwrap();
+            assert!(
+                reused.cached_tokens >= 2048,
+                "{name}: only {} cached",
+                reused.cached_tokens
+            );
+            drop(warm);
+            let mut cold = Session::new(Model::load(&devices, &g, 4096).unwrap());
+            let fresh = cold
+                .generate(&tok, &b, &p, None, &cancel, |_| true)
+                .unwrap();
+            assert_eq!(reused.text, fresh.text, "{name}");
+        }
+    }
 }

@@ -129,6 +129,12 @@ impl GpuModel {
         self.pos = 0;
     }
 
+    /// Keep the first `keep` cached tokens; returns the resume position.
+    pub fn rewind(&mut self, keep: usize) -> usize {
+        self.pos = self.pos.min(keep);
+        self.pos
+    }
+
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, GpuModelError> {
         self.forward(&[token])
     }

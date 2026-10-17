@@ -10,7 +10,7 @@ use std::{error, fmt};
 use std::{str, thread};
 
 use crate::chat::{ChatTemplate, RenderOptions, Reply, parse_reply};
-use crate::generate::{Constraint, Finish, Model, Outcome, Params, generate};
+use crate::generate::{Constraint, Finish, Model, Outcome, Params, Session};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
@@ -94,12 +94,13 @@ pub fn serve(
 }
 
 fn worker(
-    mut model: Model,
+    model: Model,
     tok: Arc<Tokenizer>,
     grammar: Option<Grammar>,
     ctx: usize,
     jobs: Receiver<Job>,
 ) {
+    let mut session = Session::new(model);
     for job in jobs {
         let ids = tok.encode(&job.prompt, true);
         if ids.len() >= ctx {
@@ -132,21 +133,13 @@ fn worker(
         };
         let events = job.events.clone();
         let cancel = Arc::clone(&job.cancel);
-        let result = generate(
-            &mut model,
-            &tok,
-            &ids,
-            &params,
-            constraint,
-            &job.cancel,
-            |text| {
-                let ok = events.send(Event::Text(text.to_string())).is_ok();
-                if !ok {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                ok
-            },
-        );
+        let result = session.generate(&tok, &ids, &params, constraint, &job.cancel, |text| {
+            let ok = events.send(Event::Text(text.to_string())).is_ok();
+            if !ok {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            ok
+        });
         let _ = job
             .events
             .send(Event::Done(result.map_err(|e| e.to_string())));
@@ -344,6 +337,10 @@ fn finish_reason(out: &Outcome, reply: &Reply) -> &'static str {
 fn usage(out: &Outcome) -> Json {
     Json::obj([
         ("prompt_tokens", Json::Number(out.prompt_tokens as f64)),
+        (
+            "prompt_tokens_details",
+            Json::obj([("cached_tokens", Json::Number(out.cached_tokens as f64))]),
+        ),
         (
             "completion_tokens",
             Json::Number(out.completion_tokens as f64),

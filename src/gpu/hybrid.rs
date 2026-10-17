@@ -58,6 +58,8 @@ struct DeltaNet {
     norm: BufferHandle,
     hist: BufferHandle,
     state: BufferHandle,
+    hist_bytes: u64,
+    state_bytes: u64,
 }
 
 enum Mixer {
@@ -107,6 +109,8 @@ struct Head {
 
 /// Contiguous blocks on one device.
 struct Stage {
+    snap: Option<BufferHandle>,
+    snap_bytes: u64,
     dequant: Option<BufferHandle>,
     blocks: Vec<Block>,
     embed: Option<Weight>,
@@ -122,7 +126,11 @@ pub struct HybridGpuModel {
     stages: Vec<Stage>,
     ctx: usize,
     pos: usize,
+    /// Position each recurrent-state snapshot slot holds.
+    slots: [Option<usize>; SNAPSHOTS],
 }
+
+const SNAPSHOTS: usize = 8;
 
 /// First block of each stage, splitting block weight bytes evenly.
 fn split_points(g: &GgufFile, blocks: usize, stages: usize) -> Vec<usize> {
@@ -175,13 +183,47 @@ impl HybridGpuModel {
             stages,
             ctx,
             pos: 0,
+            slots: [None; SNAPSHOTS],
         };
         model.reset()?;
         Ok(model)
     }
 
+    /// Keep the first `keep` tokens of the context if a recurrent-state
+    /// snapshot allows it; returns the position the model now resumes from.
+    pub fn rewind(&mut self, keep: usize) -> Result<usize, GpuModelError> {
+        if keep >= self.pos {
+            return Ok(self.pos);
+        }
+        for slot in &mut self.slots {
+            if slot.is_some_and(|p| p > keep) {
+                *slot = None;
+            }
+        }
+        let best = (0..SNAPSHOTS)
+            .filter_map(|i| self.slots[i].map(|p| (p, i)))
+            .max();
+        match best {
+            Some((pos, _)) if pos == self.pos => Ok(pos),
+            Some((pos, slot)) => {
+                for st in &self.stages {
+                    let mut plan = Plan::new(&st.k, 1);
+                    st.snapshot(&mut plan, slot, true);
+                    st.gpu.submit(&plan.ops)?;
+                }
+                self.pos = pos;
+                Ok(pos)
+            }
+            None => {
+                self.reset()?;
+                Ok(0)
+            }
+        }
+    }
+
     pub fn reset(&mut self) -> Result<(), GpuModelError> {
         self.pos = 0;
+        self.slots = [None; SNAPSHOTS];
         let c = &self.cfg;
         let channels = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim;
         let hist = vec![0u8; (c.conv_kernel - 1) * channels * 4];
@@ -225,9 +267,15 @@ impl HybridGpuModel {
             }
             Ok(())
         };
+        let snapshot = tokens.len() > 1;
         for chunk in tokens.chunks(CHUNK) {
             let n = chunk.len();
             let pos = self.pos as u32;
+            let slot = snapshot.then(|| {
+                (0..SNAPSHOTS)
+                    .min_by_key(|&i| self.slots[i].map_or(0, |p| p + 1))
+                    .unwrap_or(0)
+            });
             for si in 0..self.stages.len() {
                 let x = if si == 0 {
                     None
@@ -255,9 +303,15 @@ impl HybridGpuModel {
                 if argmax && st.head.is_some() {
                     plan.argmax(st.s.logits, st.s.best, st.s.best_at, self.cfg.vocab as u32);
                 }
+                if let Some(slot) = slot {
+                    st.snapshot(&mut plan, slot, false);
+                }
                 pending[si] = Some(st.gpu.submit_async(&plan.ops)?);
             }
             self.pos += n;
+            if let Some(slot) = slot {
+                self.slots[slot] = Some(self.pos);
+            }
         }
         for sub in &mut pending {
             finish(sub)?;
@@ -309,6 +363,8 @@ impl Stage {
                     norm: gpu.upload_f32(g, &name("ssm_norm.weight"))?,
                     hist: gpu.buffer((c.conv_kernel - 1) * channels * 4)?,
                     state: gpu.buffer(c.v_heads * c.k_dim * c.v_dim * 4)?,
+                    hist_bytes: ((c.conv_kernel - 1) * channels * 4) as u64,
+                    state_bytes: (c.v_heads * c.k_dim * c.v_dim * 4) as u64,
                 })
             };
             blocks.push(Block {
@@ -372,7 +428,18 @@ impl Stage {
             0 => None,
             elems => Some(gpu.buffer(elems * 2)?),
         };
+        let snap_bytes: u64 = blocks
+            .iter()
+            .filter(|b| matches!(b.mixer, Mixer::DeltaNet(_)))
+            .map(|_| (((c.conv_kernel - 1) * channels + c.v_heads * c.k_dim * c.v_dim) * 4) as u64)
+            .sum();
+        let snap = match snap_bytes {
+            0 => None,
+            bytes => Some(gpu.buffer(bytes as usize * SNAPSHOTS)?),
+        };
         Ok(Self {
+            snap,
+            snap_bytes,
             dequant,
             blocks,
             embed,
@@ -382,6 +449,25 @@ impl Stage {
             k,
             gpu,
         })
+    }
+
+    /// Copy every delta-net block's conv history and state into snapshot
+    /// `slot`, or back out of it.
+    fn snapshot(&self, p: &mut Plan<'_>, slot: usize, restore: bool) {
+        let Some(snap) = self.snap else { return };
+        let mut at = slot as u64 * self.snap_bytes;
+        for b in &self.blocks {
+            if let Mixer::DeltaNet(n) = &b.mixer {
+                for (buf, len) in [(n.hist, n.hist_bytes), (n.state, n.state_bytes)] {
+                    if restore {
+                        p.copy_to(snap, at, buf, 0, len);
+                    } else {
+                        p.copy_to(buf, 0, snap, at, len);
+                    }
+                    at += len;
+                }
+            }
+        }
     }
 
     fn plan(&self, p: &mut Plan<'_>, c: &HybridConfig, pos: u32) {

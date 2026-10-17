@@ -332,6 +332,23 @@ impl<'a> Plan<'a> {
         });
     }
 
+    pub fn copy_to(
+        &mut self,
+        src: BufferHandle,
+        src_offset: u64,
+        dst: BufferHandle,
+        dst_offset: u64,
+        len: u64,
+    ) {
+        self.ops.push(Op::Copy(BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        }));
+    }
+
     pub fn copy(&mut self, src: BufferHandle, src_offset: u64, dst: BufferHandle, len: u64) {
         self.ops.push(Op::Copy(BufferCopyOp {
             src,
