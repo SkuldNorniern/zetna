@@ -1,7 +1,29 @@
+struct Pick {
+    const unsigned char* w;
+    float* y;
+    unsigned int rows;
+    unsigned int block;
+};
+
+__device__ Pick pick(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                     float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1,
+                     unsigned int r2, unsigned int per) {
+    unsigned int b = blockIdx.x, b0 = (r0 + per - 1) / per, b1 = (r1 + per - 1) / per;
+    if (b < b0) return {w0, y0, r0, b};
+    if (b < b0 + b1) return {w1, y1, r1, b - b0};
+    return {w2, y2, r2, b - b0 - b1};
+}
+
 extern "C" __global__ __launch_bounds__(256) void gemv_q8_0(
-    const unsigned char* w, const float* x, float* y, unsigned int rows, unsigned int cols) {
-    unsigned int row = blockIdx.x * 8 + threadIdx.x / 32;
-    unsigned int lane = threadIdx.x & 31;
+    const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const float* x,
+    float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1, unsigned int r2,
+    unsigned int cols) {
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8);
+    const unsigned char* w = m.w;
+    float* y = m.y;
+    unsigned int rows = m.rows;
+    unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
+    unsigned int row = m.block * 8 + g;
     if (row >= rows) return;
     unsigned int blocks = cols / 32;
     const unsigned char* r = w + (size_t)row * blocks * 34;
@@ -11,10 +33,8 @@ extern "C" __global__ __launch_bounds__(256) void gemv_q8_0(
         unsigned short bits = (unsigned short)(blk[0] | (blk[1] << 8));
         float d = (float)__builtin_bit_cast(_Float16, bits);
         const signed char* q = (const signed char*)(blk + 2);
-        const float* xv = x + b * 32;
         float s = 0.f;
-#pragma unroll
-        for (int j = 0; j < 32; ++j) s += (float)q[j] * xv[j];
+        for (int j = 0; j < 32; ++j) s += (float)q[j] * x[b * 32 + j];
         sum += d * s;
     }
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
@@ -37,12 +57,17 @@ __device__ float block_reduce(float v, float* red, bool max) {
 }
 
 extern "C" __global__ __launch_bounds__(256) void gemm_q8_0(
-    const unsigned char* w, const float* x, float* y, unsigned int n, unsigned int rows,
-    unsigned int cols) {
+    const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const float* x,
+    float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1, unsigned int r2,
+    unsigned int n, unsigned int cols) {
     __shared__ float xs[32][68];
     __shared__ float ws[32][68];
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 64);
+    const unsigned char* w = m.w;
+    float* y = m.y;
+    unsigned int rows = m.rows;
     unsigned int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
-    unsigned int m0 = blockIdx.y * 64, o0 = blockIdx.x * 64;
+    unsigned int m0 = blockIdx.y * 64, o0 = m.block * 64;
     unsigned int blocks = cols / 32;
     float acc[4][4] = {};
     for (unsigned int b = 0; b < blocks; ++b) {
@@ -84,34 +109,37 @@ extern "C" __global__ __launch_bounds__(256) void gemm_q8_0(
 }
 
 extern "C" __global__ __launch_bounds__(128) void attention(
-    const float* q, const float* keys, const float* values, float* out, unsigned int pos0,
-    unsigned int d, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
+    const float* q, const float* keys, const float* values, float* out, float* part,
+    unsigned int pos0, unsigned int d, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, unsigned int split, float scale) {
     __shared__ float qs[512];
     __shared__ float sc[128];
     __shared__ float red[128];
-    unsigned int h = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+    unsigned int h = blockIdx.x, r = blockIdx.y, z = blockIdx.z, tid = threadIdx.x;
     unsigned int len = pos0 + r + 1;
+    unsigned int begin = z * split;
+    unsigned int end = min(len, begin + split);
     unsigned int kv = (h / group) * d;
     const float* qh = q + ((size_t)r * heads + h) * d;
     for (unsigned int i = tid; i < d; i += 128) qs[i] = qh[i];
     __syncthreads();
     float m = -__builtin_inff(), l = 0.f;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    for (unsigned int c = 0; c < len; c += 128) {
+    for (unsigned int c = begin; c < end; c += 128) {
         unsigned int t = c + tid;
         float s = -__builtin_inff();
-        if (t < len) {
+        if (t < end) {
             const float* k = keys + (size_t)t * kv_stride + kv;
             s = 0.f;
             for (unsigned int i = 0; i < d; ++i) s += qs[i] * k[i];
             s *= scale;
         }
         float mn = fmaxf(m, block_reduce(s, red, true));
-        float p = t < len ? __expf(s - mn) : 0.f;
+        float p = t < end ? __expf(s - mn) : 0.f;
         sc[tid] = p;
         float corr = __expf(m - mn);
         l = l * corr + block_reduce(p, red, false);
-        unsigned int span = min(128u, len - c);
+        unsigned int span = min(128u, end - c);
         for (int j = 0; j < 4; ++j) {
             unsigned int i = tid + j * 128;
             if (i >= d) break;
@@ -123,9 +151,37 @@ extern "C" __global__ __launch_bounds__(128) void attention(
         m = mn;
         __syncthreads();
     }
-    float inv = 1.f / l;
+    if (gridDim.z == 1) {
+        float inv = 1.f / l;
+        for (int j = 0; j < 4; ++j) {
+            unsigned int i = tid + j * 128;
+            if (i < d) out[((size_t)r * heads + h) * d + i] = acc[j] * inv;
+        }
+        return;
+    }
+    float* dst = part + ((size_t)(r * heads + h) * gridDim.z + z) * (d + 2);
+    if (tid == 0) {
+        dst[0] = m;
+        dst[1] = l;
+    }
     for (int j = 0; j < 4; ++j) {
         unsigned int i = tid + j * 128;
-        if (i < d) out[((size_t)r * heads + h) * d + i] = acc[j] * inv;
+        if (i < d) dst[2 + i] = acc[j];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void attention_combine(
+    const float* part, float* out, unsigned int d, unsigned int heads, unsigned int splits) {
+    unsigned int h = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+    const float* src = part + (size_t)(r * heads + h) * splits * (d + 2);
+    float m = -__builtin_inff();
+    for (unsigned int z = 0; z < splits; ++z) m = fmaxf(m, src[z * (d + 2)]);
+    float l = 0.f;
+    for (unsigned int z = 0; z < splits; ++z) l += src[z * (d + 2) + 1] * __expf(src[z * (d + 2)] - m);
+    for (unsigned int i = tid; i < d; i += 128) {
+        float a = 0.f;
+        for (unsigned int z = 0; z < splits; ++z)
+            a += src[z * (d + 2) + 2 + i] * __expf(src[z * (d + 2)] - m);
+        out[((size_t)r * heads + h) * d + i] = a / l;
     }
 }
