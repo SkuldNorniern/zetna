@@ -1,6 +1,4 @@
-//! Command line: `zetna <command> [args]`.
-
-mod doctor;
+mod device;
 mod inspect;
 
 use std::{error, fmt};
@@ -8,7 +6,7 @@ use std::{error, fmt};
 use zetna::gguf::GgufError;
 
 const USAGE: &str = "usage:
-  zetna doctor                  list GPUs, ROCm version and memory
+  zetna device                  list GPUs, ROCm version and memory
   zetna inspect <file.gguf>     show model metadata and tensor sizes
           [--tensors]           also list every tensor";
 
@@ -52,11 +50,11 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         return Ok(());
     };
     match command.as_str() {
-        "doctor" => {
+        "device" => {
             if let Some(flag) = rest.first() {
                 return Err(CliError::UnknownFlag(flag.clone()));
             }
-            doctor::run();
+            device::run();
             Ok(())
         }
         "inspect" => {
@@ -82,7 +80,6 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     }
 }
 
-/// Bytes as GiB/MiB/KiB with one decimal.
 fn human(bytes: u64) -> String {
     const UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
     for (unit, size) in UNITS {

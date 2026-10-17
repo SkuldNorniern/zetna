@@ -1,5 +1,3 @@
-//! `zetna inspect`: what a GGUF file holds and how big each part is.
-
 use std::collections::BTreeMap;
 
 use zetna::gguf::{GgmlType, GgufFile};
@@ -43,7 +41,6 @@ pub fn run(path: &str, list_tensors: bool) -> Result<(), CliError> {
         );
     }
 
-    // Per-block sizes decide how layers split across GPUs.
     let mut blocks: BTreeMap<u64, u64> = BTreeMap::new();
     let mut other = Vec::new();
     for t in &g.tensors {
@@ -87,7 +84,6 @@ pub fn run(path: &str, list_tensors: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `N` in `blk.N.*`.
 fn block_index(name: &str) -> Option<u64> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }

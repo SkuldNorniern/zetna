@@ -1,5 +1,3 @@
-//! `zetna doctor`: which GPUs Zetna can use here.
-
 #[cfg(feature = "hip")]
 use zengpu_hal::GpuInstance;
 
@@ -48,7 +46,6 @@ fn hip() -> usize {
     let adapters = instance.enumerate_adapters();
     for (i, info) in infos.iter().enumerate() {
         let caps = &info.capabilities;
-        // HIP reports work-group processors on RDNA, two CUs each.
         let units = if caps.wgp_default {
             format!("{} WGPs ({} CUs)", info.cu_count, info.cu_count * 2)
         } else {
