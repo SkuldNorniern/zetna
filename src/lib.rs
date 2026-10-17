@@ -3,6 +3,7 @@
 pub mod gguf;
 #[cfg(feature = "hip")]
 pub mod gpu;
+pub mod json;
 pub mod model;
 pub mod quant;
 pub mod reference;
