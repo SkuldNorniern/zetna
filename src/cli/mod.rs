@@ -1,0 +1,94 @@
+//! Command line: `zetna <command> [args]`.
+
+mod doctor;
+mod inspect;
+
+use std::{error, fmt};
+
+use zetna::gguf::GgufError;
+
+const USAGE: &str = "usage:
+  zetna doctor                  list GPUs, ROCm version and memory
+  zetna inspect <file.gguf>     show model metadata and tensor sizes
+          [--tensors]           also list every tensor";
+
+#[derive(Debug)]
+pub enum CliError {
+    UnknownCommand(String),
+    UnknownFlag(String),
+    MissingArgument(&'static str),
+    Gguf(GgufError),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CliError::UnknownCommand(c) => write!(f, "unknown command {c:?}\n{USAGE}"),
+            CliError::UnknownFlag(c) => write!(f, "unknown flag {c:?}\n{USAGE}"),
+            CliError::MissingArgument(a) => write!(f, "missing {a}\n{USAGE}"),
+            CliError::Gguf(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl error::Error for CliError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            CliError::Gguf(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<GgufError> for CliError {
+    fn from(e: GgufError) -> Self {
+        CliError::Gguf(e)
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), CliError> {
+    let Some((command, rest)) = args.split_first() else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    match command.as_str() {
+        "doctor" => {
+            if let Some(flag) = rest.first() {
+                return Err(CliError::UnknownFlag(flag.clone()));
+            }
+            doctor::run();
+            Ok(())
+        }
+        "inspect" => {
+            let mut path = None;
+            let mut tensors = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--tensors" => tensors = true,
+                    flag if flag.starts_with("--") => {
+                        return Err(CliError::UnknownFlag(flag.to_string()));
+                    }
+                    file => path = Some(file),
+                }
+            }
+            let path = path.ok_or(CliError::MissingArgument("GGUF file path"))?;
+            inspect::run(path, tensors)
+        }
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        other => Err(CliError::UnknownCommand(other.to_string())),
+    }
+}
+
+/// Bytes as GiB/MiB/KiB with one decimal.
+fn human(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
+    for (unit, size) in UNITS {
+        if bytes >= size {
+            return format!("{:.1} {unit}", bytes as f64 / size as f64);
+        }
+    }
+    format!("{bytes} B")
+}
