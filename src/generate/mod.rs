@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use zengpu_hal::GpuDevice;
 
+use llguidance::Matcher;
+
 use crate::gguf::GgufFile;
 use crate::gpu::{GpuModel, GpuModelError, HybridGpuModel};
 use crate::tokenizer::{TokenKind, Tokenizer};
@@ -162,22 +164,83 @@ pub fn stop_tokens(tok: &Tokenizer) -> Vec<u32> {
 
 /// Run `prompt` and stream decoded text to `emit`, which returns false to
 /// stop. The model starts from an empty context.
+/// Constrains the reply after any reasoning block to a grammar.
+pub struct Constraint {
+    pub matcher: Matcher,
+    pub after_think: bool,
+}
+
+fn pick(
+    model: &mut Model,
+    input: &[u32],
+    p: &Params,
+    rng: &mut Rng,
+    matcher: Option<&mut Matcher>,
+) -> Result<Option<u32>, GpuModelError> {
+    let greedy = p.temperature <= 0.0;
+    let Some(m) = matcher else {
+        return Ok(Some(if greedy {
+            model.forward_argmax(input)?
+        } else {
+            sample(&model.forward(input)?, p, rng)
+        }));
+    };
+    let mut logits = model.forward(input)?;
+    let Ok(mask) = m.compute_mask() else {
+        return Ok(None);
+    };
+    for (t, l) in logits.iter_mut().enumerate() {
+        if !mask.is_allowed(t as u32) {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+    let next = if greedy {
+        (0..logits.len())
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .unwrap_or(0) as u32
+    } else {
+        sample(&logits, p, rng)
+    };
+    if m.consume_token(next).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(next))
+}
+
+/// Run `prompt` and stream decoded text to `emit`, which returns false to
+/// stop. The model starts from an empty context.
 pub fn generate(
     model: &mut Model,
     tok: &Tokenizer,
     prompt: &[u32],
     p: &Params,
+    mut constraint: Option<Constraint>,
     cancel: &AtomicBool,
     mut emit: impl FnMut(&str) -> bool,
 ) -> Result<Outcome, GpuModelError> {
     model.reset()?;
     let stops = stop_tokens(tok);
-    let greedy = p.temperature <= 0.0;
     let mut rng = Rng(p.seed | 1);
-    let mut next = if greedy {
-        model.forward_argmax(prompt)?
-    } else {
-        sample(&model.forward(prompt)?, p, &mut rng)
+    let mut active = constraint.as_ref().is_some_and(|c| !c.after_think);
+    let mut next = match pick(
+        model,
+        prompt,
+        p,
+        &mut rng,
+        constraint
+            .as_mut()
+            .filter(|_| active)
+            .map(|c| &mut c.matcher),
+    )? {
+        Some(t) => t,
+        None => {
+            return Ok(Outcome {
+                text: String::new(),
+                prompt_tokens: prompt.len(),
+                completion_tokens: 0,
+                finish: Finish::Stop,
+            });
+        }
     };
     let mut text = String::new();
     let mut pending = Vec::new();
@@ -224,10 +287,24 @@ pub fn generate(
         if count >= p.max_tokens {
             break Finish::Length;
         }
-        next = if greedy {
-            model.forward_argmax(&[next])?
-        } else {
-            sample(&model.forward(&[next])?, p, &mut rng)
+        if constraint.is_some() && !active && text.contains("</think>") {
+            active = true;
+        }
+        if active && constraint.as_ref().is_some_and(|c| c.matcher.is_stopped()) {
+            break Finish::Stop;
+        }
+        next = match pick(
+            model,
+            &[next],
+            p,
+            &mut rng,
+            constraint
+                .as_mut()
+                .filter(|_| active)
+                .map(|c| &mut c.matcher),
+        )? {
+            Some(t) => t,
+            None => break Finish::Stop,
         };
     };
     if finish != Finish::Cancelled && text.len() > sent {

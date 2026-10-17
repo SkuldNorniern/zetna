@@ -10,7 +10,8 @@ use std::{error, fmt};
 use std::{str, thread};
 
 use crate::chat::{ChatTemplate, RenderOptions, Reply, parse_reply};
-use crate::generate::{Finish, Model, Outcome, Params, generate};
+use crate::generate::{Constraint, Finish, Model, Outcome, Params, generate};
+use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 
@@ -45,6 +46,8 @@ enum Event {
 struct Job {
     prompt: String,
     params: Params,
+    schema: Option<Json>,
+    thinking: bool,
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
 }
@@ -68,7 +71,11 @@ pub fn serve(
 ) -> Result<(), ServerError> {
     let listener = TcpListener::bind(addr).map_err(ServerError::Bind)?;
     let (tx, rx) = channel();
-    thread::spawn(move || worker(model, tok, ctx, rx));
+    let tok = Arc::new(tok);
+    let grammar = tok
+        .eos
+        .and_then(|eos| Grammar::new(Arc::clone(&tok), eos).ok());
+    thread::spawn(move || worker(model, tok, grammar, ctx, rx));
     let shared = Arc::new(Shared {
         name,
         template,
@@ -86,7 +93,13 @@ pub fn serve(
     Ok(())
 }
 
-fn worker(mut model: Model, tok: Tokenizer, ctx: usize, jobs: Receiver<Job>) {
+fn worker(
+    mut model: Model,
+    tok: Arc<Tokenizer>,
+    grammar: Option<Grammar>,
+    ctx: usize,
+    jobs: Receiver<Job>,
+) {
     for job in jobs {
         let ids = tok.encode(&job.prompt, true);
         if ids.len() >= ctx {
@@ -98,15 +111,42 @@ fn worker(mut model: Model, tok: Tokenizer, ctx: usize, jobs: Receiver<Job>) {
         }
         let mut params = job.params;
         params.max_tokens = params.max_tokens.min(ctx - ids.len());
+        let constraint = match (&job.schema, &grammar) {
+            (None, _) => None,
+            (Some(schema), Some(g)) => match g.json_schema(schema) {
+                Ok(matcher) => Some(Constraint {
+                    matcher,
+                    after_think: job.thinking,
+                }),
+                Err(e) => {
+                    let _ = job.events.send(Event::Done(Err(e.to_string())));
+                    continue;
+                }
+            },
+            (Some(_), None) => {
+                let _ = job.events.send(Event::Done(Err(
+                    "json schema needs a tokenizer eos token".into(),
+                )));
+                continue;
+            }
+        };
         let events = job.events.clone();
         let cancel = Arc::clone(&job.cancel);
-        let result = generate(&mut model, &tok, &ids, &params, &job.cancel, |text| {
-            let ok = events.send(Event::Text(text.to_string())).is_ok();
-            if !ok {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            ok
-        });
+        let result = generate(
+            &mut model,
+            &tok,
+            &ids,
+            &params,
+            constraint,
+            &job.cancel,
+            |text| {
+                let ok = events.send(Event::Text(text.to_string())).is_ok();
+                if !ok {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                ok
+            },
+        );
         let _ = job
             .events
             .send(Event::Done(result.map_err(|e| e.to_string())));
@@ -200,6 +240,7 @@ struct ChatRequest {
     tools: Option<Json>,
     opts: RenderOptions,
     params: Params,
+    schema: Option<Json>,
     stream: bool,
 }
 
@@ -249,11 +290,19 @@ fn parse_chat(body: &[u8], d: &Defaults) -> Result<ChatRequest, String> {
         seed: num("seed").map_or(0x5eed, |s| s as u64),
         stop,
     };
+    let schema =
+        j.get("response_format")
+            .and_then(|rf| match rf.get("type").and_then(Json::as_str) {
+                Some("json_schema") => rf.get("json_schema").and_then(|s| s.get("schema")).cloned(),
+                Some("json_object") => Some(Json::obj([("type", Json::str("object"))])),
+                _ => None,
+            });
     Ok(ChatRequest {
         messages,
         tools,
         opts,
         params,
+        schema,
         stream: j.get("stream").and_then(Json::as_bool).unwrap_or(false),
     })
 }
@@ -333,6 +382,8 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
     let job = Job {
         prompt,
         params: cr.params,
+        schema: cr.schema,
+        thinking,
         events: tx,
         cancel: Arc::clone(&cancel),
     };
