@@ -1,8 +1,12 @@
+mod hybrid;
+
 use std::thread;
 
 use crate::gguf::GgufFile;
 use crate::model::{DenseConfig, ModelError};
 use crate::quant::dequantize;
+
+pub use hybrid::HybridCpuModel;
 
 struct Block {
     attn_norm: Vec<f32>,
