@@ -28,9 +28,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengpu-spirv"
+version = "0.0.1"
+dependencies = [
+ "zengpu-hal",
+ "zengpu-zsl",
+]
+
+[[package]]
+name = "zengpu-zsl"
+version = "0.0.1"
+
+[[package]]
 name = "zetna"
 version = "0.0.1"
 dependencies = [
  "zengpu-hal",
  "zengpu-hip",
+ "zengpu-spirv",
 ]

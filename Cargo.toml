@@ -10,11 +10,12 @@ authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
 
 [features]
 default = ["hip"]
-hip = ["dep:zengpu-hip"]
+hip = ["dep:zengpu-hip", "dep:zengpu-spirv"]
 
 [dependencies]
 zengpu-hal = { path = "../../../Repository/ZenGPU/zengpu-hal" }
 zengpu-hip = { path = "../../../Repository/ZenGPU/zengpu-hip", optional = true }
+zengpu-spirv = { path = "../../../Repository/ZenGPU/zengpu-spirv", default-features = false, features = ["hip"], optional = true }
 
 [lints.clippy]
 absolute_paths = "deny"

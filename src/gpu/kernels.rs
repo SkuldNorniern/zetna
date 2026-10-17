@@ -1,0 +1,99 @@
+use zengpu_spirv::{ZslShader, zsl};
+
+pub(super) const HIP_DECODE: &str = include_str!("../../kernels/hip/decode.hip");
+
+pub(super) const EMBED_Q8_0: ZslShader = zsl!(
+    push P { token: u32, hidden: u32 }
+    @workgroup_size(256)
+    kernel embed_q8_0(table: device buffer<u32>, scales: device buffer<f16>, out: device mut buffer<f32>, p: P, id: global_id) {
+        let i = id.x
+        if i < p.hidden {
+            let b = p.token * (p.hidden >> 5) + (i >> 5)
+            let at = b * 34 + 2 + (i & 31)
+            let q = (table[at >> 2] >> ((at & 3) << 3)) & 255
+            out[i] = scales[b * 17] * (f32(q) - 256.0 * f32(q >> 7))
+        }
+    }
+);
+
+pub(super) const RMS_NORM: ZslShader = zsl!(
+    push P { n: u32, eps: f32 }
+    @workgroup_size(256)
+    kernel rms_norm(x: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, p: P) {
+        let lx = local_id().x
+        let s: f32 = 0.0
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                let v = x[i]
+                s = s + v * v
+            }
+        }
+        let total = workgroup_reduce_add(s)
+        let inv = 1.0 / sqrt(total / f32(p.n) + p.eps)
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                out[i] = x[i] * inv * w[i]
+            }
+        }
+    }
+);
+
+pub(super) const HEAD_NORM_ROPE: ZslShader = zsl!(
+    push P { d: u32, pos: u32, base: f32, eps: f32 }
+    @workgroup_size(64)
+    kernel head_norm_rope(x: device mut buffer<f32>, w: device buffer<f32>, p: P) {
+        shared t: array<f32, 512>
+        let lx = local_id().x
+        let off = group_id().x * p.d
+        let s: f32 = 0.0
+        for j in 0..(p.d + 63) / 64 {
+            let i = lx + j * 64
+            if i < p.d {
+                let v = x[off + i]
+                t[i] = v
+                s = s + v * v
+            }
+        }
+        let total = workgroup_reduce_add(s)
+        barrier()
+        let inv = 1.0 / sqrt(total / f32(p.d) + p.eps)
+        let half = p.d / 2
+        for j in 0..(half + 63) / 64 {
+            let i = lx + j * 64
+            if i < half {
+                let a = t[i] * inv * w[i]
+                let b = t[i + half] * inv * w[i + half]
+                let theta = f32(p.pos) * pow(p.base, -2.0 * f32(i) / f32(p.d))
+                let c = cos(theta)
+                let sn = sin(theta)
+                x[off + i] = a * c - b * sn
+                x[off + i + half] = a * sn + b * c
+            }
+        }
+    }
+);
+
+pub(super) const ADD: ZslShader = zsl!(
+    push P { n: u32 }
+    @workgroup_size(256)
+    kernel add_into(x: device mut buffer<f32>, y: device buffer<f32>, p: P, id: global_id) {
+        let i = id.x
+        if i < p.n {
+            x[i] = x[i] + y[i]
+        }
+    }
+);
+
+pub(super) const SILU_MUL: ZslShader = zsl!(
+    push P { n: u32 }
+    @workgroup_size(256)
+    kernel silu_mul(gate: device buffer<f32>, up: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
+        let i = id.x
+        if i < p.n {
+            let g = gate[i]
+            out[i] = g / (1.0 + exp(0.0 - g)) * up[i]
+        }
+    }
+);
