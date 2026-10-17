@@ -1,14 +1,22 @@
 mod device;
 mod inspect;
+#[cfg(feature = "hip")]
+mod run;
 
 use std::{error, fmt};
 
 use zetna::gguf::GgufError;
+#[cfg(feature = "hip")]
+use zetna::gpu::GpuModelError;
+#[cfg(feature = "hip")]
+use zetna::tokenizer::TokenizerError;
 
 const USAGE: &str = "usage:
   zetna device                  list GPUs, ROCm version and memory
   zetna inspect <file.gguf>     show model metadata and tensor sizes
-          [--tensors]           also list every tensor";
+          [--tensors]           also list every tensor
+  zetna run <file.gguf> <prompt> greedy generate on gpu
+          [--tokens N]          tokens to generate (default 128)";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -16,6 +24,16 @@ pub enum CliError {
     UnknownFlag(String),
     MissingArgument(&'static str),
     Gguf(GgufError),
+    #[cfg(feature = "hip")]
+    Tokenizer(TokenizerError),
+    #[cfg(feature = "hip")]
+    Gpu(zengpu_hal::GpuError),
+    #[cfg(feature = "hip")]
+    NoDevice,
+    #[cfg(feature = "hip")]
+    BadNumber(String),
+    #[cfg(feature = "hip")]
+    Model(GpuModelError),
 }
 
 impl fmt::Display for CliError {
@@ -25,6 +43,16 @@ impl fmt::Display for CliError {
             CliError::UnknownFlag(c) => write!(f, "unknown flag {c:?}\n{USAGE}"),
             CliError::MissingArgument(a) => write!(f, "missing {a}\n{USAGE}"),
             CliError::Gguf(e) => write!(f, "{e}"),
+            #[cfg(feature = "hip")]
+            CliError::Tokenizer(e) => write!(f, "{e}"),
+            #[cfg(feature = "hip")]
+            CliError::Gpu(e) => write!(f, "gpu: {e}"),
+            #[cfg(feature = "hip")]
+            CliError::NoDevice => write!(f, "no gpu found"),
+            #[cfg(feature = "hip")]
+            CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
+            #[cfg(feature = "hip")]
+            CliError::Model(e) => write!(f, "{e}"),
         }
     }
 }
@@ -71,6 +99,30 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             }
             let path = path.ok_or(CliError::MissingArgument("GGUF file path"))?;
             inspect::run(path, tensors)
+        }
+        #[cfg(feature = "hip")]
+        "run" => {
+            let mut positional = Vec::new();
+            let mut tokens = 128;
+            let mut it = rest.iter();
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--tokens" => {
+                        let n = it
+                            .next()
+                            .ok_or(CliError::MissingArgument("--tokens value"))?;
+                        tokens = n.parse().map_err(|_| CliError::BadNumber(n.clone()))?;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(CliError::UnknownFlag(flag.to_string()));
+                    }
+                    other => positional.push(other),
+                }
+            }
+            let [path, prompt] = positional[..] else {
+                return Err(CliError::MissingArgument("GGUF file path and prompt"));
+            };
+            run::run(path, prompt, tokens)
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
