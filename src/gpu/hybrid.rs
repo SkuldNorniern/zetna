@@ -1,3 +1,4 @@
+use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,6 +129,7 @@ pub struct HybridGpuModel {
     pos: usize,
     /// Position each recurrent-state snapshot slot holds.
     slots: [Option<usize>; SNAPSHOTS],
+    marks: Vec<usize>,
 }
 
 const SNAPSHOTS: usize = 8;
@@ -184,6 +186,7 @@ impl HybridGpuModel {
             ctx,
             pos: 0,
             slots: [None; SNAPSHOTS],
+            marks: Vec::new(),
         };
         model.reset()?;
         Ok(model)
@@ -240,22 +243,30 @@ impl HybridGpuModel {
     }
 
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
-        self.run(tokens, false)?;
+        let marks = mem::take(&mut self.marks);
+        self.run(tokens, false, &marks)?;
         let last = self.last();
         Ok(last.gpu.read_f32(last.s.logits, self.cfg.vocab)?)
     }
 
     pub fn forward_argmax(&mut self, tokens: &[u32]) -> Result<u32, GpuModelError> {
-        self.run(tokens, true)?;
+        let marks = mem::take(&mut self.marks);
+        self.run(tokens, true, &marks)?;
         let last = self.last();
         Ok(last.gpu.argmax(last.s.best, last.s.best_at)?)
+    }
+
+    /// Snapshot state at these absolute positions during the next prefill,
+    /// so a later prompt sharing exactly that prefix resumes there.
+    pub fn set_marks(&mut self, marks: Vec<usize>) {
+        self.marks = marks;
     }
 
     fn last(&self) -> &Stage {
         &self.stages[self.stages.len() - 1]
     }
 
-    fn run(&mut self, tokens: &[u32], argmax: bool) -> Result<(), GpuModelError> {
+    fn run(&mut self, tokens: &[u32], argmax: bool, marks: &[usize]) -> Result<(), GpuModelError> {
         if self.pos + tokens.len() > self.ctx {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
@@ -268,7 +279,24 @@ impl HybridGpuModel {
             Ok(())
         };
         let snapshot = tokens.len() > 1;
-        for chunk in tokens.chunks(CHUNK) {
+        let start = self.pos;
+        let mut bounds = Vec::new();
+        let mut at = 0;
+        while at < tokens.len() {
+            let mut end = (at + CHUNK).min(tokens.len());
+            if let Some(m) = marks
+                .iter()
+                .filter_map(|m| m.checked_sub(start))
+                .filter(|&m| m > at && m < end)
+                .min()
+            {
+                end = m;
+            }
+            bounds.push(at..end);
+            at = end;
+        }
+        for range in bounds {
+            let chunk = &tokens[range];
             let n = chunk.len();
             let pos = self.pos as u32;
             let slot = snapshot.then(|| {

@@ -58,6 +58,12 @@ impl Model {
         }
     }
 
+    pub fn set_marks(&mut self, marks: Vec<usize>) {
+        if let Model::Hybrid(m) = self {
+            m.set_marks(marks);
+        }
+    }
+
     pub fn forward_argmax(&mut self, tokens: &[u32]) -> Result<u32, GpuModelError> {
         match self {
             Model::Dense(m) => m.forward_argmax(tokens),
@@ -270,6 +276,14 @@ fn generate(
     cache.truncate(start);
     cache.extend_from_slice(&prompt[start..]);
     let prompt_tail = &prompt[start..];
+    if let Some(open) = tok.token("<|im_start|>") {
+        let turns: Vec<usize> = (start + 1..prompt.len())
+            .rev()
+            .filter(|&i| prompt[i] == open)
+            .take(2)
+            .collect();
+        model.set_marks(turns);
+    }
     let stops = stop_tokens(tok);
     let mut rng = Rng(p.seed | 1);
     let mut active = constraint.as_ref().is_some_and(|c| !c.after_think);
