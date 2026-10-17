@@ -67,6 +67,8 @@ struct Pipelines {
     head: PipelineHandle,
     add: PipelineHandle,
     silu: PipelineHandle,
+    store_kv: PipelineHandle,
+    decode: PipelineHandle,
     shaders: Vec<ShaderHandle>,
 }
 
@@ -181,6 +183,16 @@ impl Pipelines {
             head: zsl(&kernels::HEAD_NORM_ROPE, 64)?,
             add: zsl(&kernels::ADD, 256)?,
             silu: zsl(&kernels::SILU_MUL, 256)?,
+            store_kv: zsl(&kernels::STORE_KV, 256)?,
+            decode: pipe(
+                hip,
+                if head_dim == 256 {
+                    "attention_decode_256"
+                } else {
+                    "attention_decode_128"
+                },
+                128,
+            )?,
             gemv: pipe(hip, "gemv_q8_0", 256)?,
             gemm: match pipe(hip, "gemm_q8_0_wmma", 128) {
                 Ok(p) => (p, 128),
@@ -219,7 +231,7 @@ impl GpuModel {
         let pipes = Pipelines::new(dev, cfg.head_dim)?;
         let q8 = [GgmlType::Q8_0];
         let f32s = [GgmlType::F32];
-        let kv_row = cfg.kv_heads * cfg.head_dim * 4;
+        let kv_row = cfg.kv_heads * cfg.head_dim * 2;
         let mut blocks = Vec::with_capacity(cfg.blocks);
         for i in 0..cfg.blocks {
             let t = |name: &str, types: &[GgmlType]| {
@@ -343,7 +355,7 @@ impl GpuModel {
         let pos = self.pos as u32;
         let len = pos + n;
         let (split, splits) = if n == 1 {
-            let split = len.div_ceil(MAX_SPLITS).next_multiple_of(128).max(128);
+            let split = len.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
             (split, len.div_ceil(split))
         } else {
             (len, 1)
@@ -419,16 +431,12 @@ impl GpuModel {
             ));
             ops.push(head(s.q, b.q_norm, c.heads));
             ops.push(head(s.k, b.k_norm, c.kv_heads));
-            let row = u64::from(kvd) * 4;
-            for (src, dst) in [(s.k, b.keys), (s.v, b.values)] {
-                ops.push(Op::Copy(BufferCopyOp {
-                    src,
-                    src_offset: 0,
-                    dst,
-                    dst_offset: u64::from(pos) * row,
-                    len: u64::from(n) * row,
-                }));
-            }
+            ops.push(launch(
+                p.store_kv,
+                &[s.k, s.v, b.keys, b.values],
+                vec![Scalar::U32(n * kvd), Scalar::U32(pos * kvd)],
+                flat(n * kvd),
+            ));
             if let (true, Some(prefill)) = (n > 1, p.prefill) {
                 ops.push(launch(
                     prefill,
@@ -443,6 +451,20 @@ impl GpuModel {
                     ],
                     [c.heads as u32, n.div_ceil(64), 1],
                 ));
+            } else if n == 1 {
+                ops.push(launch(
+                    p.decode,
+                    &[s.q, b.keys, b.values, s.attn, s.part],
+                    vec![
+                        Scalar::U32(len),
+                        Scalar::U32(c.heads as u32),
+                        Scalar::U32((c.heads / c.kv_heads) as u32),
+                        Scalar::U32(kvd),
+                        Scalar::U32(split),
+                        Scalar::F32(1.0 / (c.head_dim as f32).sqrt()),
+                    ],
+                    [c.kv_heads as u32, 1, splits],
+                ));
             } else {
                 ops.push(launch(
                     p.attn,
@@ -453,10 +475,10 @@ impl GpuModel {
                         Scalar::U32(c.heads as u32),
                         Scalar::U32((c.heads / c.kv_heads) as u32),
                         Scalar::U32(kvd),
-                        Scalar::U32(split),
+                        Scalar::U32(len),
                         Scalar::F32(1.0 / (c.head_dim as f32).sqrt()),
                     ],
-                    [c.heads as u32, n, splits],
+                    [c.heads as u32, n, 1],
                 ));
             }
             if splits > 1 {
@@ -566,7 +588,8 @@ impl Drop for GpuModel {
         }
         let p = &self.pipes;
         for pipe in [
-            p.gemv, p.gemm.0, p.attn, p.combine, p.embed, p.rms, p.head, p.add, p.silu,
+            p.gemv, p.gemm.0, p.attn, p.combine, p.embed, p.rms, p.head, p.add, p.silu, p.store_kv,
+            p.decode,
         ] {
             d.destroy_pipeline(pipe);
         }
