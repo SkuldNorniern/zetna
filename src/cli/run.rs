@@ -28,16 +28,13 @@ pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> 
     let mut model = GpuModel::load(device, &g, ctx).map_err(CliError::Model)?;
 
     let start = Instant::now();
-    let mut logits = model.forward(&ids).map_err(CliError::Model)?;
+    let mut next = model.forward_argmax(&ids).map_err(CliError::Model)?;
     let prefill = start.elapsed();
     let start = Instant::now();
     let mut out = io::stdout();
     let mut generated = 0;
     let mut bytes = Vec::new();
     for _ in 0..max_tokens {
-        let next = (0..logits.len())
-            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-            .unwrap_or(0) as u32;
         if Some(next) == tok.eos {
             break;
         }
@@ -50,7 +47,7 @@ pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> 
         let _ = out.flush();
         bytes.drain(..valid);
         generated += 1;
-        logits = model.step(next).map_err(CliError::Model)?;
+        next = model.forward_argmax(&[next]).map_err(CliError::Model)?;
     }
     let decode = start.elapsed();
     println!();

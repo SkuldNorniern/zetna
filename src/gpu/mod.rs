@@ -69,6 +69,7 @@ struct Pipelines {
     silu: PipelineHandle,
     store_kv: PipelineHandle,
     decode: PipelineHandle,
+    argmax: PipelineHandle,
     shaders: Vec<ShaderHandle>,
 }
 
@@ -102,11 +103,14 @@ struct Scratch {
     last: BufferHandle,
     ids: BufferHandle,
     part: BufferHandle,
+    best: BufferHandle,
+    best_at: BufferHandle,
     logits: BufferHandle,
 }
 
 const CHUNK: usize = 512;
 const MAX_SPLITS: u32 = 64;
+const ARGMAX_GROUPS: u32 = 64;
 
 pub struct GpuModel {
     device: Arc<dyn GpuDevice>,
@@ -184,6 +188,7 @@ impl Pipelines {
             add: zsl(&kernels::ADD, 256)?,
             silu: zsl(&kernels::SILU_MUL, 256)?,
             store_kv: zsl(&kernels::STORE_KV, 256)?,
+            argmax: zsl(&kernels::ARGMAX, 256)?,
             decode: pipe(
                 hip,
                 if head_dim == 256 {
@@ -272,6 +277,8 @@ impl GpuModel {
             act: f(cfg.ffn)?,
             last: buffer(dev, cfg.hidden * 4)?,
             ids: f(1)?,
+            best: buffer(dev, ARGMAX_GROUPS as usize * 4)?,
+            best_at: buffer(dev, ARGMAX_GROUPS as usize * 4)?,
             part: buffer(
                 dev,
                 cfg.heads * MAX_SPLITS as usize * (cfg.head_dim + 2) * 4,
@@ -301,13 +308,50 @@ impl GpuModel {
     }
 
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
+        self.run(tokens, false)?;
+        let bytes = self
+            .device
+            .read_buffer(self.s.logits, 0, (self.cfg.vocab * 4) as u64)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
+    }
+
+    pub fn forward_argmax(&mut self, tokens: &[u32]) -> Result<u32, GpuModelError> {
+        self.run(tokens, true)?;
+        let n = u64::from(ARGMAX_GROUPS) * 4;
+        let best = self.device.read_buffer(self.s.best, 0, n)?;
+        let at = self.device.read_buffer(self.s.best_at, 0, n)?;
+        let word = |b: &[u8], i: usize| [b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]];
+        let value = |i: usize| f32::from_le_bytes(word(&best, i));
+        let pick = (0..ARGMAX_GROUPS as usize)
+            .max_by(|&a, &b| value(a).total_cmp(&value(b)).then(b.cmp(&a)))
+            .unwrap_or(0);
+        Ok(u32::from_le_bytes(word(&at, pick)))
+    }
+
+    fn run(&mut self, tokens: &[u32], argmax: bool) -> Result<(), GpuModelError> {
         if self.pos + tokens.len() > self.ctx {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
         for chunk in tokens.chunks(CHUNK) {
             let ids: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
             self.device.write_buffer(self.s.ids, 0, &ids)?;
-            let ops = self.plan(chunk.len() as u32);
+            let mut ops = self.plan(chunk.len() as u32);
+            if argmax {
+                let per = (self.cfg.vocab as u32).div_ceil(ARGMAX_GROUPS);
+                ops.push(Op::Launch {
+                    pipeline: self.pipes.argmax,
+                    buffers: vec![
+                        self.s.logits.index(),
+                        self.s.best.index(),
+                        self.s.best_at.index(),
+                    ],
+                    scalars: vec![Scalar::U32(self.cfg.vocab as u32), Scalar::U32(per)],
+                    grid: [ARGMAX_GROUPS, 1, 1],
+                });
+            }
             let launches: Vec<ComputeOp<'_>> = ops
                 .iter()
                 .map(|op| match op {
@@ -334,13 +378,7 @@ impl GpuModel {
                 .wait(Duration::MAX)?;
             self.pos += chunk.len();
         }
-        let bytes = self
-            .device
-            .read_buffer(self.s.logits, 0, (self.cfg.vocab * 4) as u64)?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect())
+        Ok(())
     }
 
     fn plan(&self, n: u32) -> Vec<Op> {
@@ -559,6 +597,8 @@ impl Drop for GpuModel {
             s.last,
             s.ids,
             s.part,
+            s.best,
+            s.best_at,
             s.logits,
             self.embed,
             self.out_norm,
@@ -589,7 +629,7 @@ impl Drop for GpuModel {
         let p = &self.pipes;
         for pipe in [
             p.gemv, p.gemm.0, p.attn, p.combine, p.embed, p.rms, p.head, p.add, p.silu, p.store_kv,
-            p.decode,
+            p.decode, p.argmax,
         ] {
             d.destroy_pipeline(pipe);
         }

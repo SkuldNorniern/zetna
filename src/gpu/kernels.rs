@@ -112,3 +112,46 @@ pub(super) const STORE_KV: ZslShader = zsl!(
         }
     }
 );
+
+pub(super) const ARGMAX: ZslShader = zsl!(
+    push P { n: u32, per: u32 }
+    @workgroup_size(256)
+    kernel argmax(x: device buffer<f32>, best: device mut buffer<f32>, at: device mut buffer<u32>, p: P) {
+        shared sv: array<f32, 256>
+        shared si: array<f32, 256>
+        let lx = local_id().x
+        let start = group_id().x * p.per
+        let bv: f32 = 0.0 - 3.0e38
+        let bi: f32 = 0.0
+        for j in 0..(p.per + 255) / 256 {
+            let k = j * 256 + lx
+            let i = start + k
+            if k < p.per && i < p.n {
+                let v = x[i]
+                if v > bv {
+                    bv = v
+                    bi = f32(i)
+                }
+            }
+        }
+        sv[lx] = bv
+        si[lx] = bi
+        barrier()
+        for r in 0..8 {
+            let s = 128 >> r
+            if lx < s {
+                let ov = sv[lx + s]
+                let oi = si[lx + s]
+                if ov > sv[lx] || (ov == sv[lx] && oi < si[lx]) {
+                    sv[lx] = ov
+                    si[lx] = oi
+                }
+            }
+            barrier()
+        }
+        if lx == 0 {
+            best[group_id().x] = sv[0]
+            at[group_id().x] = u32(si[0])
+        }
+    }
+);
