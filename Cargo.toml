@@ -1,0 +1,26 @@
+[package]
+name = "zetna"
+description = "Rust-native LLM inference engine on ZenGPU."
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/SkuldNorniern/zetna"
+authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
+
+[features]
+default = ["hip"]
+hip = ["dep:zengpu-hip"]
+
+[dependencies]
+zengpu-hal = { path = "../../../Repository/ZenGPU/zengpu-hal" }
+zengpu-hip = { path = "../../../Repository/ZenGPU/zengpu-hip", optional = true }
+
+[lints.clippy]
+absolute_paths = "deny"
+result_large_err = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
