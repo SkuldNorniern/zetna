@@ -611,9 +611,10 @@ impl HybridGpuModel {
         self.grow(seq, start + tokens.len())?;
         let marks = self.seqs[seq].marks.clone();
         let mut chunks = Vec::new();
+        let size = tokens.len().div_ceil(4).clamp(256, CHUNK);
         let mut at = 0;
         while at < tokens.len() {
-            let mut end = (at + CHUNK).min(tokens.len());
+            let mut end = (at + size).min(tokens.len());
             if let Some(m) = marks
                 .iter()
                 .filter_map(|m| m.checked_sub(start))
@@ -624,9 +625,11 @@ impl HybridGpuModel {
             }
             let pos0 = (start + at) as u32;
             let snaps = &self.seqs[seq].snaps;
-            let slot = (0..SNAPSHOTS)
-                .min_by_key(|&i| snaps[i].map_or(0, |p| p + 1))
-                .unwrap_or(0);
+            let snap = (end == tokens.len() || marks.contains(&(start + end))).then(|| {
+                (0..SNAPSHOTS)
+                    .min_by_key(|&i| snaps[i].map_or(0, |p| p + 1))
+                    .unwrap_or(0)
+            });
             let ids = tokens[at..end].to_vec();
             let embeds = match &self.embed {
                 Some(e) => Some(e.rows(&ids)?),
@@ -647,7 +650,7 @@ impl HybridGpuModel {
                 },
                 embeds,
                 ids,
-                snap: Some((seq, slot)),
+                snap: snap.map(|slot| (seq, slot)),
                 restore: if at == 0 {
                     self.take_restore(&[seq])
                 } else {
@@ -659,7 +662,9 @@ impl HybridGpuModel {
                     Vec::new()
                 },
             });
-            self.seqs[seq].snaps[slot] = Some(start + end);
+            if let Some(slot) = snap {
+                self.seqs[seq].snaps[slot] = Some(start + end);
+            }
             at = end;
         }
         self.run(chunks)?;

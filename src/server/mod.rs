@@ -327,7 +327,7 @@ fn worker(
             let budget = if live.iter().any(|l| ready(&session, l)) {
                 PREFILL_SLICE
             } else {
-                CHUNK
+                8 * CHUNK
             };
             let seq = live[i].seq;
             let need = session.pages_needed(seq, budget.min(session.pending(seq)));
