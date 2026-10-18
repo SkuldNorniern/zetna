@@ -348,6 +348,7 @@ __device__ void dequant(const unsigned char* w, f16* out, unsigned int rows, uns
 }
 
 #if ZETNA_WMMA
+#define GEMM_GROUP 4
 extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     const f16* w, const float* x, float* y, unsigned int n, unsigned int rows,
     unsigned int cols) {
@@ -355,7 +356,10 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     __shared__ f16 bs[128][72];
     unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     unsigned int wm = wave >> 1, wn = wave & 1;
-    unsigned int m0 = blockIdx.y * 128, o0 = blockIdx.x * 128;
+    unsigned int mt = (n + 127) / 128, nt = (rows + 127) / 128;
+    unsigned int span = GEMM_GROUP * nt, first = blockIdx.x / span * GEMM_GROUP;
+    unsigned int size = min(mt - first, (unsigned int)GEMM_GROUP), in = blockIdx.x % span;
+    unsigned int m0 = (first + in % size) * 128, o0 = in / size * 128;
     unsigned int r = tid >> 1, k0 = (tid & 1) * 32;
     bool a_live = m0 + r < n, b_live = o0 + r < rows;
     const float4* xa = (const float4*)(x + (size_t)min(m0 + r, n - 1) * cols + k0);

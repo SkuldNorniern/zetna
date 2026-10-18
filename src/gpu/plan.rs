@@ -435,7 +435,7 @@ impl<'a> Plan<'a> {
                     gemm,
                     &[wh, x, y],
                     vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
-                    [rows.div_ceil(128), n.div_ceil(128), 1],
+                    [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
                 );
             }
             return;
