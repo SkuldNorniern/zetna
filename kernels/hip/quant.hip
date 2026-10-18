@@ -102,32 +102,107 @@ __device__ void gemv(const unsigned char* w0, const unsigned char* w1, const uns
     if (lane == 0) m.y[row] = sum;
 }
 
-template <int T>
+template <int T, int R, int W>
 __device__ void gemv_rows(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
                           const float* x, float* y0, float* y1, float* y2, unsigned int r0,
                           unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
-    constexpr int R = 16;
-    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8);
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8 * W);
     unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
-    unsigned int row = m.block * 8 + g;
-    if (row >= m.rows) return;
-    const unsigned char* r = row_ptr<T>(m.w, row, cols);
-    float sum[R] = {}, v[32];
+    unsigned int row0 = m.block * 8 * W + g * W;
+    if (row0 >= m.rows) return;
+    unsigned int live = min((unsigned int)W, m.rows - row0);
+    float acc[W][R] = {}, v[W][32];
     for (unsigned int c = lane; c < cols / 32; c += 32) {
-        chunk<T>(r, c, v);
+        for (int w = 0; w < W; ++w) {
+            if (w < (int)live) {
+                chunk<T>(row_ptr<T>(m.w, row0 + w, cols), c, v[w]);
+            } else {
+                for (int l = 0; l < 32; ++l) v[w][l] = 0.f;
+            }
+        }
         for (int i = 0; i < R; ++i) {
             if (i >= (int)n) break;
-            const float* xv = x + (size_t)i * cols + c * 32;
-            for (int l = 0; l < 32; ++l) sum[i] += v[l] * xv[l];
+            const float4* xv = (const float4*)(x + (size_t)i * cols + c * 32);
+            for (int q = 0; q < 8; ++q) {
+                float4 a = xv[q];
+                for (int w = 0; w < W; ++w) {
+                    float s = acc[w][i];
+                    s += v[w][4 * q] * a.x;
+                    s += v[w][4 * q + 1] * a.y;
+                    s += v[w][4 * q + 2] * a.z;
+                    s += v[w][4 * q + 3] * a.w;
+                    acc[w][i] = s;
+                }
+            }
         }
     }
     for (int i = 0; i < R; ++i) {
         if (i >= (int)n) break;
-        float t = sum[i];
-        for (int off = 16; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
-        if (lane == 0) m.y[(size_t)i * m.rows + row] = t;
+        for (int w = 0; w < W; ++w) {
+            float t = acc[w][i];
+            for (int off = 16; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
+            if (lane == 0 && w < (int)live) m.y[(size_t)i * m.rows + row0 + w] = t;
+        }
     }
 }
+
+#if ZETNA_WMMA
+template <int T>
+__device__ void gemv_wmma(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                          const float* x, float* y0, float* y1, float* y2, unsigned int r0,
+                          unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
+    constexpr int TK = 256, P = TK + 8;
+    __shared__ _Float16 xs[16][P];
+    __shared__ _Float16 ws[4][16][P];
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 64);
+    unsigned int tid = threadIdx.x, g = tid >> 5, lane = tid & 31;
+    unsigned int out0 = m.block * 64 + g * 16;
+    f8 acc = {};
+    float v[32];
+    for (unsigned int e = tid; e < (16 - n) * (TK / 8); e += 128)
+        *(h8*)&xs[n + e / (TK / 8)][(e % (TK / 8)) * 8] = h8{};
+    for (unsigned int k0 = 0; k0 < cols; k0 += TK) {
+        for (unsigned int e = tid; e < n * (TK / 8); e += 128) {
+            unsigned int i = e / (TK / 8), k = (e % (TK / 8)) * 8;
+            h8 h = {};
+            if (k0 + k < cols) {
+                const float4* src = (const float4*)(x + (size_t)i * cols + k0 + k);
+                float4 q0 = src[0], q1 = src[1];
+                h = h8{(_Float16)q0.x, (_Float16)q0.y, (_Float16)q0.z, (_Float16)q0.w,
+                       (_Float16)q1.x, (_Float16)q1.y, (_Float16)q1.z, (_Float16)q1.w};
+            }
+            *(h8*)&xs[i][k] = h;
+        }
+        for (int j = 0; j < 4; ++j) {
+            unsigned int row = (lane >> 3) + 4 * j, c = (k0 / 32) + (lane & 7);
+            unsigned int o = out0 + row;
+            if (o < m.rows && c < cols / 32) {
+                chunk<T>(row_ptr<T>(m.w, o, cols), c, v);
+            } else {
+                for (int l = 0; l < 32; ++l) v[l] = 0.f;
+            }
+            for (int q = 0; q < 4; ++q) {
+                h8 h;
+                for (int e = 0; e < 8; ++e) h[e] = (_Float16)v[q * 8 + e];
+                *(h8*)&ws[g][row][(lane & 7) * 32 + q * 8] = h;
+            }
+        }
+        __syncthreads();
+        for (int kk = 0; kk < TK / 16; ++kk) {
+            h8 a = *(const h8*)&xs[lane & 15][kk * 16 + (lane >> 4) * 8];
+            h8 b = *(const h8*)&ws[g][lane & 15][kk * 16 + (lane >> 4) * 8];
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+        }
+        __syncthreads();
+    }
+    unsigned int o = out0 + (lane & 15);
+    if (o >= m.rows) return;
+    for (int e = 0; e < 8; ++e) {
+        unsigned int i = (lane >> 4) * 8 + e;
+        if (i < n) m.y[(size_t)i * m.rows + o] = acc[e];
+    }
+}
+#endif
 
 template <int T>
 __device__ void gemv_silu(const unsigned char* w, const float* gate, const float* up, float* y,
@@ -327,6 +402,15 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
 }
 #endif
 
+#define ROWS2_W 1
+#define ROWS4_W 4
+#define ROWS8_W 4
+#define ROWS16_W 2
+#define GEMV_ROWS(NAME, T, R, W)                                                                  \
+    extern "C" __global__ __launch_bounds__(256) void gemv_rows##R##_##NAME(                      \
+        PICKED_ARGS, unsigned int n, unsigned int cols) {                                        \
+        gemv_rows<T, R, W>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                       \
+    }
 #define PICKED_ARGS                                                                               \
     const unsigned char *w0, const unsigned char *w1, const unsigned char *w2, const float *x,    \
         float *y0, float *y1, float *y2, unsigned int r0, unsigned int r1, unsigned int r2
@@ -335,6 +419,10 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     extern "C" __global__ __launch_bounds__(128) void gemm_wmma_##NAME(PICKED_ARGS, unsigned int n, \
                                                                        unsigned int cols) {       \
         gemm_wmma<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                             \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(128) void gemv_wmma_##NAME(PICKED_ARGS, unsigned int n, \
+                                                                       unsigned int cols) {       \
+        gemv_wmma<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                             \
     }
 #else
 #define WMMA_ENTRY(NAME, T)
@@ -344,10 +432,10 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     extern "C" __global__ __launch_bounds__(256) void gemv_##NAME(PICKED_ARGS, unsigned int cols) { \
         gemv<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, cols);                                     \
     }                                                                                             \
-    extern "C" __global__ __launch_bounds__(256) void gemv_rows_##NAME(PICKED_ARGS, unsigned int n, \
-                                                                       unsigned int cols) {       \
-        gemv_rows<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                             \
-    }                                                                                             \
+    GEMV_ROWS(NAME, T, 2, ROWS2_W)                                                             \
+    GEMV_ROWS(NAME, T, 4, ROWS4_W)                                                             \
+    GEMV_ROWS(NAME, T, 8, ROWS8_W)                                                             \
+    GEMV_ROWS(NAME, T, 16, ROWS16_W)                                                           \
     extern "C" __global__ __launch_bounds__(256) void gemv_silu_##NAME(                          \
         const unsigned char* w, const float* gate, const float* up, float* y, unsigned int rows,  \
         unsigned int cols) {                                                                      \
@@ -426,6 +514,12 @@ extern "C" __global__ __launch_bounds__(128) void gemm_wmma_q8_0(
                 if (r < n) m.y[(size_t)r * rows + col] = acc[i][j][e];
             }
         }
+}
+#endif
+#if ZETNA_WMMA
+extern "C" __global__ __launch_bounds__(128) void gemv_wmma_q8_0(PICKED_ARGS, unsigned int n,
+                                                                 unsigned int cols) {
+    gemv_wmma<Q8_0>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);
 }
 #endif
 MATMUL(iq4_nl, IQ4_NL)

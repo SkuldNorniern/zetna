@@ -18,6 +18,9 @@ pub(super) const ARGMAX_GROUPS: u32 = 64;
 pub const MAX_BATCH: usize = 8;
 /// Most rows one decode step carries: every sequence's token and drafts.
 pub const MAX_ROWS: usize = 16;
+/// Multi-row gemv kernels: most rows each takes, and weight rows per wave
+/// (`ROWS*_W` in quant.hip).
+const ROWS: [(u32, u32); 4] = [(2, 1), (4, 4), (8, 4), (16, 2)];
 
 pub(super) const QUANTS: [(GgmlType, &str); 6] = [
     (GgmlType::Q8_0, "q8_0"),
@@ -209,7 +212,8 @@ impl Drop for Gpu {
 
 pub(super) struct Matmul {
     gemv: PipelineHandle,
-    gemv_rows: PipelineHandle,
+    gemv_rows: [PipelineHandle; 4],
+    gemv_wmma: Option<PipelineHandle>,
     gemv_silu: PipelineHandle,
     gemm: PipelineHandle,
     embed: PipelineHandle,
@@ -248,7 +252,13 @@ impl Kernels {
                 ty,
                 Matmul {
                     gemv: gpu.pipe(hip, &format!("gemv_{name}"), 256)?,
-                    gemv_rows: gpu.pipe(hip, &format!("gemv_rows_{name}"), 256)?,
+                    gemv_wmma: gpu.pipe(hip, &format!("gemv_wmma_{name}"), 128).ok(),
+                    gemv_rows: [
+                        gpu.pipe(hip, &format!("gemv_rows2_{name}"), 256)?,
+                        gpu.pipe(hip, &format!("gemv_rows4_{name}"), 256)?,
+                        gpu.pipe(hip, &format!("gemv_rows8_{name}"), 256)?,
+                        gpu.pipe(hip, &format!("gemv_rows16_{name}"), 256)?,
+                    ],
                     gemv_silu: gpu.pipe(hip, &format!("gemv_silu_{name}"), 256)?,
                     gemm,
                     embed: gpu.pipe(hip, &format!("embed_{name}"), 256)?,
@@ -438,7 +448,14 @@ impl<'a> Plan<'a> {
                     acc
                 });
         let rows_gemv = n as usize <= MAX_ROWS;
-        let per = if rows_gemv { 8 } else { 64 };
+        let class = ROWS.iter().position(|&(cap, _)| n <= cap).unwrap_or(3);
+        let wmma = m.gemv_wmma.filter(|_| rows_gemv && n > ROWS[2].0);
+        let per = match n {
+            _ if wmma.is_some() => 64,
+            1 => 8,
+            _ if rows_gemv => 8 * ROWS[class].1,
+            _ => 64,
+        };
         let blocks: u32 = r.iter().map(|r| r.div_ceil(per)).sum();
         let mut scalars: Vec<Scalar> = r.iter().map(|&r| Scalar::U32(r)).collect();
         if n > 1 {
@@ -446,8 +463,9 @@ impl<'a> Plan<'a> {
         }
         scalars.push(Scalar::U32(cols));
         let (pipe, groups) = match n {
+            _ if let Some(p) = wmma => (p, 1),
             1 => (m.gemv, 1),
-            _ if rows_gemv => (m.gemv_rows, 1),
+            _ if rows_gemv => (m.gemv_rows[class], 1),
             _ => (m.gemm, n.div_ceil(64)),
         };
         self.launch(

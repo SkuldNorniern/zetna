@@ -180,10 +180,11 @@ mod tests {
             gpu.device.write_buffer(xnb, 0, &xn).unwrap();
             let y3b = gpu.buffer(3 * rows * 4).unwrap();
             let ynb = gpu.buffer(wide_n * rows * 4).unwrap();
+            let y12b = gpu.buffer(12 * rows * 4).unwrap();
             let scratch = gpu.buffer(rows * cols * 2).unwrap();
             let w8 = Weight { buf: wb, ty };
             let (r32, c32) = (rows as u32, cols as u32);
-            for (n, y) in [(1, yb), (3, y3b), (wide_n, ynb)] {
+            for (n, y) in [(1, yb), (3, y3b), (12, y12b), (wide_n, ynb)] {
                 let mut p = Plan::new(&k, n as u32);
                 p.dequant = Some(scratch);
                 p.matmul(w8, if n == 1 { xb } else { xnb }, y, r32, c32);
@@ -192,6 +193,7 @@ mod tests {
             let got = gpu.read_f32(yb, rows).unwrap();
             let got3 = gpu.read_f32(y3b, 3 * rows).unwrap();
             let gotn = gpu.read_f32(ynb, wide_n * rows).unwrap();
+            let got12 = gpu.read_f32(y12b, 12 * rows).unwrap();
             for r in 0..rows {
                 let want: f32 = w[r * cols..(r + 1) * cols]
                     .iter()
@@ -207,6 +209,11 @@ mod tests {
                 assert!(
                     (few - want).abs() <= 1e-3 * want.abs().max(1.0),
                     "{name} rows gemv row {r}: {few} vs {want}"
+                );
+                let mid = got12[11 * rows + r];
+                assert!(
+                    (mid - want).abs() <= 2e-2 * want.abs().max(1.0),
+                    "{name} wmma gemv row {r}: {mid} vs {want}"
                 );
                 let wide = gotn[(wide_n - 1) * rows + r];
                 assert!(
