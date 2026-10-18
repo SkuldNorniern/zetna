@@ -2,7 +2,7 @@ mod pretokenize;
 mod unicode_tables;
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::{error, fmt};
 
 use crate::gguf::{Array, GgufFile, Value};
@@ -63,7 +63,20 @@ impl error::Error for TokenizerError {}
 
 const PRE_TOKENIZERS: [&str; 2] = ["qwen2", "qwen35"];
 
+/// How plain text becomes BPE symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// GPT-2: regex pre-split, bytes mapped to printable chars.
+    Bytes,
+    /// SentencePiece-like BPE (gemma4): spaces as `▁`, raw UTF-8 chars,
+    /// `<0xXX>` byte fallback, only newline runs split words.
+    Spm,
+}
+
+const SPACE: char = '\u{2581}';
+
 pub struct Tokenizer {
+    style: Style,
     pieces: Vec<String>,
     kinds: Vec<TokenKind>,
     index: HashMap<String, u32>,
@@ -113,14 +126,16 @@ impl Tokenizer {
             .get("tokenizer.ggml.model")
             .and_then(Value::as_str)
             .ok_or(TokenizerError::MissingKey("tokenizer.ggml.model"))?;
-        if model != "gpt2" {
-            return Err(TokenizerError::UnsupportedModel(model.to_string()));
-        }
+        let style = match model {
+            "gpt2" => Style::Bytes,
+            "gemma4" => Style::Spm,
+            _ => return Err(TokenizerError::UnsupportedModel(model.to_string())),
+        };
         let pre = g
             .get("tokenizer.ggml.pre")
             .and_then(Value::as_str)
             .unwrap_or("default");
-        if !PRE_TOKENIZERS.contains(&pre) {
+        if style == Style::Bytes && !PRE_TOKENIZERS.contains(&pre) {
             return Err(TokenizerError::UnsupportedPreTokenizer(pre.to_string()));
         }
 
@@ -168,7 +183,10 @@ impl Tokenizer {
         let mut byte_token = [None; 256];
         let mut char_byte = HashMap::with_capacity(256);
         for (b, &c) in byte_char.iter().enumerate() {
-            byte_token[b] = index.get(c.encode_utf8(&mut [0; 4]) as &str).copied();
+            byte_token[b] = match style {
+                Style::Bytes => index.get(c.encode_utf8(&mut [0; 4]) as &str).copied(),
+                Style::Spm => index.get(&format!("<0x{b:02X}>")).copied(),
+            };
             char_byte.insert(c, b as u8);
         }
 
@@ -184,10 +202,12 @@ impl Tokenizer {
         Ok(Self {
             bos: token_id(g, "tokenizer.ggml.bos_token_id"),
             eos: token_id(g, "tokenizer.ggml.eos_token_id"),
-            add_bos: matches!(
-                g.get("tokenizer.ggml.add_bos_token"),
-                Some(Value::Bool(true))
-            ),
+            add_bos: style == Style::Spm
+                || matches!(
+                    g.get("tokenizer.ggml.add_bos_token"),
+                    Some(Value::Bool(true))
+                ),
+            style,
             pieces,
             kinds,
             index,
@@ -247,8 +267,84 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        if self.style == Style::Spm {
+            let text = text.replace(' ', "\u{2581}");
+            let mut rest = text.as_str();
+            while let Some(c) = rest.chars().next() {
+                let newline = c == '\n';
+                let end = rest
+                    .find(|ch: char| (ch == '\n') != newline)
+                    .unwrap_or(rest.len());
+                let word = &rest[..end];
+                match self.index.get(word).filter(|_| newline) {
+                    Some(&id) => out.push(id),
+                    None => self.encode_chars(word, out),
+                }
+                rest = &rest[end..];
+            }
+            return;
+        }
         for (a, b) in pretokenize::split(text) {
             self.encode_word(&text.as_bytes()[a..b], out);
+        }
+    }
+
+    /// BPE over the UTF-8 chars of `word`; a char with no token falls back
+    /// to its `<0xXX>` byte tokens and takes no part in merges.
+    fn encode_chars(&self, word: &str, out: &mut Vec<u32>) {
+        let mut sym: Vec<Option<u32>> = Vec::new();
+        let mut raw: Vec<&str> = Vec::new();
+        for (at, c) in word.char_indices() {
+            let text = &word[at..at + c.len_utf8()];
+            sym.push(self.index.get(text).copied());
+            raw.push(text);
+        }
+        let n = sym.len();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut heap = BinaryHeap::new();
+        let pair = |sym: &[Option<u32>], l: usize, r: usize| match (sym[l], sym[r]) {
+            (Some(a), Some(b)) => self.merges.get(&(a, b)).copied(),
+            _ => None,
+        };
+        for i in 0..n.saturating_sub(1) {
+            if let Some((rank, id)) = pair(&sym, i, i + 1) {
+                heap.push(Reverse((rank, i, i + 1, id)));
+            }
+        }
+        while let Some(Reverse((_, l, r, id))) = heap.pop() {
+            if next[l] != r || pair(&sym, l, r).map(|m| m.1) != Some(id) {
+                continue;
+            }
+            sym[l] = Some(id);
+            next[l] = next[r];
+            if next[r] < n {
+                prev[next[r]] = l;
+            }
+            sym[r] = None;
+            raw[r] = "";
+            if prev[l] < n
+                && let Some((rank, id)) = pair(&sym, prev[l], l)
+            {
+                heap.push(Reverse((rank, prev[l], l, id)));
+            }
+            if next[l] < n
+                && let Some((rank, id)) = pair(&sym, l, next[l])
+            {
+                heap.push(Reverse((rank, l, next[l], id)));
+            }
+        }
+        let mut i = 0;
+        while i < n {
+            match sym[i] {
+                Some(id) => out.push(id),
+                None => out.extend(
+                    raw[i]
+                        .bytes()
+                        .filter_map(|b| self.byte_token[usize::from(b)]),
+                ),
+            }
+            i = next[i];
         }
     }
 
@@ -281,8 +377,23 @@ impl Tokenizer {
         let Some(piece) = self.pieces.get(id as usize) else {
             return;
         };
-        match self.kinds[id as usize] {
-            TokenKind::Normal | TokenKind::Byte => {
+        match (self.style, self.kinds[id as usize]) {
+            (Style::Spm, TokenKind::Normal) => {
+                for c in piece.chars() {
+                    let c = if c == SPACE { ' ' } else { c };
+                    out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            (Style::Spm, TokenKind::Byte) => {
+                if let Some(b) = piece
+                    .strip_prefix("<0x")
+                    .and_then(|h| h.strip_suffix('>'))
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                {
+                    out.push(b);
+                }
+            }
+            (_, TokenKind::Normal | TokenKind::Byte) => {
                 for c in piece.chars() {
                     match self.char_byte.get(&c) {
                         Some(&b) => out.push(b),
@@ -290,8 +401,8 @@ impl Tokenizer {
                     }
                 }
             }
-            TokenKind::Control | TokenKind::UserDefined => out.extend(piece.as_bytes()),
-            TokenKind::Unknown | TokenKind::Unused => {}
+            (_, TokenKind::Control | TokenKind::UserDefined) => out.extend(piece.as_bytes()),
+            (_, TokenKind::Unknown | TokenKind::Unused) => {}
         }
     }
 
@@ -345,7 +456,8 @@ mod tests {
             let want: Vec<u32> = ids.split_whitespace().map(|s| s.parse().unwrap()).collect();
             let got = tok.encode(&text, true);
             assert_eq!(got, want, "{text:?}");
-            assert_eq!(tok.decode(&got), text, "round trip {text:?}");
+            let body = &got[usize::from(tok.add_bos)..];
+            assert_eq!(tok.decode(body), text, "round trip {text:?}");
         }
     }
 
@@ -353,6 +465,15 @@ mod tests {
     fn matches_llama_cpp_on_qwen3() {
         if let Some(tok) = qwen3() {
             check_fixture(&tok, "qwen3.txt");
+        }
+    }
+
+    #[test]
+    fn matches_llama_cpp_on_gemma4() {
+        if let Some(tok) =
+            local("lmstudio-community/gemma-4-31B-it-GGUF/gemma-4-31B-it-Q4_K_M.gguf")
+        {
+            check_fixture(&tok, "gemma4.txt");
         }
     }
 
