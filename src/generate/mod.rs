@@ -66,6 +66,27 @@ impl Model {
         }
     }
 
+    pub fn has_draft(&self) -> bool {
+        matches!(self, Model::Hybrid(m) if m.has_draft())
+    }
+
+    pub fn commit(&mut self, seq: usize, kept: usize) {
+        if let Model::Hybrid(m) = self {
+            m.commit(seq, kept);
+        }
+    }
+
+    pub fn draft(
+        &mut self,
+        rows: &[(usize, u32)],
+        head: bool,
+    ) -> Result<Vec<Option<u32>>, GpuModelError> {
+        match self {
+            Model::Dense(_) => Ok(vec![None; rows.len()]),
+            Model::Hybrid(m) => m.draft(rows, head),
+        }
+    }
+
     pub fn rewind(&mut self, seq: usize, keep: usize) -> Result<usize, GpuModelError> {
         match self {
             Model::Dense(m) => Ok(m.rewind(keep)),
@@ -246,6 +267,8 @@ pub struct Reply {
     sent: usize,
     pub count: usize,
     pub reasoning: usize,
+    /// Drafts verified and drafts accepted.
+    pub drafts: (usize, usize),
 }
 
 impl Reply {
@@ -264,6 +287,7 @@ impl Reply {
             sent: 0,
             count: 0,
             reasoning: 0,
+            drafts: (0, 0),
         }
     }
 
@@ -430,6 +454,45 @@ impl Reply {
         None
     }
 
+    /// Pick from `out` rows `first..` that this reply fed, its next token
+    /// and then `draft`; returns how many fed rows to keep, and the next
+    /// token to feed or why the reply ended.
+    pub fn verify(
+        &mut self,
+        tok: &Tokenizer,
+        out: &Decoded,
+        first: usize,
+        draft: Option<u32>,
+        emit: &mut dyn FnMut(&str) -> bool,
+    ) -> (usize, Result<u32, Finish>) {
+        let vocab = out.logits.as_ref().map_or(0, |v| v.len() / out.next.len());
+        let row = |k: usize| {
+            out.logits
+                .as_ref()
+                .map(|v| &v[(first + k) * vocab..(first + k + 1) * vocab])
+        };
+        let Some(t1) = self.choose(out.next[first], row(0)) else {
+            return (1, Err(Finish::Stop));
+        };
+        if let Some(f) = self.accept(tok, t1, emit) {
+            return (1, Err(f));
+        }
+        if draft.is_some() {
+            self.drafts.0 += 1;
+        }
+        if draft != Some(t1) {
+            return (1, Ok(t1));
+        }
+        self.drafts.1 += 1;
+        let Some(t2) = self.choose(out.next[first + 1], row(1)) else {
+            return (2, Err(Finish::Stop));
+        };
+        match self.accept(tok, t2, emit) {
+            Some(f) => (2, Err(f)),
+            None => (2, Ok(t2)),
+        }
+    }
+
     /// Stream any held-back text once the reply ended.
     pub fn flush(&mut self, finish: Finish, emit: &mut dyn FnMut(&str) -> bool) {
         if finish != Finish::Cancelled && self.text.len() > self.sent {
@@ -443,6 +506,8 @@ impl Reply {
 /// with an earlier one on the same sequence skips that prefix.
 pub struct Session {
     pub model: Model,
+    /// Draft with the model's MTP head and verify drafts in the next pass.
+    pub speculate: bool,
     caches: Vec<Vec<u32>>,
     todo: Vec<Vec<u32>>,
     used: Vec<u64>,
@@ -453,6 +518,7 @@ impl Session {
     pub fn new(model: Model) -> Self {
         let n = model.seqs();
         Self {
+            speculate: model.has_draft(),
             model,
             caches: vec![Vec::new(); n],
             todo: vec![Vec::new(); n],
@@ -553,6 +619,34 @@ impl Session {
         r
     }
 
+    /// Keep `kept` of the `fed` tokens `seq` took in its last step.
+    pub fn commit(&mut self, seq: usize, fed: usize, kept: usize) {
+        if kept < fed {
+            let c = &mut self.caches[seq];
+            c.truncate(c.len() - (fed - kept));
+        }
+        self.model.commit(seq, kept);
+    }
+
+    /// Drafts for each `(seq, next)` when `head`, or none when not
+    /// speculating; the draft head's cache keeps up either way.
+    pub fn draft(
+        &mut self,
+        rows: &[(usize, u32)],
+        head: bool,
+    ) -> Result<Vec<Option<u32>>, GpuModelError> {
+        if !self.speculate {
+            return Ok(vec![None; rows.len()]);
+        }
+        let r = self.model.draft(rows, head);
+        if r.is_err() {
+            for &(seq, _) in rows {
+                self.forget(seq);
+            }
+        }
+        r
+    }
+
     /// Drop what `seq` holds so it starts fresh next time.
     pub fn forget(&mut self, seq: usize) {
         self.caches[seq].clear();
@@ -579,18 +673,21 @@ impl Session {
         }
         let mut reply = Reply::new(tok, p.clone(), constraint);
         let mut input = prompt[prompt.len() - 1];
+        let mut draft = None;
         let finish = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Finish::Cancelled;
             }
-            let out = self.step(&[(seq, input)], reply.wants_logits())?;
-            let Some(next) = reply.choose(out.next[0], out.logits.as_deref()) else {
-                break Finish::Stop;
-            };
-            if let Some(f) = reply.accept(tok, next, &mut emit) {
-                break f;
+            let mut rows = vec![(seq, input)];
+            rows.extend(draft.map(|d| (seq, d)));
+            let out = self.step(&rows, reply.wants_logits())?;
+            let (kept, next) = reply.verify(tok, &out, 0, draft, &mut emit);
+            self.commit(seq, rows.len(), kept);
+            match next {
+                Ok(t) => input = t,
+                Err(f) => break f,
             }
-            input = next;
+            draft = self.draft(&[(seq, input)], true)?[0];
         };
         reply.flush(finish, &mut emit);
         Ok(Outcome {
@@ -668,6 +765,54 @@ mod tests {
                 .generate(&tok, &b, &p, None, &cancel, |_| true)
                 .unwrap();
             assert_eq!(reused.text, fresh.text, "{name}");
+        }
+    }
+
+    #[test]
+    fn speculative_decode_matches_plain_greedy() {
+        let Some(home) = env::var_os("HOME") else {
+            return;
+        };
+        let Ok(inst) = HipInstance::new() else { return };
+        let path = PathBuf::from(home).join(
+            ".lmstudio/models/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/Qwen3.8-27B-Uncensored-Q4_K_M.gguf",
+        );
+        if !path.exists() {
+            return;
+        }
+        let g = GgufFile::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let devices: Vec<Arc<dyn GpuDevice>> = inst
+            .enumerate_adapters()
+            .into_iter()
+            .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
+            .collect();
+        let prompt = tok.encode(
+            "<|im_start|>user\nList the planets of the solar system with one fact each.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            false,
+        );
+        let p = Params {
+            max_tokens: 96,
+            ..Params::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut s = Session::new(Model::load(&devices, &g, 2048, 2, Some(8192)).unwrap());
+        assert!(s.speculate);
+        s.speculate = false;
+        let plain = s
+            .generate(&tok, &prompt, &p, None, &cancel, |_| true)
+            .unwrap();
+        s.speculate = true;
+        for max_tokens in [93, 94, 95, 96, 96] {
+            let q = Params {
+                max_tokens,
+                ..p.clone()
+            };
+            let spec = s
+                .generate(&tok, &prompt, &q, None, &cancel, |_| true)
+                .unwrap();
+            assert!(spec.cached_tokens > 0);
+            assert!(plain.text.starts_with(&spec.text), "{max_tokens}");
         }
     }
 

@@ -14,8 +14,10 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 
 pub(super) const ARGMAX_GROUPS: u32 = 64;
-/// Most rows one decode step carries.
+/// Most sequences decoding together.
 pub const MAX_BATCH: usize = 8;
+/// Most rows one decode step carries: every sequence's token and drafts.
+pub const MAX_ROWS: usize = 16;
 
 pub(super) const QUANTS: [(GgmlType, &str); 6] = [
     (GgmlType::Q8_0, "q8_0"),
@@ -407,7 +409,7 @@ impl<'a> Plan<'a> {
     fn matmul_group(&mut self, mats: &[(Weight, BufferHandle, u32)], x: BufferHandle, cols: u32) {
         let n = self.n;
         let m = self.k.mm(mats[0].0.ty);
-        let wide = n as usize > MAX_BATCH && mats[0].0.ty != GgmlType::Q8_0;
+        let wide = n as usize > MAX_ROWS && mats[0].0.ty != GgmlType::Q8_0;
         if let (true, Some(gemm), Some(wh)) = (wide, self.k.gemm_f16, self.dequant) {
             for &(w, y, rows) in mats {
                 self.launch(
@@ -435,7 +437,7 @@ impl<'a> Plan<'a> {
                     acc.2.push(r);
                     acc
                 });
-        let rows_gemv = n as usize <= MAX_BATCH;
+        let rows_gemv = n as usize <= MAX_ROWS;
         let per = if rows_gemv { 8 } else { 64 };
         let blocks: u32 = r.iter().map(|r| r.div_ceil(per)).sum();
         let mut scalars: Vec<Scalar> = r.iter().map(|&r| Scalar::U32(r)).collect();

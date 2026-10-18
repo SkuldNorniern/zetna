@@ -106,7 +106,7 @@ template <int T>
 __device__ void gemv_rows(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
                           const float* x, float* y0, float* y1, float* y2, unsigned int r0,
                           unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
-    constexpr int R = 8;
+    constexpr int R = 16;
     Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8);
     unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
     unsigned int row = m.block * 8 + g;

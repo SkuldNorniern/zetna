@@ -196,13 +196,15 @@ pub(super) const ADD_RMS_NORM: ZslShader = zsl!(
 );
 
 pub(super) const CONV_SILU: ZslShader = zsl!(
-    push P { n: u32, channels: u32 }
+    push P { channels: u32, drafts: u32 }
     @workgroup_size(256)
-    kernel conv_silu(x: device buffer<f32>, w: device buffer<f32>, hist: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, p: P, id: global_id) {
+    kernel conv_silu(x: device buffer<f32>, w: device buffer<f32>, hist: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, groups: device buffer<u32>, spec: device mut buffer<f32>, p: P, id: global_id) {
         let c = id.x
         if c < p.channels {
-            let t0 = id.y * p.n
-            let hb = meta[t0 * 2 + 1] * 3 * p.channels + c
+            let t0 = groups[id.y * 2]
+            let n = groups[id.y * 2 + 1]
+            let slot = meta[t0 * 2 + 1]
+            let hb = slot * 3 * p.channels + c
             let h0 = hist[hb]
             let h1 = hist[hb + p.channels]
             let h2 = hist[hb + 2 * p.channels]
@@ -210,7 +212,7 @@ pub(super) const CONV_SILU: ZslShader = zsl!(
             let w1 = w[c * 4 + 1]
             let w2 = w[c * 4 + 2]
             let w3 = w[c * 4 + 3]
-            for j in 0..p.n {
+            for j in 0..n {
                 let t = t0 + j
                 let v = x[t * p.channels + c]
                 let s = w0 * h0 + w1 * h1 + w2 * h2 + w3 * v
@@ -218,6 +220,12 @@ pub(super) const CONV_SILU: ZslShader = zsl!(
                 h0 = h1
                 h1 = h2
                 h2 = v
+                if j < p.drafts && j + 1 < n {
+                    let kb = (slot * p.drafts + j) * 3 * p.channels + c
+                    spec[kb] = h0
+                    spec[kb + p.channels] = h1
+                    spec[kb + 2 * p.channels] = h2
+                }
             }
             hist[hb] = h0
             hist[hb + p.channels] = h1
@@ -366,6 +374,39 @@ pub(super) const SIGMOID_GATE: ZslShader = zsl!(
             let j = i - head * p.d
             let g = qg[head * 2 * p.d + p.d + j]
             x[i] = x[i] / (1.0 + exp(0.0 - g))
+        }
+    }
+);
+
+pub(super) const MTP_CONCAT: ZslShader = zsl!(
+    push P { n: u32, eps: f32 }
+    @workgroup_size(256)
+    kernel mtp_concat(e: device buffer<f32>, h: device buffer<f32>, we: device buffer<f32>, wh: device buffer<f32>, out: device mut buffer<f32>, p: P) {
+        let lx = local_id().x
+        let base = group_id().x * p.n
+        let se: f32 = 0.0
+        let sh: f32 = 0.0
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                let a = e[base + i]
+                let b = h[base + i]
+                se = se + a * a
+                sh = sh + b * b
+            }
+        }
+        let te = workgroup_reduce_add(se)
+        barrier()
+        let th = workgroup_reduce_add(sh)
+        let ie = 1.0 / sqrt(te / f32(p.n) + p.eps)
+        let ih = 1.0 / sqrt(th / f32(p.n) + p.eps)
+        let ob = group_id().x * 2 * p.n
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                out[ob + i] = e[base + i] * ie * we[i]
+                out[ob + p.n + i] = h[base + i] * ih * wh[i]
+            }
         }
     }
 );

@@ -12,7 +12,7 @@ use crate::model::ModelError;
 
 pub use dense::{CHUNK, GpuModel, PAGE};
 pub use hybrid::{Decoded, HybridGpuModel};
-pub use plan::MAX_BATCH;
+pub use plan::{MAX_BATCH, MAX_ROWS};
 
 #[derive(Debug)]
 pub enum GpuModelError {
@@ -172,7 +172,7 @@ mod tests {
                 )
                 .unwrap();
             let yb = gpu.buffer(rows * 4).unwrap();
-            let wide_n = MAX_BATCH + 1;
+            let wide_n = MAX_ROWS + 1;
             let xn: Vec<u8> = (0..wide_n)
                 .flat_map(|_| x.iter().flat_map(|v| v.to_le_bytes()))
                 .collect();

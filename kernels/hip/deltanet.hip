@@ -1,14 +1,16 @@
 template <int K>
 __device__ void delta_rule(const float* mixed, const float* decay, const float* beta, float* state,
-                           float* out, const unsigned int* meta, unsigned int n,
-                           unsigned int k_heads, unsigned int v_heads, unsigned int channels) {
+                           float* out, const unsigned int* meta, const unsigned int* groups,
+                           float* spec, unsigned int drafts, unsigned int k_heads,
+                           unsigned int v_heads, unsigned int channels) {
     __shared__ float qs[K];
     __shared__ float ks[K];
     unsigned int j = blockIdx.x, b = threadIdx.x;
     unsigned int kh = j % k_heads;
     unsigned int kd = k_heads * K;
-    unsigned int t0 = blockIdx.y * n;
-    float* sj = state + ((size_t)meta[2 * t0 + 1] * v_heads + j) * K * K;
+    unsigned int t0 = groups[2 * blockIdx.y], n = groups[2 * blockIdx.y + 1];
+    unsigned int slot = meta[2 * t0 + 1];
+    float* sj = state + ((size_t)slot * v_heads + j) * K * K;
     float s[K];
     for (int a = 0; a < K; ++a) s[a] = sj[a * K + b];
     for (unsigned int t = t0; t < t0 + n; ++t) {
@@ -31,13 +33,19 @@ __device__ void delta_rule(const float* mixed, const float* decay, const float* 
             o += s[a] * qs[a];
         }
         out[(size_t)t * v_heads * K + j * K + b] = o;
+        unsigned int step = t - t0;
+        if (step < drafts && t + 1 < t0 + n) {
+            float* keep = spec + (((size_t)slot * drafts + step) * v_heads + j) * K * K;
+            for (int a = 0; a < K; ++a) keep[a * K + b] = s[a];
+        }
     }
     for (int a = 0; a < K; ++a) sj[a * K + b] = s[a];
 }
 
 extern "C" __global__ __launch_bounds__(128) void delta_rule_128(
     const float* mixed, const float* decay, const float* beta, float* state, float* out,
-    const unsigned int* meta, unsigned int n, unsigned int k_heads, unsigned int v_heads,
-    unsigned int channels) {
-    delta_rule<128>(mixed, decay, beta, state, out, meta, n, k_heads, v_heads, channels);
+    const unsigned int* meta, const unsigned int* groups, float* spec, unsigned int drafts,
+    unsigned int k_heads, unsigned int v_heads, unsigned int channels) {
+    delta_rule<128>(mixed, decay, beta, state, out, meta, groups, spec, drafts, k_heads, v_heads,
+                    channels);
 }

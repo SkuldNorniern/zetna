@@ -81,6 +81,7 @@ struct Shared {
 }
 
 /// `names[0]` is the advertised model id; the rest are accepted aliases.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     model: Model,
     tok: Tokenizer,
@@ -89,6 +90,7 @@ pub fn serve(
     defaults: Defaults,
     ctx: usize,
     addr: &str,
+    draft: bool,
 ) -> Result<(), ServerError> {
     let listener = TcpListener::bind(addr).map_err(ServerError::Bind)?;
     let (tx, rx) = channel();
@@ -96,7 +98,7 @@ pub fn serve(
     let grammar = tok
         .eos
         .and_then(|eos| Grammar::new(Arc::clone(&tok), eos).ok());
-    thread::spawn(move || worker(model, tok, grammar, ctx, rx));
+    thread::spawn(move || worker(model, tok, grammar, ctx, draft, rx));
     let name = names.remove(0);
     let shared = Arc::new(Shared {
         name,
@@ -116,6 +118,10 @@ pub fn serve(
     Ok(())
 }
 
+/// Most decoding sequences that still draft; past this the batch is
+/// compute bound and verifying drafts costs more than it saves.
+const DRAFT_MAX: usize = 2;
+
 /// Prompt tokens prefilled between decode steps while other replies stream.
 const PREFILL_SLICE: usize = 1024;
 
@@ -128,6 +134,7 @@ struct Live {
     cached: usize,
     admitted: Instant,
     decoding: Option<Instant>,
+    draft: Option<u32>,
 }
 
 impl Live {
@@ -141,8 +148,12 @@ impl Live {
         } else {
             0.0
         };
+        let accept = match self.reply.drafts {
+            (0, _) => String::new(),
+            (d, a) => format!(", drafts {}% accepted", a * 100 / d),
+        };
         eprintln!(
-            "zetna: {} {end}, {} tokens, prefill {} ({} cached) {prefill:.1}s, decode {rate:.1} tok/s",
+            "zetna: {} {end}, {} tokens, prefill {} ({} cached) {prefill:.1}s, decode {rate:.1} tok/s{accept}",
             self.job.tag(),
             self.reply.count,
             self.prompt_tokens - self.cached,
@@ -232,9 +243,11 @@ fn worker(
     tok: Arc<Tokenizer>,
     grammar: Option<Grammar>,
     ctx: usize,
+    draft: bool,
     jobs: Receiver<Job>,
 ) {
     let mut session = Session::new(model);
+    session.speculate &= draft;
     let mut queue: VecDeque<Waiting> = VecDeque::new();
     let mut live: Vec<Live> = Vec::new();
     loop {
@@ -285,6 +298,7 @@ fn worker(
                         job: w.job,
                         admitted: Instant::now(),
                         decoding: None,
+                        draft: None,
                     });
                 }
                 Err(e) => {
@@ -338,7 +352,7 @@ fn worker(
         loop {
             let need: usize = decoding
                 .iter()
-                .map(|l| session.pages_needed(l.seq, 1))
+                .map(|l| session.pages_needed(l.seq, 1 + usize::from(l.draft.is_some())))
                 .sum();
             if session.evict(need, &busy) {
                 break;
@@ -354,7 +368,14 @@ fn worker(
         if decoding.is_empty() {
             continue;
         }
-        let rows: Vec<(usize, u32)> = decoding.iter().map(|l| (l.seq, l.input)).collect();
+        let rows: Vec<(usize, u32)> = decoding
+            .iter()
+            .flat_map(|l| {
+                [(l.seq, l.input)]
+                    .into_iter()
+                    .chain(l.draft.map(|d| (l.seq, d)))
+            })
+            .collect();
         let want = decoding.iter().any(|l| l.reply.wants_logits());
         let out = match session.step(&rows, want) {
             Ok(out) => out,
@@ -365,13 +386,10 @@ fn worker(
                 continue;
             }
         };
-        let vocab = out.logits.as_ref().map_or(0, |v| v.len() / rows.len());
-        for (i, mut l) in decoding.into_iter().enumerate() {
-            let logits = out.logits.as_ref().map(|v| &v[i * vocab..(i + 1) * vocab]);
-            let Some(next) = l.reply.choose(out.next[i], logits) else {
-                l.done(Finish::Stop);
-                continue;
-            };
+        let mut first = 0;
+        let mut going = Vec::with_capacity(decoding.len());
+        for mut l in decoding {
+            let fed = 1 + usize::from(l.draft.is_some());
             let (events, index) = (l.job.events.clone(), l.job.index);
             let cancel = Arc::clone(&l.job.cancel);
             let mut emit = |text: &str| {
@@ -381,11 +399,29 @@ fn worker(
                 }
                 ok
             };
-            match l.reply.accept(&tok, next, &mut emit) {
-                Some(f) => l.done(f),
-                None => {
-                    l.input = next;
-                    live.push(l);
+            let (kept, next) = l.reply.verify(&tok, &out, first, l.draft, &mut emit);
+            session.commit(l.seq, fed, kept);
+            first += fed;
+            match next {
+                Ok(t) => {
+                    l.input = t;
+                    l.draft = None;
+                    going.push(l);
+                }
+                Err(f) => l.done(f),
+            }
+        }
+        let rows: Vec<(usize, u32)> = going.iter().map(|l| (l.seq, l.input)).collect();
+        match session.draft(&rows, going.len() <= DRAFT_MAX) {
+            Ok(drafts) => {
+                for (l, d) in going.iter_mut().zip(drafts) {
+                    l.draft = d;
+                }
+                live.extend(going);
+            }
+            Err(e) => {
+                for l in going {
+                    l.fail(&e);
                 }
             }
         }

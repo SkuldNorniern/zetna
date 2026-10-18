@@ -17,6 +17,7 @@ pub fn run(
     ctx: usize,
     parallel: usize,
     kv: Option<usize>,
+    draft: bool,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
@@ -64,5 +65,5 @@ pub fn run(
             names.push(alias);
         }
     }
-    serve(model, tok, template, names, defaults, ctx, addr).map_err(CliError::Server)
+    serve(model, tok, template, names, defaults, ctx, addr, draft).map_err(CliError::Server)
 }
