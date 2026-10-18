@@ -11,6 +11,8 @@ use std::env;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{Mutex, MutexGuard};
 
 use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
 
@@ -93,19 +95,25 @@ pub fn open_devices() -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
     Ok(Vec::new())
 }
 
-/// A test model under `$ZETNA_MODELS` (default `~/.lmstudio/models`) and
-/// the devices to run it on, or `None` to skip; with `ZETNA_REQUIRE_GPU`
-/// set a missing model or device fails the test instead.
 #[cfg(test)]
-pub(crate) fn test_setup(model: &str) -> Option<(PathBuf, Vec<Arc<dyn GpuDevice>>)> {
+pub(crate) type TestGpu = (PathBuf, Vec<Arc<dyn GpuDevice>>, MutexGuard<'static, ()>);
+
+/// A test model under `$ZETNA_MODELS` (default `~/.lmstudio/models`), the
+/// devices to run it on and a lock that keeps GPU tests from sharing VRAM,
+/// or `None` to skip; with `ZETNA_REQUIRE_GPU` set a missing model or
+/// device fails the test instead.
+#[cfg(test)]
+pub(crate) fn test_setup(model: &str) -> Option<TestGpu> {
+    static GPU: Mutex<()> = Mutex::new(());
     let require = env::var_os("ZETNA_REQUIRE_GPU").is_some();
     let root = env::var_os("ZETNA_MODELS")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".lmstudio/models")));
     let path = root.map(|r| r.join(model)).filter(|p| p.exists());
+    let lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let devices = open_devices().unwrap_or_default();
     match path {
-        Some(path) if !devices.is_empty() => Some((path, devices)),
+        Some(path) if !devices.is_empty() => Some((path, devices, lock)),
         _ if require => panic!("ZETNA_REQUIRE_GPU: no model {model} or no gpu"),
         _ => None,
     }
@@ -119,12 +127,12 @@ mod tests {
     use super::*;
     use crate::gguf::GgufFile;
     use crate::quant::dequantize;
-    use crate::tokenizer::Tokenizer;
     use crate::reference::{CpuModel, HybridCpuModel, log_softmax};
+    use crate::tokenizer::Tokenizer;
 
     #[test]
     fn matches_cpu_reference_on_qwen3() {
-        let Some((path, devices)) =
+        let Some((path, devices, _gpu)) =
             test_setup("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
         else {
             return;
@@ -172,7 +180,7 @@ mod tests {
 
     #[test]
     fn quant_gemv_matches_cpu_dequant() {
-        let Some((path, devices)) =
+        let Some((path, devices, _gpu)) =
             test_setup("unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q5_K_M.gguf")
         else {
             return;
@@ -263,7 +271,7 @@ mod tests {
 
     #[test]
     fn gemma4_greedy_matches_llama_cpp() {
-        let Some((path, devices)) =
+        let Some((path, devices, _gpu)) =
             test_setup("lmstudio-community/gemma-4-31B-it-GGUF/gemma-4-31B-it-Q4_K_M.gguf")
         else {
             return;
@@ -296,7 +304,7 @@ mod tests {
 
     #[test]
     fn hybrid_matches_cpu_reference_on_qwen35() {
-        let Some((path, devices)) =
+        let Some((path, devices, _gpu)) =
             test_setup("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
         else {
             return;

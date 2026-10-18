@@ -7,7 +7,7 @@ use super::{
     Event, Gen, Reject, Shared, Splitter, call_arguments, check_model, error_body, now, parse_body,
     render_options, response_format, sampling, start, tool_choice,
 };
-use crate::chat::{Reply, parse_reply};
+use crate::chat::Reply;
 use crate::generate::{Finish, Outcome};
 use crate::json::Json;
 
@@ -318,7 +318,7 @@ pub(super) fn handle(
                 );
             }
         };
-        let reply = parse_reply(&out.text, run.thinking);
+        let reply = run.format.parse_reply(&out.text, run.thinking);
         let mut items = Vec::new();
         if let Some(r) = reply.reasoning.as_deref().filter(|r| !r.is_empty()) {
             items.push(reasoning_item(id, r));
@@ -354,7 +354,7 @@ pub(super) fn handle(
             "response.in_progress",
             vec![("response", head.response("in_progress", Vec::new(), None))],
         );
-    let mut split = Splitter::new(run.thinking);
+    let mut split = Splitter::new(run.format, run.thinking);
     let out = loop {
         match run.events.recv() {
             Ok(Event::Text(_, t)) => {
@@ -374,7 +374,7 @@ pub(super) fn handle(
         Ok(out) => {
             ev.parts(split.finish());
             ev.close();
-            let reply = parse_reply(&out.text, run.thinking);
+            let reply = run.format.parse_reply(&out.text, run.thinking);
             for item in call_items(id, &reply) {
                 ev.call(item);
             }

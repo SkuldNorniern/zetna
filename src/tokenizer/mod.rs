@@ -231,13 +231,22 @@ impl Tokenizer {
         self.index.get(text).copied()
     }
 
+    /// Token ids of a whole prompt: BOS first when the model wants one and
+    /// the text does not already open with it.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
-        let mut out = Vec::new();
+        let mut out = self.encode_fragment(text, parse_special);
         if self.add_bos
             && let Some(bos) = self.bos
+            && out.first() != Some(&bos)
         {
-            out.push(bos);
+            out.insert(0, bos);
         }
+        out
+    }
+
+    /// Token ids of text that continues a prompt, never adding BOS.
+    pub fn encode_fragment(&self, text: &str, parse_special: bool) -> Vec<u32> {
+        let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
             match self.find_special(rest, parse_special) {

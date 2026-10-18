@@ -35,9 +35,186 @@ pub struct RenderOptions {
     pub reasoning_effort: Option<String>,
 }
 
+/// How a model's chat format marks reasoning and tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSyntax {
+    /// `{"name": .., "arguments": ..}` between the call markers.
+    Json,
+    /// `<function=name><parameter=key>value</parameter></function>`.
+    Xml,
+    /// `call:name{key:value,..}` with strings quoted by `<|"|>`.
+    Gemma,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatFormat {
+    pub think_open: &'static str,
+    pub think_close: &'static str,
+    pub call_open: &'static str,
+    pub call_close: &'static str,
+    pub calls: CallSyntax,
+}
+
+impl Default for ChatFormat {
+    fn default() -> Self {
+        Self::QWEN
+    }
+}
+
+const QUOTE: &str = "<|\"|>";
+
+impl ChatFormat {
+    pub const QWEN: Self = Self {
+        think_open: "<think>",
+        think_close: "</think>",
+        call_open: "<tool_call>",
+        call_close: "</tool_call>",
+        calls: CallSyntax::Json,
+    };
+    pub const GEMMA: Self = Self {
+        think_open: "<|channel>thought",
+        think_close: "<channel|>",
+        call_open: "<|tool_call>",
+        call_close: "<tool_call|>",
+        calls: CallSyntax::Gemma,
+    };
+
+    /// The format a chat template writes.
+    pub fn detect(src: &str) -> Self {
+        if src.contains("<|channel>") {
+            Self::GEMMA
+        } else if src.contains("<function=") {
+            Self {
+                calls: CallSyntax::Xml,
+                ..Self::QWEN
+            }
+        } else {
+            Self::QWEN
+        }
+    }
+
+    /// Whether a rendered prompt leaves a reasoning block open.
+    pub fn opens_thinking(&self, prompt: &str) -> bool {
+        prompt.trim_end().ends_with(self.think_open)
+    }
+
+    /// Text that opens a tool call, naming the function when one is forced.
+    pub fn call_prefix(&self, name: Option<&str>) -> String {
+        let open = self.call_open;
+        match (self.calls, name) {
+            (CallSyntax::Xml, Some(n)) => format!("{open}\n<function={n}>\n"),
+            (CallSyntax::Xml, None) => format!("{open}\n<function="),
+            (CallSyntax::Json, Some(n)) => format!("{open}\n{{\"name\": \"{n}\", \"arguments\": "),
+            (CallSyntax::Json, None) => format!("{open}\n{{\"name\": \""),
+            (CallSyntax::Gemma, Some(n)) => format!("{open}call:{n}{{"),
+            (CallSyntax::Gemma, None) => format!("{open}call:"),
+        }
+    }
+
+    /// Split generated text into reasoning, visible content and tool calls.
+    /// `thinking` is whether the prompt left a reasoning block open.
+    pub fn parse_reply(&self, text: &str, thinking: bool) -> Reply {
+        let (text, thinking) = match text.trim_start().strip_prefix(self.think_open) {
+            Some(rest) => (rest, true),
+            None => (text, thinking),
+        };
+        let (reasoning, rest) = match text.find(self.think_close).filter(|_| thinking) {
+            Some(i) => (
+                Some(text[..i].trim().to_string()),
+                &text[i + self.think_close.len()..],
+            ),
+            None if thinking => (Some(text.trim().to_string()), ""),
+            None => (None, text),
+        };
+        let reasoning = reasoning.filter(|r| !r.is_empty() || thinking);
+        let mut tool_calls = Vec::new();
+        let content_end = rest.find(self.call_open).unwrap_or(rest.len());
+        let mut tail = &rest[content_end..];
+        while let Some(start) = tail.find(self.call_open) {
+            let body = &tail[start + self.call_open.len()..];
+            let end = body.find(self.call_close).unwrap_or(body.len());
+            if let Some(call) = self.parse_call(&body[..end]) {
+                tool_calls.push(call);
+            }
+            tail = &body[end..];
+        }
+        Reply {
+            reasoning,
+            content: rest[..content_end].trim().to_string(),
+            tool_calls,
+        }
+    }
+
+    fn parse_call(&self, body: &str) -> Option<ToolCall> {
+        match self.calls {
+            CallSyntax::Gemma => {
+                let (name, args) = body.trim().strip_prefix("call:")?.split_once('{')?;
+                let (arguments, _) = gemma_value(&format!("{{{args}"))?;
+                Some(ToolCall {
+                    name: name.trim().to_string(),
+                    arguments,
+                })
+            }
+            _ => parse_call(body),
+        }
+    }
+}
+
+/// One value of gemma's call syntax and the text after it.
+fn gemma_value(s: &str) -> Option<(Json, &str)> {
+    let s = s.trim_start();
+    if let Some(rest) = s.strip_prefix(QUOTE) {
+        let end = rest.find(QUOTE)?;
+        return Some((Json::str(&rest[..end]), &rest[end + QUOTE.len()..]));
+    }
+    if let Some(mut rest) = s.strip_prefix('{') {
+        let mut fields = Vec::new();
+        loop {
+            rest = rest.trim_start().trim_start_matches(',').trim_start();
+            if let Some(after) = rest.strip_prefix('}') {
+                return Some((Json::Object(fields), after));
+            }
+            let (key, after) = match rest.strip_prefix(QUOTE) {
+                Some(q) => {
+                    let end = q.find(QUOTE)?;
+                    (
+                        &q[..end],
+                        q[end + QUOTE.len()..].trim_start().strip_prefix(':')?,
+                    )
+                }
+                None => {
+                    let (k, a) = rest.split_once(':')?;
+                    (k.trim(), a)
+                }
+            };
+            let (value, after) = gemma_value(after)?;
+            fields.push((key.to_string(), value));
+            rest = after;
+        }
+    }
+    if let Some(mut rest) = s.strip_prefix('[') {
+        let mut items = Vec::new();
+        loop {
+            rest = rest.trim_start().trim_start_matches(',').trim_start();
+            if let Some(after) = rest.strip_prefix(']') {
+                return Some((Json::Array(items), after));
+            }
+            let (value, after) = gemma_value(rest)?;
+            items.push(value);
+            rest = after;
+        }
+    }
+    let end = s.find([',', '}', ']']).unwrap_or(s.len());
+    let raw = s[..end].trim();
+    let value = Json::parse(raw).unwrap_or_else(|_| Json::str(raw));
+    Some((value, &s[end..]))
+}
+
 pub struct ChatTemplate {
     env: Environment<'static>,
-    xml_calls: bool,
+    pub format: ChatFormat,
+    /// The template reads `reasoning_effort`, not only `enable_thinking`.
+    effort: bool,
 }
 
 pub fn to_value(j: &Json) -> Value {
@@ -132,25 +309,19 @@ impl ChatTemplate {
     }
 
     pub fn new(src: String) -> Result<Self, ChatError> {
-        let xml_calls = src.contains("<function=");
+        let format = ChatFormat::detect(&src);
+        let effort = src.contains("reasoning_effort") || !src.contains("enable_thinking");
         let mut env = Environment::new();
         env.set_unknown_method_callback(string_method);
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", |fmt: String, _rest: Rest<Value>| fmt);
         env.add_template_owned("chat", src)?;
-        Ok(Self { env, xml_calls })
-    }
-
-    /// Text that opens a tool call in this template's format, naming the
-    /// function when one is forced.
-    pub fn call_prefix(&self, name: Option<&str>) -> String {
-        match (self.xml_calls, name) {
-            (true, Some(n)) => format!("<tool_call>\n<function={n}>\n"),
-            (true, None) => "<tool_call>\n<function=".to_string(),
-            (false, Some(n)) => format!("<tool_call>\n{{\"name\": \"{n}\", \"arguments\": "),
-            (false, None) => "<tool_call>\n{\"name\": \"".to_string(),
-        }
+        Ok(Self {
+            env,
+            format,
+            effort,
+        })
     }
 
     pub fn render(
@@ -165,7 +336,11 @@ impl ChatTemplate {
             ctx.push(("tools", to_value(t)));
         }
         ctx.push(("add_generation_prompt", Value::from(true)));
-        if let Some(b) = opts.enable_thinking {
+        let thinking = match (opts.enable_thinking, &opts.reasoning_effort) {
+            (None, Some(_)) if !self.effort => Some(true),
+            (b, _) => b,
+        };
+        if let Some(b) = thinking {
             ctx.push(("enable_thinking", Value::from(b)));
         }
         if let Some(e) = &opts.reasoning_effort {
@@ -189,39 +364,6 @@ pub struct Reply {
     pub reasoning: Option<String>,
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
-}
-
-/// Split generated text into reasoning, visible content and tool calls.
-/// `thinking` is whether the prompt left a `<think>` block open.
-pub fn parse_reply(text: &str, thinking: bool) -> Reply {
-    let (text, thinking) = match text.trim_start().strip_prefix("<think>") {
-        Some(rest) => (rest, true),
-        None => (text, thinking),
-    };
-    let (reasoning, rest) = match text.find("</think>") {
-        Some(i) => (
-            Some(text[..i].trim().to_string()),
-            &text[i + "</think>".len()..],
-        ),
-        None if thinking => (Some(text.trim().to_string()), ""),
-        None => (None, text),
-    };
-    let mut tool_calls = Vec::new();
-    let content_end = rest.find("<tool_call>").unwrap_or(rest.len());
-    let mut tail = &rest[content_end..];
-    while let Some(start) = tail.find("<tool_call>") {
-        let body = &tail[start + "<tool_call>".len()..];
-        let end = body.find("</tool_call>").unwrap_or(body.len());
-        if let Some(call) = parse_call(&body[..end]) {
-            tool_calls.push(call);
-        }
-        tail = &body[end..];
-    }
-    Reply {
-        reasoning,
-        content: rest[..content_end].trim().to_string(),
-        tool_calls,
-    }
 }
 
 fn parse_call(body: &str) -> Option<ToolCall> {
@@ -298,7 +440,7 @@ mod tests {
 
     #[test]
     fn parses_reasoning_and_tool_calls() {
-        let r = parse_reply(
+        let r = ChatFormat::QWEN.parse_reply(
             "need weather\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
             true,
         );
@@ -309,6 +451,26 @@ mod tests {
             [ToolCall {
                 name: "get_weather".into(),
                 arguments: Json::obj([("city", Json::str("Seoul")), ("days", Json::Number(3.0))]),
+            }]
+        );
+        let g = ChatFormat::GEMMA.parse_reply(
+            "<|channel>thought\nneed weather<channel|>Checking.<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,days:3,opts:{units:[<|\"|>c<|\"|>]}}<tool_call|>",
+            false,
+        );
+        assert_eq!(g.reasoning.as_deref(), Some("need weather"));
+        assert_eq!(g.content, "Checking.");
+        assert_eq!(
+            g.tool_calls,
+            [ToolCall {
+                name: "get_weather".into(),
+                arguments: Json::obj([
+                    ("city", Json::str("Seoul")),
+                    ("days", Json::Number(3.0)),
+                    (
+                        "opts",
+                        Json::obj([("units", Json::Array(vec![Json::str("c")]))])
+                    ),
+                ]),
             }]
         );
     }

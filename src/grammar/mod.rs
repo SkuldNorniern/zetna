@@ -34,7 +34,7 @@ impl TokenizerEnv for Env {
     }
 
     fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
-        self.tok.encode(&String::from_utf8_lossy(s), false)
+        self.tok.encode_fragment(&String::from_utf8_lossy(s), false)
     }
 }
 

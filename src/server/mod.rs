@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{error, fmt};
 use std::{str, thread};
 
-use crate::chat::{self, ChatTemplate, RenderOptions, parse_reply};
+use crate::chat::{self, ChatFormat, ChatTemplate, RenderOptions};
 use crate::generate::{Constraint, Finish, Model, Outcome, Params, Reply, Session};
 use crate::grammar::Grammar;
 use crate::json::Json;
@@ -57,6 +57,7 @@ struct Job {
     params: Params,
     schema: Option<Json>,
     thinking: bool,
+    format: ChatFormat,
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
 }
@@ -232,11 +233,17 @@ fn prepare(job: Job, tok: &Tokenizer, grammar: Option<&Grammar>, ctx: usize) -> 
     let forced = if job.forced.is_empty() {
         Vec::new()
     } else {
-        tok.encode(&job.forced, false)
+        tok.encode_fragment(&job.forced, true)
     };
     let banned = job.banned.iter().filter_map(|t| tok.token(t)).collect();
+    let f = job.format;
+    let may_think = (!job.thinking && !job.prompt.trim_end().ends_with(f.think_close))
+        .then(|| tok.encode_fragment(f.think_open, true).first().copied())
+        .flatten();
     let reply = Reply::new(tok, params, constraint)
+        .format(f)
         .thinking(job.thinking)
+        .may_think(may_think)
         .force(forced)
         .ban(banned);
     Some(Waiting { job, ids, reply })
@@ -838,6 +845,7 @@ struct Running {
     events: Receiver<Event>,
     cancels: Vec<Arc<AtomicBool>>,
     thinking: bool,
+    format: ChatFormat,
     id: u64,
 }
 
@@ -850,14 +858,15 @@ fn start(shared: &Shared, g: &Gen, route: &'static str) -> Result<Running, Rejec
         .template
         .render(&g.messages, tools, &g.opts)
         .map_err(|e| Reject::bad(e.to_string()))?;
-    let thinking = prompt.trim_end().ends_with("<think>");
+    let format = shared.template.format;
+    let thinking = format.opens_thinking(&prompt);
     let forced = match &g.choice {
-        ToolChoice::Required => shared.template.call_prefix(None),
-        ToolChoice::Named(n) => shared.template.call_prefix(Some(n)),
+        ToolChoice::Required => format.call_prefix(None),
+        ToolChoice::Named(n) => format.call_prefix(Some(n)),
         _ => String::new(),
     };
     let banned = if g.choice == ToolChoice::None {
-        vec!["<tool_call>"]
+        vec![format.call_open]
     } else {
         Vec::new()
     };
@@ -879,6 +888,7 @@ fn start(shared: &Shared, g: &Gen, route: &'static str) -> Result<Running, Rejec
             params,
             schema: g.schema.clone(),
             thinking,
+            format,
             events: tx.clone(),
             cancel,
         };
@@ -899,6 +909,7 @@ fn start(shared: &Shared, g: &Gen, route: &'static str) -> Result<Running, Rejec
         events: rx,
         cancels,
         thinking,
+        format,
         id,
     })
 }
@@ -1083,6 +1094,7 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
         Err(r) => return r.send(w, keep),
     };
     let (id, thinking, n) = (run.id, run.thinking, run.cancels.len());
+    let format = run.format;
     let base = |object: &str| {
         vec![
             ("id".to_string(), Json::str(format!("chatcmpl-{id}"))),
@@ -1108,7 +1120,7 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
             .iter()
             .enumerate()
             .map(|(i, out)| {
-                let reply = parse_reply(&out.text, thinking);
+                let reply = format.parse_reply(&out.text, thinking);
                 let mut msg = vec![
                     ("role".to_string(), Json::str("assistant")),
                     ("content".to_string(), Json::str(&reply.content)),
@@ -1149,7 +1161,7 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
         c.push(("choices".to_string(), Json::Array(vec![choice])));
         c
     };
-    let mut split: Vec<Splitter> = (0..n).map(|_| Splitter::new(thinking)).collect();
+    let mut split: Vec<Splitter> = (0..n).map(|_| Splitter::new(format, thinking)).collect();
     let mut alive = (0..n).all(|i| {
         es.send(
             &Json::Object(chunk(
@@ -1187,7 +1199,7 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
             Ok(Event::Text(i, t)) => alive = emit(&mut es, i, split[i].push(&t)),
             Ok(Event::Done(i, Ok(out))) => {
                 alive = emit(&mut es, i, split[i].finish());
-                let reply = parse_reply(&out.text, thinking);
+                let reply = format.parse_reply(&out.text, thinking);
                 if alive && !reply.tool_calls.is_empty() {
                     alive = es
                         .send(
@@ -1232,19 +1244,16 @@ enum Mode {
 }
 
 /// Splits streamed text into reasoning and content deltas, holding back a
-/// possible partial `</think>` or `<tool_call>` tag.
+/// possible partial reasoning-close or tool-call tag.
 struct Splitter {
     mode: Mode,
     buf: String,
     content_started: bool,
+    format: ChatFormat,
 }
 
-const THINK_START: &str = "<think>";
-const THINK_END: &str = "</think>";
-const TOOL_START: &str = "<tool_call>";
-
 impl Splitter {
-    fn new(thinking: bool) -> Self {
+    fn new(format: ChatFormat, thinking: bool) -> Self {
         Self {
             mode: if thinking {
                 Mode::Reasoning
@@ -1253,6 +1262,7 @@ impl Splitter {
             },
             buf: String::new(),
             content_started: false,
+            format,
         }
     }
 
@@ -1274,20 +1284,22 @@ impl Splitter {
     }
 
     fn drain(&mut self, all: bool) -> Vec<(&'static str, String)> {
+        let f = self.format;
+        let (think_start, think_end, tool_start) = (f.think_open, f.think_close, f.call_open);
         let mut out = Vec::new();
         loop {
             match self.mode {
                 Mode::Reasoning => {
-                    if let Some(i) = self.buf.find(THINK_END) {
+                    if let Some(i) = self.buf.find(think_end) {
                         let r = self.take(i);
-                        self.buf.drain(..THINK_END.len());
+                        self.buf.drain(..think_end.len());
                         if !r.is_empty() {
                             out.push(("reasoning_content", r));
                         }
                         self.mode = Mode::Content;
                         continue;
                     }
-                    let keep = if all { 0 } else { THINK_END.len() - 1 };
+                    let keep = if all { 0 } else { think_end.len() - 1 };
                     let r = self.take(self.buf.len().saturating_sub(keep));
                     if !r.is_empty() {
                         out.push(("reasoning_content", r));
@@ -1301,19 +1313,19 @@ impl Splitter {
                             break;
                         }
                         if !all
-                            && THINK_START.starts_with(self.buf.as_str())
-                            && self.buf.len() < THINK_START.len()
+                            && think_start.starts_with(self.buf.as_str())
+                            && self.buf.len() < think_start.len()
                         {
                             break;
                         }
-                        if self.buf.starts_with(THINK_START) {
-                            self.buf.drain(..THINK_START.len());
+                        if self.buf.starts_with(think_start) {
+                            self.buf.drain(..think_start.len());
                             self.mode = Mode::Reasoning;
                             continue;
                         }
                         self.content_started = true;
                     }
-                    if let Some(i) = self.buf.find(TOOL_START) {
+                    if let Some(i) = self.buf.find(tool_start) {
                         let c = self.take(i);
                         if !c.trim().is_empty() {
                             out.push(("content", c.trim_end().to_string()));
@@ -1321,7 +1333,7 @@ impl Splitter {
                         self.mode = Mode::Tools;
                         continue;
                     }
-                    let keep = if all { 0 } else { TOOL_START.len() - 1 };
+                    let keep = if all { 0 } else { tool_start.len() - 1 };
                     let c = self.take(self.buf.len().saturating_sub(keep));
                     if !c.is_empty() {
                         out.push(("content", c));

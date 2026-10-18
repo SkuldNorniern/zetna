@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use llguidance::Matcher;
 
+use crate::chat::ChatFormat;
 use crate::gpu::{Decoded, Engine, GpuModelError};
 use crate::tokenizer::{TokenKind, Tokenizer};
 
@@ -102,7 +103,8 @@ fn sample(logits: &[f32], p: &Params, rng: &mut Rng) -> u32 {
     idx[keep - 1] as u32
 }
 
-/// End-of-turn tokens: the model's eos and the chat-format end markers.
+/// End-of-turn tokens: the model's eos and the chat-format end markers
+/// llama.cpp also treats as end of generation.
 pub fn stop_tokens(tok: &Tokenizer) -> Vec<u32> {
     let mut ids: Vec<u32> = tok.eos.into_iter().collect();
     for text in [
@@ -110,9 +112,18 @@ pub fn stop_tokens(tok: &Tokenizer) -> Vec<u32> {
         "<|endoftext|>",
         "<|end_of_text|>",
         "<|eot_id|>",
+        "<|eom_id|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<eos>",
+        "<turn|>",
+        "<|tool_response>",
     ] {
         if let Some(id) = tok.token(text)
-            && tok.kind(id) == Some(TokenKind::Control)
+            && matches!(
+                tok.kind(id),
+                Some(TokenKind::Control | TokenKind::UserDefined)
+            )
             && !ids.contains(&id)
         {
             ids.push(id);
@@ -135,6 +146,9 @@ pub struct Reply {
     rng: Rng,
     stops: Vec<u32>,
     thinking: bool,
+    format: ChatFormat,
+    /// Token that opens a reasoning block the reply may start with itself.
+    may_think: Option<u32>,
     forced: Vec<u32>,
     banned: Vec<u32>,
     pub text: String,
@@ -153,6 +167,8 @@ impl Reply {
             rng: Rng(p.seed | 1),
             stops: stop_tokens(tok),
             thinking: false,
+            format: ChatFormat::default(),
+            may_think: None,
             forced: Vec::new(),
             banned: Vec::new(),
             p,
@@ -166,7 +182,21 @@ impl Reply {
         }
     }
 
-    /// The prompt left a `<think>` block open.
+    /// Reasoning and tool-call markers of the chat format in use.
+    pub fn format(mut self, format: ChatFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// The reply may open its own reasoning block with `token` before a
+    /// grammar takes over.
+    pub fn may_think(mut self, token: Option<u32>) -> Self {
+        self.may_think = token;
+        self.active &= token.is_none();
+        self
+    }
+
+    /// The prompt left a reasoning block open.
     pub fn thinking(mut self, open: bool) -> Self {
         self.thinking = open;
         self
@@ -187,11 +217,14 @@ impl Reply {
 
     /// Byte offset where the answer after any reasoning block begins.
     fn answer_start(&self) -> Option<usize> {
-        let opened = self.thinking || self.text.trim_start().starts_with("<think>");
+        let f = self.format;
+        let opened = self.thinking || self.text.trim_start().starts_with(f.think_open);
         if !opened {
             return Some(0);
         }
-        self.text.find("</think>").map(|i| i + "</think>".len())
+        self.text
+            .find(f.think_close)
+            .map(|i| i + f.think_close.len())
     }
 
     fn matcher(&mut self) -> Option<&mut Matcher> {
@@ -206,7 +239,13 @@ impl Reply {
     pub fn wants_logits(&self) -> bool {
         self.p.temperature > 0.0
             || !self.banned.is_empty()
-            || (self.active && self.constraint.is_some())
+            || (self.constraint.is_some() && (self.active || self.opening()))
+    }
+
+    /// First token of a reply that may either open reasoning or start the
+    /// constrained answer.
+    fn opening(&self) -> bool {
+        self.count == 0 && self.may_think.is_some() && !self.active
     }
 
     /// Next token from the model's argmax or logits; `None` when the grammar
@@ -231,6 +270,11 @@ impl Reply {
                 }
             })
             .collect();
+        let opening = self.opening();
+        let think = self.may_think.filter(|_| opening);
+        if opening {
+            self.active = true;
+        }
         let Some(m) = self.matcher() else {
             return Some(if greedy {
                 argmax(&masked)
@@ -240,7 +284,7 @@ impl Reply {
         };
         let mask = m.compute_mask().ok()?;
         for (t, l) in masked.iter_mut().enumerate() {
-            if !mask.is_allowed(t as u32) {
+            if !mask.is_allowed(t as u32) && Some(t as u32) != think {
                 *l = f32::NEG_INFINITY;
             }
         }
@@ -249,6 +293,10 @@ impl Reply {
         } else {
             sample(&masked, &self.p, &mut self.rng)
         };
+        if Some(next) == think {
+            self.active = false;
+            return Some(next);
+        }
         self.matcher()?.consume_token(next).ok()?;
         Some(next)
     }
@@ -315,7 +363,8 @@ impl Reply {
         if self.count >= self.p.max_tokens {
             return Some(Finish::Length);
         }
-        if self.constraint.is_some() && !self.active && self.text.contains("</think>") {
+        if self.constraint.is_some() && !self.active && self.text.contains(self.format.think_close)
+        {
             self.active = true;
         }
         if self.active
@@ -668,7 +717,7 @@ mod tests {
             fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/gguf/mod.rs"))
                 .unwrap();
         for name in models {
-            let Some((path, devices)) = test_setup(name) else {
+            let Some((path, devices, _gpu)) = test_setup(name) else {
                 continue;
             };
             let devices = &devices[..1];
@@ -708,7 +757,7 @@ mod tests {
 
     #[test]
     fn speculative_decode_matches_plain_greedy() {
-        let Some((path, devices)) = test_setup(
+        let Some((path, devices, _gpu)) = test_setup(
             "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/Qwen3.8-27B-Uncensored-Q4_K_M.gguf",
         ) else {
             return;
@@ -746,7 +795,7 @@ mod tests {
 
     #[test]
     fn batched_and_pipelined_decode_match_each_sequence_alone() {
-        let Some((path, devices)) =
+        let Some((path, devices, _gpu)) =
             test_setup("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
         else {
             return;
