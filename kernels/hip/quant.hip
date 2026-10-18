@@ -331,6 +331,19 @@ __device__ void embed(const unsigned char* w, const unsigned int* ids, float* ou
     for (int l = 0; l < 32; ++l) out[(size_t)row * hidden + c * 32 + l] = v[l];
 }
 
+extern "C" __global__ __launch_bounds__(256) void silu_mul_f16(const float* gate, const float* up,
+                                                               f16* y, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i * 8 >= n) return;
+    const float4* g = (const float4*)(gate + (size_t)i * 8);
+    const float4* u = (const float4*)(up + (size_t)i * 8);
+    float v[8] = {g[0].x, g[0].y, g[0].z, g[0].w, g[1].x, g[1].y, g[1].z, g[1].w};
+    float w[8] = {u[0].x, u[0].y, u[0].z, u[0].w, u[1].x, u[1].y, u[1].z, u[1].w};
+    h8 h;
+    for (int e = 0; e < 8; ++e) h[e] = (f16)(v[e] / (1.f + __expf(-v[e])) * w[e]);
+    *(h8*)(y + (size_t)i * 8) = h;
+}
+
 extern "C" __global__ __launch_bounds__(256) void to_f16(const float* x, f16* y, unsigned int n) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i * 8 >= n) return;

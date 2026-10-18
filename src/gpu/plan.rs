@@ -227,6 +227,7 @@ pub(super) struct Kernels {
     pub hip: ShaderHandle,
     mm: HashMap<GgmlType, Matmul>,
     to_f16: PipelineHandle,
+    silu_f16: PipelineHandle,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
     pub prefill: Option<PipelineHandle>,
@@ -274,6 +275,7 @@ impl Kernels {
             hip,
             mm,
             to_f16: gpu.pipe(hip, "to_f16", 256)?,
+            silu_f16: gpu.pipe(hip, "silu_mul_f16", 256)?,
             attn: gpu.pipe(hip, "attention", 128)?,
             combine: gpu.pipe(hip, "attention_combine", 128)?,
             prefill: gpu
@@ -418,22 +420,14 @@ impl<'a> Plan<'a> {
     fn matmul_group(&mut self, mats: &[(Weight, BufferHandle, u32)], x: BufferHandle, cols: u32) {
         let n = self.n;
         let m = self.k.mm(mats[0].0.ty);
-        let wide = n as usize > MAX_ROWS && mats[0].0.ty != GgmlType::Q8_0;
-        if let (true, Some(gemm), Some(xh)) = (wide, m.gemm_q, self.half) {
+        if let Some((gemm, xh)) = self.wide(mats[0].0.ty) {
             self.launch(
                 self.k.to_f16,
                 &[x, xh],
                 vec![Scalar::U32(n * cols)],
                 flat((n * cols).div_ceil(8)),
             );
-            for &(w, y, rows) in mats {
-                self.launch(
-                    gemm,
-                    &[w.buf, xh, y],
-                    vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
-                    [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
-                );
-            }
+            self.gemm(gemm, mats, xh, cols);
             return;
         }
         let at = |i: usize| mats.get(i).copied().unwrap_or((mats[0].0, mats[0].1, 0));
@@ -475,6 +469,30 @@ impl<'a> Plan<'a> {
         );
     }
 
+    /// Fused-dequant gemm and the f16 input scratch, when this chunk is wide.
+    fn wide(&self, ty: GgmlType) -> Option<(PipelineHandle, BufferHandle)> {
+        let gemm = self.k.mm(ty).gemm_q?;
+        (self.n as usize > MAX_ROWS && ty != GgmlType::Q8_0).then_some((gemm, self.half?))
+    }
+
+    fn gemm(
+        &mut self,
+        gemm: PipelineHandle,
+        mats: &[(Weight, BufferHandle, u32)],
+        xh: BufferHandle,
+        cols: u32,
+    ) {
+        let n = self.n;
+        for &(w, y, rows) in mats {
+            self.launch(
+                gemm,
+                &[w.buf, xh, y],
+                vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
+                [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
+            );
+        }
+    }
+
     /// `y = W (silu(gate) * up)`; one token fuses the activation into the gemv.
     pub fn down(
         &mut self,
@@ -492,6 +510,15 @@ impl<'a> Plan<'a> {
                 vec![Scalar::U32(rows), Scalar::U32(cols)],
                 [rows.div_ceil(8), 1, 1],
             );
+        } else if let Some((gemm, xh)) = self.wide(w.ty) {
+            let count = self.n * cols;
+            self.launch(
+                self.k.silu_f16,
+                &[gate, up, xh],
+                vec![Scalar::U32(count)],
+                flat(count.div_ceil(8)),
+            );
+            self.gemm(gemm, &[(w, y, rows)], xh, cols);
         } else {
             let count = self.n * cols;
             self.launch(
