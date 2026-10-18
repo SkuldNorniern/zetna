@@ -7,7 +7,7 @@ use zengpu_hal::GpuDevice;
 use llguidance::Matcher;
 
 use crate::gguf::GgufFile;
-use crate::gpu::{CHUNK, Decoded, GpuModel, GpuModelError, HybridGpuModel};
+use crate::gpu::{Decoded, GpuModel, GpuModelError, HybridGpuModel};
 use crate::tokenizer::{TokenKind, Tokenizer};
 
 pub enum Model {
@@ -780,9 +780,7 @@ impl Session {
         mut emit: impl FnMut(&str) -> bool,
     ) -> Result<Outcome, GpuModelError> {
         let (cached, _) = self.admit(tok, seq, prompt)?;
-        while self.pending(seq) > 0 {
-            self.prefill(seq, CHUNK)?;
-        }
+        self.prefill(seq, usize::MAX)?;
         let mut reply = Reply::new(tok, p.clone(), constraint);
         let mut input = prompt[prompt.len() - 1];
         let mut draft = None;
@@ -945,7 +943,7 @@ mod tests {
         let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
         for (seq, q) in prompts.iter().enumerate() {
             s.admit(&tok, seq, q).unwrap();
-            s.prefill(seq, CHUNK).unwrap();
+            s.prefill(seq, usize::MAX).unwrap();
         }
         let mut live = vec![0, 1, 2];
         while !live.is_empty() {
@@ -973,7 +971,7 @@ mod tests {
         let mut replies: Vec<Reply> = (0..3).map(|_| Reply::new(&tok, p.clone(), None)).collect();
         for (seq, q) in prompts.iter().enumerate() {
             s.admit(&tok, seq, q).unwrap();
-            s.prefill(seq, CHUNK).unwrap();
+            s.prefill(seq, usize::MAX).unwrap();
         }
         let last = |q: usize| prompts[q][prompts[q].len() - 1];
         let mut cur = [vec![0, 2], vec![1]];

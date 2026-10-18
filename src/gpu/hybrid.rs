@@ -143,7 +143,6 @@ struct Stage {
     table_at: Cell<u64>,
     snap: Option<BufferHandle>,
     snap_bytes: u64,
-    dequant: Option<BufferHandle>,
     half: Option<BufferHandle>,
     blocks: Vec<Block>,
     embed: Option<Weight>,
@@ -232,6 +231,7 @@ pub struct Decoded {
 }
 
 const SNAPSHOTS: usize = 4;
+const SNAP_EVERY: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct Shape {
@@ -616,9 +616,11 @@ impl HybridGpuModel {
         let mut at = 0;
         while at < tokens.len() {
             let mut end = (at + size).min(tokens.len());
+            let every = (start + at) / SNAP_EVERY * SNAP_EVERY + SNAP_EVERY - start;
             if let Some(m) = marks
                 .iter()
                 .filter_map(|m| m.checked_sub(start))
+                .chain([every])
                 .filter(|&m| m > at && m < end)
                 .min()
             {
@@ -626,9 +628,10 @@ impl HybridGpuModel {
             }
             let pos0 = (start + at) as u32;
             let snaps = &self.seqs[seq].snaps;
-            let snap = (end == tokens.len() || marks.contains(&(start + end))).then(|| {
+            let cut = end == tokens.len() || (start + end).is_multiple_of(SNAP_EVERY);
+            let snap = (cut || marks.contains(&(start + end))).then(|| {
                 (0..SNAPSHOTS)
-                    .min_by_key(|&i| snaps[i].map_or(0, |p| p + 1))
+                    .min_by_key(|&i| snaps[i].map(|p| (marks.contains(&p), p)))
                     .unwrap_or(0)
             });
             let ids = tokens[at..end].to_vec();
@@ -870,7 +873,6 @@ impl HybridGpuModel {
             d.write_buffer(m.e, 0, e)?;
         }
         let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
-        plan.dequant = st.dequant;
         plan.half = st.half;
         st.copy_pages(&mut plan, &ch.copies);
         for &(seq, step) in &ch.restore {
@@ -967,7 +969,6 @@ impl HybridGpuModel {
         st.gpu.device.write_buffer(m.e, 0, &embeds)?;
         st.gpu.device.write_buffer(m.meta, 0, &bytes(&meta))?;
         let mut plan = Plan::new(&st.k, n as u32);
-        plan.dequant = st.dequant;
         plan.half = st.half;
         for (saved, from, to) in copies {
             match saved {
@@ -1237,12 +1238,9 @@ impl Stage {
             best_at: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
             logits: gpu.buffer(MAX_ROWS * c.vocab * 4)?,
         };
-        let (dequant, half) = match gpu.widest {
-            0 => (None, None),
-            elems => (
-                Some(gpu.buffer(elems * 2)?),
-                Some(gpu.buffer(CHUNK * gpu.cols * 2)?),
-            ),
+        let half = match gpu.cols {
+            0 => None,
+            cols => Some(gpu.buffer(CHUNK * cols * 2)?),
         };
         let snap_bytes: u64 = blocks
             .iter()
@@ -1266,7 +1264,6 @@ impl Stage {
             table_at: Cell::new(0),
             snap,
             snap_bytes,
-            dequant,
             half,
             blocks,
             embed,

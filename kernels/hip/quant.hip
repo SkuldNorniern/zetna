@@ -331,22 +331,6 @@ __device__ void embed(const unsigned char* w, const unsigned int* ids, float* ou
     for (int l = 0; l < 32; ++l) out[(size_t)row * hidden + c * 32 + l] = v[l];
 }
 
-template <int T>
-__device__ void dequant(const unsigned char* w, f16* out, unsigned int rows, unsigned int cols) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int per = cols / 32;
-    if (i >= rows * per) return;
-    unsigned int row = i / per, c = i % per;
-    float v[32];
-    chunk<T>(row_ptr<T>(w, row, cols), c, v);
-    h8* dst = (h8*)(out + (size_t)row * cols + c * 32);
-    for (int q = 0; q < 4; ++q) {
-        h8 h;
-        for (int e = 0; e < 8; ++e) h[e] = (f16)v[q * 8 + e];
-        dst[q] = h;
-    }
-}
-
 extern "C" __global__ __launch_bounds__(256) void to_f16(const float* x, f16* y, unsigned int n) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i * 8 >= n) return;
@@ -358,9 +342,76 @@ extern "C" __global__ __launch_bounds__(256) void to_f16(const float* x, f16* y,
 
 #if ZETNA_WMMA
 #define GEMM_GROUP 4
-extern "C" __global__ __launch_bounds__(256) void gemm_f16(
-    const f16* w, const f16* x, float* y, unsigned int n, unsigned int rows,
-    unsigned int cols) {
+template <int T>
+struct Raw {
+    uint4 v[2];
+};
+template <>
+struct Raw<Q4_K> {
+    uint4 h, v[2];
+};
+template <>
+struct Raw<Q6_K> {
+    uint4 l[2], v[2];
+    unsigned int s;
+};
+struct __attribute__((packed, aligned(2))) U4 {
+    uint4 v;
+};
+
+template <int T>
+__device__ __forceinline__ void raw_load(const unsigned char* row, unsigned int c, Raw<T>& r) {
+    const unsigned char* b = row + (size_t)(c / 8) * Layout<T>::B;
+    unsigned int j = c % 8;
+    if constexpr (T == Q4_K) {
+        r.h = *(const uint4*)b;
+        const uint4* q = (const uint4*)(b + 16 + 32 * (j / 2));
+        r.v[0] = q[0];
+        r.v[1] = q[1];
+    } else if constexpr (T == Q6_K) {
+        unsigned int half = j / 4, part = j % 4;
+        const U4* l = (const U4*)(b + half * 64 + (part & 1) * 32);
+        const U4* h = (const U4*)(b + 128 + half * 32);
+        r.l[0] = l[0].v;
+        r.l[1] = l[1].v;
+        r.v[0] = h[0].v;
+        r.v[1] = h[1].v;
+        r.s = *(const unsigned short*)(b + 192 + half * 8 + 2 * part) |
+              ((unsigned int)*(const unsigned short*)(b + 208) << 16);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void raw_decode(const Raw<T>& r, unsigned int c, float* y) {
+    unsigned int j = c % 8;
+    unsigned int q[8] = {r.v[0].x, r.v[0].y, r.v[0].z, r.v[0].w,
+                         r.v[1].x, r.v[1].y, r.v[1].z, r.v[1].w};
+    if constexpr (T == Q4_K) {
+        unsigned int hw[4] = {r.h.x, r.h.y, r.h.z, r.h.w};
+        float d = (float)f16_bits(hw[0] & 0xffff), dmin = (float)f16_bits(hw[0] >> 16), sc, m;
+        scale_min_k4(j, (const unsigned char*)hw + 4, sc, m);
+        float a = d * sc, o = dmin * m;
+        int sh = (j & 1) * 4;
+        for (int l = 0; l < 32; ++l) y[l] = a * (float)((q[l / 4] >> (8 * (l % 4) + sh)) & 0xF) - o;
+    } else if constexpr (T == Q6_K) {
+        unsigned int lw[8] = {r.l[0].x, r.l[0].y, r.l[0].z, r.l[0].w,
+                              r.l[1].x, r.l[1].y, r.l[1].z, r.l[1].w};
+        unsigned int part = j % 4;
+        float d = (float)f16_bits(r.s >> 16);
+        float s0 = d * (float)(signed char)(r.s & 0xff), s1 = d * (float)(signed char)((r.s >> 8) & 0xff);
+        int ls = (part & 2) * 2, hs = 2 * part;
+        for (int l = 0; l < 32; ++l) {
+            int lo = (lw[l / 4] >> (8 * (l % 4) + ls)) & 0xF;
+            int hi = (q[l / 4] >> (8 * (l % 4) + hs)) & 3;
+            y[l] = (l < 16 ? s0 : s1) * (float)((lo | (hi << 4)) - 32);
+        }
+    }
+}
+
+template <int T>
+__device__ void gemm_q(const unsigned char* w, const f16* x, float* y, unsigned int n,
+                       unsigned int rows, unsigned int cols) {
+    constexpr bool PRE = T == Q4_K || T == Q6_K;
     __shared__ f16 as[128][72];
     __shared__ f16 bs[128][72];
     unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -370,19 +421,32 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     unsigned int size = min(mt - first, (unsigned int)GEMM_GROUP), in = blockIdx.x % span;
     unsigned int m0 = (first + in % size) * 128, o0 = in / size * 128;
     unsigned int r = tid >> 1, k0 = (tid & 1) * 32;
-    bool a_live = m0 + r < n, b_live = o0 + r < rows;
+    bool a_live = m0 + r < n;
     const h8* xa = (const h8*)(x + (size_t)min(m0 + r, n - 1) * cols + k0);
-    const h8* wb = (const h8*)(w + (size_t)min(o0 + r, rows - 1) * cols + k0);
-    h8 ra[4], rb[4];
+    const unsigned char* wr = row_ptr<T>(w, min(o0 + r, rows - 1), cols);
+    h8 ra[4];
+    Raw<T> rb;
     auto load = [&](unsigned int c) {
         for (int v = 0; v < 4; ++v) ra[v] = a_live ? xa[c / 8 + v] : h8{};
-        for (int v = 0; v < 4; ++v) rb[v] = b_live ? wb[c / 8 + v] : h8{};
+        if constexpr (PRE) raw_load<T>(wr, (c + k0) / 32, rb);
     };
     f8 acc[2][4] = {};
     load(0);
     for (unsigned int c = 0; c < cols; c += 64) {
         for (int v = 0; v < 4; ++v) *(h8*)&as[r][k0 + v * 8] = ra[v];
-        for (int v = 0; v < 4; ++v) *(h8*)&bs[r][k0 + v * 8] = rb[v];
+        {
+            float v[32];
+            if constexpr (PRE) {
+                raw_decode<T>(rb, (c + k0) / 32, v);
+            } else {
+                chunk<T>(wr, (c + k0) / 32, v);
+            }
+            for (int q = 0; q < 4; ++q) {
+                h8 h;
+                for (int e = 0; e < 8; ++e) h[e] = (f16)v[q * 8 + e];
+                *(h8*)&bs[r][k0 + q * 8] = h;
+            }
+        }
         __syncthreads();
         if (c + 64 < cols) load(c + 64);
         for (int kk = 0; kk < 4; ++kk) {
@@ -430,6 +494,11 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     extern "C" __global__ __launch_bounds__(128) void gemv_wmma_##NAME(PICKED_ARGS, unsigned int n, \
                                                                        unsigned int cols) {       \
         gemv_wmma<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                             \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(256) void gemm_q_##NAME(                             \
+        const unsigned char* w, const f16* x, float* y, unsigned int n, unsigned int rows,        \
+        unsigned int cols) {                                                                      \
+        gemm_q<T>(w, x, y, n, rows, cols);                                                        \
     }
 #else
 #define WMMA_ENTRY(NAME, T)
@@ -456,10 +525,6 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
         const unsigned char* w, const unsigned int* ids, float* out, unsigned int n,              \
         unsigned int hidden) {                                                                    \
         embed<T>(w, ids, out, n, hidden);                                                         \
-    }                                                                                             \
-    extern "C" __global__ __launch_bounds__(256) void dequant_##NAME(                            \
-        const unsigned char* w, f16* out, unsigned int rows, unsigned int cols) {            \
-        dequant<T>(w, out, rows, cols);                                                           \
     }
 MATMUL_BASE(q8_0, Q8_0)
 #if ZETNA_WMMA

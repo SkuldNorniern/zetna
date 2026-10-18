@@ -14,7 +14,6 @@ use std::{str, thread};
 
 use crate::chat::{self, ChatTemplate, RenderOptions, parse_reply};
 use crate::generate::{Constraint, Finish, Model, Outcome, Params, Reply, Session};
-use crate::gpu::CHUNK;
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
@@ -128,6 +127,7 @@ const DRAFT_MAX: usize = 2;
 
 /// Prompt tokens prefilled between decode steps while other replies stream.
 const PREFILL_SLICE: usize = 1024;
+const PREFILL_IDLE: usize = 16384;
 
 struct Live {
     seq: usize,
@@ -327,7 +327,7 @@ fn worker(
             let budget = if live.iter().any(|l| ready(&session, l)) {
                 PREFILL_SLICE
             } else {
-                8 * CHUNK
+                PREFILL_IDLE
             };
             let seq = live[i].seq;
             let need = session.pages_needed(seq, budget.min(session.pending(seq)));

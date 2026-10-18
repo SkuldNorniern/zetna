@@ -40,8 +40,6 @@ pub(super) struct Weight {
 /// Owns every buffer, shader and pipeline it made and frees them on drop.
 pub(super) struct Gpu {
     pub device: Arc<dyn GpuDevice>,
-    /// Largest k-quant block weight, in elements, for the f16 dequant scratch.
-    pub widest: usize,
     /// Largest k-quant weight row, in elements, for the f16 activation scratch.
     pub cols: usize,
     buffers: Vec<BufferHandle>,
@@ -53,7 +51,6 @@ impl Gpu {
     pub fn new(device: Arc<dyn GpuDevice>) -> Self {
         Self {
             device,
-            widest: 0,
             cols: 0,
             buffers: Vec::new(),
             pipelines: Vec::new(),
@@ -91,7 +88,6 @@ impl Gpu {
         let buf = self.buffer(raw.len())?;
         self.device.write_buffer(buf, 0, &raw)?;
         if name.starts_with("blk.") && !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0) {
-            self.widest = self.widest.max(t.elements() as usize);
             self.cols = self.cols.max(t.dims[0] as usize);
         }
         Ok(Weight { buf, ty: t.ty })
@@ -224,13 +220,12 @@ pub(super) struct Matmul {
     gemv_silu: PipelineHandle,
     gemm: PipelineHandle,
     embed: PipelineHandle,
-    dequant: PipelineHandle,
+    gemm_q: Option<PipelineHandle>,
 }
 
 pub(super) struct Kernels {
     pub hip: ShaderHandle,
     mm: HashMap<GgmlType, Matmul>,
-    gemm_f16: Option<PipelineHandle>,
     to_f16: PipelineHandle,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
@@ -270,18 +265,13 @@ impl Kernels {
                     gemv_silu: gpu.pipe(hip, &format!("gemv_silu_{name}"), 256)?,
                     gemm,
                     embed: gpu.pipe(hip, &format!("embed_{name}"), 256)?,
-                    dequant: gpu.pipe(hip, &format!("dequant_{name}"), 256)?,
+                    gemm_q: gpu.pipe(hip, &format!("gemm_q_{name}"), 256).ok(),
                 },
             );
         }
         let wide = head_dim == 256;
         Ok(Self {
             hip,
-            gemm_f16: if wmma {
-                gpu.pipe(hip, "gemm_f16", 256).ok()
-            } else {
-                None
-            },
             mm,
             to_f16: gpu.pipe(hip, "to_f16", 256)?,
             attn: gpu.pipe(hip, "attention", 128)?,
@@ -338,8 +328,6 @@ pub(super) struct Plan<'a> {
     pub k: &'a Kernels,
     pub n: u32,
     pub ops: Vec<Op>,
-    /// f16 scratch holding one dequantized weight for prefill gemms.
-    pub dequant: Option<BufferHandle>,
     /// f16 scratch holding the prefill gemm input.
     pub half: Option<BufferHandle>,
 }
@@ -354,7 +342,6 @@ impl<'a> Plan<'a> {
             k,
             n,
             ops: Vec::new(),
-            dequant: None,
             half: None,
         }
     }
@@ -432,9 +419,7 @@ impl<'a> Plan<'a> {
         let n = self.n;
         let m = self.k.mm(mats[0].0.ty);
         let wide = n as usize > MAX_ROWS && mats[0].0.ty != GgmlType::Q8_0;
-        if let (true, Some(gemm), Some(wh), Some(xh)) =
-            (wide, self.k.gemm_f16, self.dequant, self.half)
-        {
+        if let (true, Some(gemm), Some(xh)) = (wide, m.gemm_q, self.half) {
             self.launch(
                 self.k.to_f16,
                 &[x, xh],
@@ -443,14 +428,8 @@ impl<'a> Plan<'a> {
             );
             for &(w, y, rows) in mats {
                 self.launch(
-                    m.dequant,
-                    &[w.buf, wh],
-                    vec![Scalar::U32(rows), Scalar::U32(cols)],
-                    flat(rows * cols / 32),
-                );
-                self.launch(
                     gemm,
-                    &[wh, xh, y],
+                    &[w.buf, xh, y],
                     vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
                     [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
                 );

@@ -217,12 +217,12 @@ mod tests {
             let y3b = gpu.buffer(3 * rows * 4).unwrap();
             let ynb = gpu.buffer(wide_n * rows * 4).unwrap();
             let y12b = gpu.buffer(12 * rows * 4).unwrap();
-            let scratch = gpu.buffer(rows * cols * 2).unwrap();
+            let half = gpu.buffer(wide_n * cols * 2).unwrap();
             let w8 = Weight { buf: wb, ty };
             let (r32, c32) = (rows as u32, cols as u32);
             for (n, y) in [(1, yb), (3, y3b), (12, y12b), (wide_n, ynb)] {
                 let mut p = Plan::new(&k, n as u32);
-                p.dequant = Some(scratch);
+                p.half = Some(half);
                 p.matmul(w8, if n == 1 { xb } else { xnb }, y, r32, c32);
                 gpu.submit(&p.ops).unwrap();
             }
