@@ -399,15 +399,20 @@ __device__ __forceinline__ void raw_decode(const Raw<T>& r, unsigned int c, f16*
             sc = (at(j + 4) & 0xF) | ((at(j - 4) >> 6) << 4);
             m = (at(j + 4) >> 4) | ((at(j) >> 6) << 4);
         }
-        float a = d * sc, o = dmin * m;
+        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+        h2 a = (h2)(f16)(d * sc), o = (h2)(f16)(dmin * m), base = (h2)(f16)1024.f;
         int sh = (j & 1) * 4;
         for (int g = 0; g < 4; ++g) {
-            h8 h;
-            for (int e = 0; e < 8; ++e) {
-                int l = g * 8 + e;
-                h[e] = (f16)(a * (float)((q[l / 4] >> (8 * (l % 4) + sh)) & 0xF) - o);
+            unsigned int out[4];
+            for (int k = 0; k < 2; ++k) {
+                unsigned int n = (q[g * 2 + k] >> sh) & 0x0F0F0F0F;
+                for (int p = 0; p < 2; ++p) {
+                    unsigned int v = __builtin_amdgcn_perm(n, 0x64646464u, p ? 0x00070006u : 0x00050004u);
+                    h2 x = __builtin_bit_cast(h2, v) - base;
+                    out[k * 2 + p] = __builtin_bit_cast(unsigned int, x * a - o);
+                }
             }
-            *(h8*)(dst + g * 8) = h;
+            *(uint4*)(dst + g * 8) = uint4{out[0], out[1], out[2], out[3]};
         }
     } else if constexpr (T == Q6_K) {
         unsigned int lw[8] = {r.l[0].x, r.l[0].y, r.l[0].z, r.l[0].w,
