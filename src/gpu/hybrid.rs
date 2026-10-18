@@ -135,6 +135,9 @@ struct Mtp {
 /// Contiguous blocks on one device.
 struct Stage {
     kv: Vec<(BufferHandle, BufferHandle)>,
+    kv_row: usize,
+    /// Staging for copies whose source and destination share a buffer.
+    bounce: Option<BufferHandle>,
     table: BufferHandle,
     /// Version of the page table this device holds.
     table_at: Cell<u64>,
@@ -158,6 +161,10 @@ pub struct HybridGpuModel {
     seqs: Vec<Seq>,
     /// Free KV pages shared by every sequence.
     pool: Vec<u32>,
+    /// Sequences holding each page; shared prefix pages hold several.
+    refs: Vec<u16>,
+    /// Page copies a writer needs before touching a shared page.
+    cow: Vec<(u32, u32)>,
     pages: usize,
     maxp: usize,
     table_dirty: bool,
@@ -247,6 +254,14 @@ struct Chunk {
     snap: Option<(usize, usize)>,
     /// Rollbacks of this chunk's sequences to apply first.
     restore: Vec<(usize, usize)>,
+    /// Shared pages to copy before this chunk writes them.
+    copies: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+enum Loc {
+    Live(usize),
+    Snap(usize, usize),
 }
 
 /// A prepared decode pass.
@@ -353,6 +368,8 @@ impl HybridGpuModel {
             stages,
             ctx,
             pool: (0..pages as u32).collect(),
+            refs: vec![0; pages],
+            cow: Vec::new(),
             pages,
             maxp,
             table_dirty: true,
@@ -400,23 +417,111 @@ impl HybridGpuModel {
         (s.pos + add).div_ceil(PAGE).saturating_sub(s.pages.len())
     }
 
+    fn take_page(&mut self) -> Result<u32, GpuModelError> {
+        let page = self.pool.pop().ok_or(GpuModelError::KvFull)?;
+        self.refs[page as usize] = 1;
+        Ok(page)
+    }
+
+    fn drop_page(&mut self, page: u32) {
+        let r = &mut self.refs[page as usize];
+        *r = r.saturating_sub(1);
+        if *r == 0 {
+            self.pool.push(page);
+        }
+    }
+
     fn grow(&mut self, seq: usize, tokens: usize) -> Result<(), GpuModelError> {
-        let s = &mut self.seqs[seq];
-        while s.pages.len() * PAGE < tokens {
-            let page = self.pool.pop().ok_or(GpuModelError::KvFull)?;
-            s.pages.push(page);
+        let pos = self.seqs[seq].pos;
+        let at = pos / PAGE;
+        if let Some(&old) = self.seqs[seq].pages.get(at)
+            && !pos.is_multiple_of(PAGE)
+            && self.refs[old as usize] > 1
+        {
+            let new = self.take_page()?;
+            self.drop_page(old);
+            self.cow.push((old, new));
+            self.seqs[seq].pages[at] = new;
+            self.table_dirty = true;
+        }
+        while self.seqs[seq].pages.len() * PAGE < tokens {
+            let page = self.take_page()?;
+            self.seqs[seq].pages.push(page);
             self.table_dirty = true;
         }
         Ok(())
     }
 
     fn shrink(&mut self, seq: usize) {
-        let s = &mut self.seqs[seq];
-        let keep = s.pos.div_ceil(PAGE);
-        if s.pages.len() > keep {
-            self.pool.extend(s.pages.drain(keep..));
+        let keep = self.seqs[seq].pos.div_ceil(PAGE);
+        if self.seqs[seq].pages.len() > keep {
+            let gone: Vec<u32> = self.seqs[seq].pages.drain(keep..).collect();
+            for page in gone {
+                self.drop_page(page);
+            }
             self.table_dirty = true;
         }
+    }
+
+    /// Position `seq` would resume from if rewound to keep `keep` tokens.
+    pub fn resume_point(&self, seq: usize, keep: usize) -> usize {
+        let s = &self.seqs[seq];
+        if keep >= s.pos {
+            return s.pos;
+        }
+        s.snaps
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&p| p <= keep)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Longest prefix of `donor`, at most `limit` tokens, another sequence
+    /// can start from: a recurrent-state snapshot position.
+    pub fn share_point(&self, donor: usize, limit: usize) -> Option<usize> {
+        let d = &self.seqs[donor];
+        d.snaps
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&p| p > 0 && p <= limit && p <= d.pos)
+            .max()
+    }
+
+    /// Start `seq` from `donor`'s first `point` tokens: share its full KV
+    /// pages, copy the partial one, and copy its recurrent state snapshot.
+    pub fn share(&mut self, donor: usize, seq: usize, point: usize) -> Result<(), GpuModelError> {
+        let Some(slot) = (0..SNAPSHOTS).find(|&i| self.seqs[donor].snaps[i] == Some(point)) else {
+            return Err(GpuModelError::ContextFull(self.ctx));
+        };
+        self.reset(seq)?;
+        let full = point / PAGE;
+        let mut copies = Vec::new();
+        for i in 0..full {
+            let page = self.seqs[donor].pages[i];
+            self.refs[page as usize] += 1;
+            self.seqs[seq].pages.push(page);
+        }
+        if !point.is_multiple_of(PAGE) {
+            let new = self.take_page()?;
+            copies.push((self.seqs[donor].pages[full], new));
+            self.seqs[seq].pages.push(new);
+        }
+        self.table_dirty = true;
+        for st in &self.stages {
+            let mut plan = Plan::new(&st.k, 1);
+            st.copy_pages(&mut plan, &copies);
+            st.snap_copy(&mut plan, Loc::Snap(donor, slot), Loc::Live(seq));
+            st.snap_copy(&mut plan, Loc::Snap(donor, slot), Loc::Snap(seq, 0));
+            st.gpu.submit(&plan.ops)?;
+        }
+        let s = &mut self.seqs[seq];
+        s.pos = point;
+        s.mtp_next = point;
+        s.snaps[0] = Some(point);
+        Ok(())
     }
 
     /// Keep the first `keep` tokens of `seq` if a recurrent-state snapshot
@@ -445,7 +550,7 @@ impl HybridGpuModel {
                 self.shrink(seq);
                 for st in &self.stages {
                     let mut plan = Plan::new(&st.k, 1);
-                    st.snapshot(&mut plan, seq, slot, true);
+                    st.snap_copy(&mut plan, Loc::Snap(seq, slot), Loc::Live(seq));
                     st.gpu.submit(&plan.ops)?;
                 }
                 Ok(pos)
@@ -545,6 +650,11 @@ impl HybridGpuModel {
                 snap: Some((seq, slot)),
                 restore: if at == 0 {
                     self.take_restore(&[seq])
+                } else {
+                    Vec::new()
+                },
+                copies: if at == 0 {
+                    mem::take(&mut self.cow)
                 } else {
                     Vec::new()
                 },
@@ -704,6 +814,7 @@ impl HybridGpuModel {
                 },
                 snap: None,
                 restore,
+                copies: mem::take(&mut self.cow),
             },
             runs,
             rows: rows.to_vec(),
@@ -754,12 +865,13 @@ impl HybridGpuModel {
         }
         let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
         plan.dequant = st.dequant;
+        st.copy_pages(&mut plan, &ch.copies);
         for &(seq, step) in &ch.restore {
             st.roll_back(&mut plan, seq, step);
         }
         st.plan(&mut plan, &self.cfg, ch.shape);
         if let Some((seq, slot)) = ch.snap {
-            st.snapshot(&mut plan, seq, slot, false);
+            st.snap_copy(&mut plan, Loc::Live(seq), Loc::Snap(seq, slot));
         }
         Ok(st.gpu.submit_async(&plan.ops)?)
     }
@@ -1137,6 +1249,8 @@ impl Stage {
         };
         Ok(Self {
             kv: Vec::new(),
+            kv_row: 0,
+            bounce: None,
             table: gpu.buffer(seqs * maxp * 4)?,
             table_at: Cell::new(0),
             snap,
@@ -1221,6 +1335,18 @@ impl Stage {
     }
 
     fn alloc_kv(&mut self, pages: usize, kv_row: usize) -> Result<(), GpuError> {
+        self.kv_row = kv_row;
+        let state = self
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.mixer {
+                Mixer::DeltaNet(n) => Some(n.state_bytes.max(n.hist_bytes) as usize),
+                Mixer::Attention(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let hb = self.mtp.as_ref().map_or(0, |m| m.hb as usize);
+        self.bounce = Some(self.gpu.buffer((PAGE * kv_row).max(state).max(hb))?);
         for _ in 0..self.attention_blocks() {
             let keys = self.gpu.buffer(pages * PAGE * kv_row)?;
             let values = self.gpu.buffer(pages * PAGE * kv_row)?;
@@ -1229,30 +1355,49 @@ impl Stage {
         Ok(())
     }
 
-    /// Copy every delta-net block's conv history and state of `seq` into
-    /// snapshot `slot`, or back out of it.
-    fn snapshot(&self, p: &mut Plan<'_>, seq: usize, slot: usize, restore: bool) {
+    /// Copy every delta-net block's conv history and state, and the MTP
+    /// hidden input, from one place to another.
+    fn snap_copy(&self, p: &mut Plan<'_>, from: Loc, to: Loc) {
         let Some(snap) = self.snap else { return };
-        let mut at = (seq * SNAPSHOTS + slot) as u64 * self.snap_bytes;
+        let mut at = 0u64;
+        let mut copy = |live: BufferHandle, len: u64, at: u64| {
+            let place = |l: Loc| match l {
+                Loc::Live(seq) => (live, seq as u64 * len),
+                Loc::Snap(seq, slot) => {
+                    (snap, (seq * SNAPSHOTS + slot) as u64 * self.snap_bytes + at)
+                }
+            };
+            let ((sb, so), (db, dofs)) = (place(from), place(to));
+            match self.bounce.filter(|_| sb == db) {
+                Some(b) => {
+                    p.copy_to(sb, so, b, 0, len);
+                    p.copy_to(b, 0, db, dofs, len);
+                }
+                None => p.copy_to(sb, so, db, dofs, len),
+            }
+        };
         for b in &self.blocks {
             if let Mixer::DeltaNet(n) = &b.mixer {
                 for (buf, len) in [(n.hist, n.hist_bytes), (n.state, n.state_bytes)] {
-                    let live = seq as u64 * len;
-                    if restore {
-                        p.copy_to(snap, at, buf, live, len);
-                    } else {
-                        p.copy_to(buf, live, snap, at, len);
-                    }
+                    copy(buf, len, at);
                     at += len;
                 }
             }
         }
         if let Some(m) = &self.mtp {
-            let hb = m.hb;
-            if restore {
-                p.copy_to(snap, at, m.h, seq as u64 * hb, hb);
-            } else {
-                p.copy_to(m.h, seq as u64 * hb, snap, at, hb);
+            copy(m.h, m.hb, at);
+        }
+    }
+
+    fn copy_pages(&self, p: &mut Plan<'_>, pages: &[(u32, u32)]) {
+        let bytes = (PAGE * self.kv_row) as u64;
+        for &(from, to) in pages {
+            let Some(b) = self.bounce else { return };
+            for &(keys, values) in &self.kv {
+                for buf in [keys, values] {
+                    p.copy_to(buf, u64::from(from) * bytes, b, 0, bytes);
+                    p.copy_to(b, 0, buf, u64::from(to) * bytes, bytes);
+                }
             }
         }
     }

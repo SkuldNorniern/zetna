@@ -134,6 +134,10 @@ impl GpuModel {
         })
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
     pub fn ctx(&self) -> usize {
         self.ctx
     }

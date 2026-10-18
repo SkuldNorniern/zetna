@@ -104,6 +104,27 @@ impl Model {
         }
     }
 
+    pub fn resume_point(&self, seq: usize, keep: usize) -> usize {
+        match self {
+            Model::Dense(m) => m.pos().min(keep),
+            Model::Hybrid(m) => m.resume_point(seq, keep),
+        }
+    }
+
+    pub fn share_point(&self, donor: usize, limit: usize) -> Option<usize> {
+        match self {
+            Model::Dense(_) => None,
+            Model::Hybrid(m) => m.share_point(donor, limit),
+        }
+    }
+
+    pub fn share(&mut self, donor: usize, seq: usize, point: usize) -> Result<(), GpuModelError> {
+        match self {
+            Model::Dense(_) => Ok(()),
+            Model::Hybrid(m) => m.share(donor, seq, point),
+        }
+    }
+
     pub fn rewind(&mut self, seq: usize, keep: usize) -> Result<usize, GpuModelError> {
         match self {
             Model::Dense(m) => Ok(m.rewind(keep)),
@@ -568,23 +589,58 @@ impl Session {
         tok: &Tokenizer,
         seq: usize,
         prompt: &[u32],
-    ) -> Result<usize, GpuModelError> {
+    ) -> Result<(usize, Option<usize>), GpuModelError> {
         self.clock += 1;
         self.used[seq] = self.clock;
-        let cache = &mut self.caches[seq];
-        let common = cache.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let start = self.model.rewind(seq, common.min(prompt.len() - 1))?;
-        cache.truncate(start);
+        let limit = prompt.len() - 1;
+        let common = |c: &[u32]| c.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let own = self
+            .model
+            .resume_point(seq, common(&self.caches[seq]).min(limit));
+        let donor = (0..self.seqs())
+            .filter(|&d| d != seq)
+            .filter_map(|d| {
+                let c = common(&self.caches[d]).min(limit);
+                self.model.share_point(d, c).map(|p| (p, d))
+            })
+            .max();
+        let shared = match donor {
+            Some((point, d)) if point > own => match self.model.share(d, seq, point) {
+                Ok(()) => Some((point, d)),
+                Err(GpuModelError::KvFull) => None,
+                Err(e) => return Err(e),
+            },
+            _ => None,
+        };
+        let (start, from) = match shared {
+            Some((point, d)) => {
+                self.caches[seq] = self.caches[d][..point].to_vec();
+                (point, Some(d))
+            }
+            None => {
+                let start = self
+                    .model
+                    .rewind(seq, common(&self.caches[seq]).min(limit))?;
+                self.caches[seq].truncate(start);
+                (start, None)
+            }
+        };
         if let Some(open) = tok.token("<|im_start|>") {
-            let turns: Vec<usize> = (start + 1..prompt.len())
+            let mut turns: Vec<usize> = (start + 1..prompt.len())
                 .rev()
                 .filter(|&i| prompt[i] == open)
                 .take(2)
                 .collect();
+            if let Some(system_end) = (1..prompt.len()).find(|&i| prompt[i] == open)
+                && system_end > start
+                && !turns.contains(&system_end)
+            {
+                turns.push(system_end);
+            }
             self.model.set_marks(seq, turns);
         }
         self.todo[seq] = prompt[start..prompt.len() - 1].to_vec();
-        Ok(start)
+        Ok((start, from))
     }
 
     /// Free whole idle sequences, least recently used first, until `need`
@@ -704,11 +760,26 @@ impl Session {
         p: &Params,
         constraint: Option<Constraint>,
         cancel: &AtomicBool,
-        mut emit: impl FnMut(&str) -> bool,
+        emit: impl FnMut(&str) -> bool,
     ) -> Result<Outcome, GpuModelError> {
         let busy = vec![false; self.seqs()];
         let seq = self.pick(prompt, &busy).unwrap_or(0);
-        let cached = self.admit(tok, seq, prompt)?;
+        self.generate_on(seq, tok, prompt, p, constraint, cancel, emit)
+    }
+
+    /// `generate` on sequence `seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_on(
+        &mut self,
+        seq: usize,
+        tok: &Tokenizer,
+        prompt: &[u32],
+        p: &Params,
+        constraint: Option<Constraint>,
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(&str) -> bool,
+    ) -> Result<Outcome, GpuModelError> {
+        let (cached, _) = self.admit(tok, seq, prompt)?;
         while self.pending(seq) > 0 {
             self.prefill(seq, CHUNK)?;
         }
@@ -789,11 +860,12 @@ mod tests {
                 ..Params::default()
             };
             let cancel = AtomicBool::new(false);
-            let mut warm = Session::new(Model::load(&devices, &g, 4096, 1, None).unwrap());
-            warm.generate(&tok, &a, &p, None, &cancel, |_| true)
+            let mut warm = Session::new(Model::load(&devices, &g, 4096, 2, None).unwrap());
+            let other = warm.seqs() - 1;
+            warm.generate_on(0, &tok, &a, &p, None, &cancel, |_| true)
                 .unwrap();
             let reused = warm
-                .generate(&tok, &b, &p, None, &cancel, |_| true)
+                .generate_on(other, &tok, &b, &p, None, &cancel, |_| true)
                 .unwrap();
             assert!(
                 reused.cached_tokens >= 2048,

@@ -284,9 +284,10 @@ fn worker(
             }
             let Some(w) = queue.pop_front() else { break };
             match admitted {
-                Ok(cached) => {
+                Ok((cached, from)) => {
+                    let shared = from.map_or(String::new(), |d| format!(" shared from seq {d}"));
                     eprintln!(
-                        "zetna: {} {} on seq {seq}, prompt {} tokens, {cached} cached, {} active, {} queued",
+                        "zetna: {} {} on seq {seq}, prompt {} tokens, {cached} cached{shared}, {} active, {} queued",
                         w.job.tag(),
                         w.job.route,
                         w.ids.len(),
