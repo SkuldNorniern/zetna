@@ -294,7 +294,7 @@ impl Kernels {
                     } else {
                         "attention_wmma_128"
                     },
-                    128,
+                    256,
                 )
                 .ok(),
             decode: gpu.pipe(
