@@ -252,8 +252,21 @@ fn worker(
             let Some(seq) = session.pick(&w.ids, &busy) else {
                 break;
             };
+            let admitted = session.admit(&tok, seq, &w.ids);
+            if admitted.is_ok() {
+                let reserved: usize = live
+                    .iter()
+                    .map(|l| session.pages_needed(l.seq, session.pending(l.seq) + 1))
+                    .sum();
+                let need = reserved + session.pages_needed(seq, session.pending(seq) + 1);
+                let mut keep = busy.clone();
+                keep[seq] = true;
+                if !session.evict(need, &keep) && !live.is_empty() {
+                    break;
+                }
+            }
             let Some(w) = queue.pop_front() else { break };
-            match session.admit(&tok, seq, &w.ids) {
+            match admitted {
                 Ok(cached) => {
                     eprintln!(
                         "zetna: {} {} on seq {seq}, prompt {} tokens, {cached} cached, {} active, {} queued",
@@ -297,7 +310,15 @@ fn worker(
             } else {
                 CHUNK
             };
-            if let Err(e) = session.prefill(live[i].seq, budget) {
+            let seq = live[i].seq;
+            let need = session.pages_needed(seq, budget.min(session.pending(seq)));
+            let busy: Vec<bool> = (0..session.seqs())
+                .map(|s| live.iter().any(|l| l.seq == s))
+                .collect();
+            let room = session.evict(need, &busy);
+            if (room || !live.iter().any(|l| ready(&session, l)))
+                && let Err(e) = session.prefill(seq, budget)
+            {
                 live.swap_remove(i).fail(&e);
             }
         }
@@ -308,6 +329,28 @@ fn worker(
             l.decoding.get_or_insert_with(Instant::now);
         }
         live = waiting;
+        if decoding.is_empty() {
+            continue;
+        }
+        let busy: Vec<bool> = (0..session.seqs())
+            .map(|s| live.iter().chain(&decoding).any(|l| l.seq == s))
+            .collect();
+        loop {
+            let need: usize = decoding
+                .iter()
+                .map(|l| session.pages_needed(l.seq, 1))
+                .sum();
+            if session.evict(need, &busy) {
+                break;
+            }
+            match decoding.pop() {
+                Some(l) => {
+                    eprintln!("zetna: {} out of kv pages", l.job.tag());
+                    l.done(Finish::Length);
+                }
+                None => break,
+            }
+        }
         if decoding.is_empty() {
             continue;
         }

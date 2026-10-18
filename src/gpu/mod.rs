@@ -10,7 +10,7 @@ use zengpu_hal::GpuError;
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
-pub use dense::{CHUNK, GpuModel};
+pub use dense::{CHUNK, GpuModel, PAGE};
 pub use hybrid::{Decoded, HybridGpuModel};
 pub use plan::MAX_BATCH;
 
@@ -21,6 +21,7 @@ pub enum GpuModelError {
     Gpu(GpuError),
     Tensor { name: String, ty: GgmlType },
     ContextFull(usize),
+    KvFull,
 }
 
 impl fmt::Display for GpuModelError {
@@ -33,6 +34,7 @@ impl fmt::Display for GpuModelError {
                 write!(f, "tensor {name} is {ty}, not supported on gpu yet")
             }
             GpuModelError::ContextFull(n) => write!(f, "context of {n} tokens is full"),
+            GpuModelError::KvFull => write!(f, "kv cache pool is full"),
         }
     }
 }
@@ -229,7 +231,7 @@ mod tests {
         let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
         let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = HybridGpuModel::load(&[device], &g, 1024, 1).unwrap();
+        let mut gpu = HybridGpuModel::load(&[device], &g, 1024, 1, None).unwrap();
         let mut cpu = HybridCpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();

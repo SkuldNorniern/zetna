@@ -25,7 +25,8 @@ const USAGE: &str = "usage:
           [--tokens N]          tokens to generate (default 128)
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
-          [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4";
+          [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
+          [--kv N]                      kv cache tokens shared by all sequences, default all free vram";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -145,6 +146,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         "serve" => {
             let (mut host, mut port, mut ctx) = ("127.0.0.1".to_string(), 1235u16, 32768usize);
             let mut parallel = 4usize;
+            let mut kv = None;
             let mut path = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
@@ -160,6 +162,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         let v = value("--ctx value")?;
                         ctx = v.parse().map_err(|_| CliError::BadNumber(v))?;
                     }
+                    "--kv" => {
+                        let v = value("--kv value")?;
+                        kv = Some(v.parse().map_err(|_| CliError::BadNumber(v))?);
+                    }
                     "--parallel" => {
                         let v = value("--parallel value")?;
                         parallel = v.parse().map_err(|_| CliError::BadNumber(v))?;
@@ -171,7 +177,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 }
             }
             let path = path.ok_or(CliError::MissingArgument("GGUF file path"))?;
-            serve::run(&path, &format!("{host}:{port}"), ctx, parallel)
+            serve::run(&path, &format!("{host}:{port}"), ctx, parallel, kv)
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");

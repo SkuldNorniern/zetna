@@ -109,13 +109,15 @@ pub(super) const SILU_MUL: ZslShader = zsl!(
 );
 
 pub(super) const STORE_KV: ZslShader = zsl!(
-    push P { count: u32, width: u32, ctx: u32 }
+    push P { count: u32, width: u32, maxp: u32 }
     @workgroup_size(256)
-    kernel store_kv(k: device buffer<f32>, v: device buffer<f32>, kc: device mut buffer<f16>, vc: device mut buffer<f16>, meta: device buffer<u32>, p: P, id: global_id) {
+    kernel store_kv(k: device buffer<f32>, v: device buffer<f32>, kc: device mut buffer<f16>, vc: device mut buffer<f16>, meta: device buffer<u32>, table: device buffer<u32>, p: P, id: global_id) {
         let i = id.x
         if i < p.count {
             let row = i / p.width
-            let at = (meta[row * 2 + 1] * p.ctx + meta[row * 2]) * p.width + i - row * p.width
+            let pos = meta[row * 2]
+            let page = table[meta[row * 2 + 1] * p.maxp + pos / 64]
+            let at = (page * 64 + pos - (pos / 64) * 64) * p.width + i - row * p.width
             kc[at] = k[i]
             vc[at] = v[i]
         }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use zengpu_hal::{BufferHandle, GpuDevice, GpuError, PipelineHandle, Scalar, Submission};
 
 use super::GpuModelError;
-use super::dense::{AttnShape, CHUNK, MAX_SPLITS, attention};
+use super::dense::{AttnShape, CHUNK, MAX_SPLITS, PAGE, attention};
 use super::kernels;
 use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_BATCH, Plan, Weight, flat};
 use crate::gguf::GgufFile;
@@ -42,8 +42,8 @@ struct Attention {
     o: Weight,
     q_norm: BufferHandle,
     k_norm: BufferHandle,
-    keys: BufferHandle,
-    values: BufferHandle,
+    /// Index of this block's paged keys and values in `Stage::kv`.
+    kv: usize,
 }
 
 struct DeltaNet {
@@ -109,6 +109,8 @@ struct Head {
 
 /// Contiguous blocks on one device.
 struct Stage {
+    kv: Vec<(BufferHandle, BufferHandle)>,
+    table: BufferHandle,
     snap: Option<BufferHandle>,
     snap_bytes: u64,
     dequant: Option<BufferHandle>,
@@ -126,10 +128,19 @@ pub struct HybridGpuModel {
     stages: Vec<Stage>,
     ctx: usize,
     seqs: Vec<Seq>,
+    /// Free KV pages shared by every sequence.
+    pool: Vec<u32>,
+    pages: usize,
+    maxp: usize,
+    table_dirty: bool,
 }
+
+/// VRAM each device keeps free after the KV pool is sized.
+const HEADROOM: u64 = 512 << 20;
 
 struct Seq {
     pos: usize,
+    pages: Vec<u32>,
     /// Position each recurrent-state snapshot slot holds.
     snaps: [Option<usize>; SNAPSHOTS],
     marks: Vec<usize>,
@@ -149,7 +160,7 @@ struct Shape {
     prefill: Option<(u32, u32)>,
     len: u32,
     head: bool,
-    ctx: u32,
+    maxp: u32,
 }
 
 struct Chunk {
@@ -188,15 +199,18 @@ fn bytes(words: &[u32]) -> Vec<u8> {
 }
 
 impl HybridGpuModel {
-    /// `seqs` independent sequences of up to `ctx` tokens each.
+    /// `seqs` independent sequences of up to `ctx` tokens each, sharing a
+    /// pool of `kv` cache tokens, or all VRAM left after the weights.
     pub fn load(
         devices: &[Arc<dyn GpuDevice>],
         g: &GgufFile,
         ctx: usize,
         seqs: usize,
+        kv: Option<usize>,
     ) -> Result<Self, GpuModelError> {
         let c = HybridConfig::from_gguf(g)?;
         let seqs = seqs.clamp(1, MAX_BATCH);
+        let maxp = ctx.div_ceil(PAGE);
         let starts = split_points(g, c.blocks, devices.len().max(1));
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
@@ -206,20 +220,44 @@ impl HybridGpuModel {
                 devices[si].clone(),
                 g,
                 &c,
-                ctx,
+                maxp,
                 seqs,
                 start..end,
                 si == 0,
                 last,
             )?);
         }
+        let kv_row = (c.kv_heads * c.head_dim * 2) as u64;
+        let fit = stages
+            .iter()
+            .filter_map(|st| {
+                let per_page = st.attention_blocks() as u64 * 2 * PAGE as u64 * kv_row;
+                let b = st.gpu.device.memory_budget()?;
+                let free = b.budget.saturating_sub(b.usage).saturating_sub(HEADROOM);
+                (per_page > 0).then(|| (free / per_page) as usize)
+            })
+            .min()
+            .unwrap_or(0);
+        let pages = match kv {
+            Some(tokens) => tokens.div_ceil(PAGE),
+            None => fit.min(seqs * maxp),
+        }
+        .max(1);
+        for st in &mut stages {
+            st.alloc_kv(pages, kv_row as usize)?;
+        }
         let mut model = Self {
             cfg: c,
             stages,
             ctx,
+            pool: (0..pages as u32).collect(),
+            pages,
+            maxp,
+            table_dirty: true,
             seqs: (0..seqs)
                 .map(|_| Seq {
                     pos: 0,
+                    pages: Vec::new(),
                     snaps: [None; SNAPSHOTS],
                     marks: Vec::new(),
                 })
@@ -235,13 +273,48 @@ impl HybridGpuModel {
         self.seqs.len()
     }
 
+    /// Tokens the shared KV pool holds.
+    pub fn kv_tokens(&self) -> usize {
+        self.pages * PAGE
+    }
+
+    pub fn free_pages(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Pages `seq` still needs to take `add` more tokens.
+    pub fn pages_needed(&self, seq: usize, add: usize) -> usize {
+        let s = &self.seqs[seq];
+        (s.pos + add).div_ceil(PAGE).saturating_sub(s.pages.len())
+    }
+
+    fn grow(&mut self, seq: usize, tokens: usize) -> Result<(), GpuModelError> {
+        let s = &mut self.seqs[seq];
+        while s.pages.len() * PAGE < tokens {
+            let page = self.pool.pop().ok_or(GpuModelError::KvFull)?;
+            s.pages.push(page);
+            self.table_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn shrink(&mut self, seq: usize) {
+        let s = &mut self.seqs[seq];
+        let keep = s.pos.div_ceil(PAGE);
+        if s.pages.len() > keep {
+            self.pool.extend(s.pages.drain(keep..));
+            self.table_dirty = true;
+        }
+    }
+
     /// Keep the first `keep` tokens of `seq` if a recurrent-state snapshot
     /// allows it; returns the position the sequence now resumes from.
     pub fn rewind(&mut self, seq: usize, keep: usize) -> Result<usize, GpuModelError> {
-        let s = &mut self.seqs[seq];
-        if keep >= s.pos {
-            return Ok(s.pos);
+        if keep >= self.seqs[seq].pos {
+            self.shrink(seq);
+            return Ok(self.seqs[seq].pos);
         }
+        let s = &mut self.seqs[seq];
         for snap in &mut s.snaps {
             if snap.is_some_and(|p| p > keep) {
                 *snap = None;
@@ -254,6 +327,7 @@ impl HybridGpuModel {
             Some((pos, _)) if pos == s.pos => Ok(pos),
             Some((pos, slot)) => {
                 s.pos = pos;
+                self.shrink(seq);
                 for st in &self.stages {
                     let mut plan = Plan::new(&st.k, 1);
                     st.snapshot(&mut plan, seq, slot, true);
@@ -272,6 +346,7 @@ impl HybridGpuModel {
         let s = &mut self.seqs[seq];
         s.pos = 0;
         s.snaps = [None; SNAPSHOTS];
+        self.shrink(seq);
         for st in &self.stages {
             for b in &st.blocks {
                 if let Mixer::DeltaNet(n) = &b.mixer {
@@ -304,6 +379,7 @@ impl HybridGpuModel {
         if start + tokens.len() > self.ctx {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
+        self.grow(seq, start + tokens.len())?;
         let marks = self.seqs[seq].marks.clone();
         let mut chunks = Vec::new();
         let mut at = 0;
@@ -331,7 +407,7 @@ impl HybridGpuModel {
                     prefill: Some((seq as u32, pos0)),
                     len: (start + end) as u32,
                     head: false,
-                    ctx: self.ctx as u32,
+                    maxp: self.maxp as u32,
                 },
                 snap: Some((seq, slot)),
             });
@@ -353,6 +429,9 @@ impl HybridGpuModel {
         if rows.iter().any(|&(s, _)| self.seqs[s].pos >= self.ctx) {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
+        for &(s, _) in rows {
+            self.grow(s, self.seqs[s].pos + 1)?;
+        }
         let len = rows.iter().map(|&(s, _)| self.seqs[s].pos + 1).max();
         self.run(vec![Chunk {
             ids: rows.iter().map(|&(_, t)| t).collect(),
@@ -364,7 +443,7 @@ impl HybridGpuModel {
                 prefill: None,
                 len: len.unwrap_or(1) as u32,
                 head: true,
-                ctx: self.ctx as u32,
+                maxp: self.maxp as u32,
             },
             snap: None,
         }])?;
@@ -401,6 +480,17 @@ impl HybridGpuModel {
 
     fn run(&mut self, chunks: Vec<Chunk>) -> Result<(), GpuModelError> {
         let h = self.cfg.hidden;
+        if self.table_dirty {
+            let mut table = vec![0u32; self.seqs.len() * self.maxp];
+            for (i, s) in self.seqs.iter().enumerate() {
+                table[i * self.maxp..i * self.maxp + s.pages.len()].copy_from_slice(&s.pages);
+            }
+            let table = bytes(&table);
+            for st in &self.stages {
+                st.gpu.device.write_buffer(st.table, 0, &table)?;
+            }
+            self.table_dirty = false;
+        }
         let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
         let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
             if let Some(s) = sub.take() {
@@ -452,7 +542,7 @@ impl Stage {
         device: Arc<dyn GpuDevice>,
         g: &GgufFile,
         c: &HybridConfig,
-        ctx: usize,
+        maxp: usize,
         seqs: usize,
         range: Range<usize>,
         first: bool,
@@ -463,8 +553,8 @@ impl Stage {
         let hk = HybridKernels::new(&mut gpu, &k)?;
         let (kd, vd) = (c.k_heads * c.k_dim, c.v_heads * c.v_dim);
         let channels = 2 * kd + vd;
-        let kv_row = c.kv_heads * c.head_dim * 2;
         let mut blocks = Vec::with_capacity(range.len());
+        let mut kv = 0;
         for i in range {
             let name = |n: &str| format!("blk.{i}.{n}");
             let mixer = if c.is_attention(i) {
@@ -475,8 +565,10 @@ impl Stage {
                     o: gpu.upload(g, &name("attn_output.weight"))?,
                     q_norm: gpu.upload_f32(g, &name("attn_q_norm.weight"))?,
                     k_norm: gpu.upload_f32(g, &name("attn_k_norm.weight"))?,
-                    keys: gpu.buffer(seqs * ctx * kv_row)?,
-                    values: gpu.buffer(seqs * ctx * kv_row)?,
+                    kv: {
+                        kv += 1;
+                        kv - 1
+                    },
                 })
             } else {
                 Mixer::DeltaNet(DeltaNet {
@@ -566,6 +658,8 @@ impl Stage {
             bytes => Some(gpu.buffer(bytes as usize * SNAPSHOTS * seqs)?),
         };
         Ok(Self {
+            kv: Vec::new(),
+            table: gpu.buffer(seqs * maxp * 4)?,
             snap,
             snap_bytes,
             dequant,
@@ -577,6 +671,22 @@ impl Stage {
             k,
             gpu,
         })
+    }
+
+    fn attention_blocks(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|b| matches!(b.mixer, Mixer::Attention(_)))
+            .count()
+    }
+
+    fn alloc_kv(&mut self, pages: usize, kv_row: usize) -> Result<(), GpuError> {
+        for _ in 0..self.attention_blocks() {
+            let keys = self.gpu.buffer(pages * PAGE * kv_row)?;
+            let values = self.gpu.buffer(pages * PAGE * kv_row)?;
+            self.kv.push((keys, values));
+        }
+        Ok(())
     }
 
     /// Copy every delta-net block's conv history and state of `seq` into
@@ -631,6 +741,7 @@ impl Stage {
 
     fn attention(&self, p: &mut Plan<'_>, a: &Attention, c: &HybridConfig, shape: Shape) {
         let (s, n, hk) = (&self.s, p.n, &self.hk);
+        let (keys, values) = self.kv[a.kv];
         let h = c.hidden as u32;
         let d = c.head_dim as u32;
         let (qd, kvd) = (
@@ -657,11 +768,11 @@ impl Stage {
         );
         p.launch(
             p.k.store_kv,
-            &[s.k, s.v, a.keys, a.values, s.meta],
+            &[s.k, s.v, keys, values, s.meta, self.table],
             vec![
                 Scalar::U32(n * kvd),
                 Scalar::U32(kvd),
-                Scalar::U32(shape.ctx),
+                Scalar::U32(shape.maxp),
             ],
             flat(n * kvd),
         );
@@ -669,15 +780,16 @@ impl Stage {
         attention(
             p,
             s.q,
-            a.keys,
-            a.values,
+            keys,
+            values,
             s.attn,
             s.part,
             s.meta,
+            self.table,
             AttnShape {
                 pos,
-                base: seq * shape.ctx,
-                ctx: shape.ctx,
+                toff: seq * shape.maxp,
+                maxp: shape.maxp,
                 batch: shape.prefill.is_none(),
                 heads: c.heads as u32,
                 kv_heads: c.kv_heads as u32,

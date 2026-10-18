@@ -16,16 +16,18 @@ pub enum Model {
 }
 
 impl Model {
-    /// `seqs` concurrent sequences of `ctx` tokens; dense models hold one.
+    /// `seqs` concurrent sequences of `ctx` tokens sharing `kv` cache
+    /// tokens (default: what fits); dense models hold one sequence.
     pub fn load(
         devices: &[Arc<dyn GpuDevice>],
         g: &GgufFile,
         ctx: usize,
         seqs: usize,
+        kv: Option<usize>,
     ) -> Result<Self, GpuModelError> {
         if g.architecture() == Some("qwen35") {
             Ok(Model::Hybrid(Box::new(HybridGpuModel::load(
-                devices, g, ctx, seqs,
+                devices, g, ctx, seqs, kv,
             )?)))
         } else {
             Ok(Model::Dense(Box::new(GpuModel::load(
@@ -40,6 +42,27 @@ impl Model {
         match self {
             Model::Dense(_) => 1,
             Model::Hybrid(m) => m.seqs(),
+        }
+    }
+
+    pub fn kv_tokens(&self) -> usize {
+        match self {
+            Model::Dense(m) => m.ctx(),
+            Model::Hybrid(m) => m.kv_tokens(),
+        }
+    }
+
+    pub fn free_pages(&self) -> usize {
+        match self {
+            Model::Dense(_) => usize::MAX,
+            Model::Hybrid(m) => m.free_pages(),
+        }
+    }
+
+    pub fn pages_needed(&self, seq: usize, add: usize) -> usize {
+        match self {
+            Model::Dense(_) => 0,
+            Model::Hybrid(m) => m.pages_needed(seq, add),
         }
     }
 
@@ -481,6 +504,25 @@ impl Session {
         Ok(start)
     }
 
+    /// Free whole idle sequences, least recently used first, until `need`
+    /// KV pages are free; `keep` marks sequences that must stay.
+    pub fn evict(&mut self, need: usize, keep: &[bool]) -> bool {
+        while self.model.free_pages() < need {
+            let victim = (0..self.seqs())
+                .filter(|&s| !keep[s] && !self.caches[s].is_empty())
+                .min_by_key(|&s| self.used[s]);
+            match victim {
+                Some(s) => self.forget(s),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    pub fn pages_needed(&self, seq: usize, add: usize) -> usize {
+        self.model.pages_needed(seq, add)
+    }
+
     pub fn pending(&self, seq: usize) -> usize {
         self.todo[seq].len()
     }
@@ -609,7 +651,7 @@ mod tests {
                 ..Params::default()
             };
             let cancel = AtomicBool::new(false);
-            let mut warm = Session::new(Model::load(&devices, &g, 4096, 1).unwrap());
+            let mut warm = Session::new(Model::load(&devices, &g, 4096, 1, None).unwrap());
             warm.generate(&tok, &a, &p, None, &cancel, |_| true)
                 .unwrap();
             let reused = warm
@@ -621,7 +663,7 @@ mod tests {
                 reused.cached_tokens
             );
             drop(warm);
-            let mut cold = Session::new(Model::load(&devices, &g, 4096, 1).unwrap());
+            let mut cold = Session::new(Model::load(&devices, &g, 4096, 1, None).unwrap());
             let fresh = cold
                 .generate(&tok, &b, &p, None, &cancel, |_| true)
                 .unwrap();
@@ -657,7 +699,7 @@ mod tests {
             ..Params::default()
         };
         let cancel = AtomicBool::new(false);
-        let mut alone = Session::new(Model::load(&devices, &g, 1024, 1).unwrap());
+        let mut alone = Session::new(Model::load(&devices, &g, 1024, 1, None).unwrap());
         let want: Vec<String> = prompts
             .iter()
             .map(|q| {
@@ -668,7 +710,7 @@ mod tests {
             })
             .collect();
         drop(alone);
-        let mut s = Session::new(Model::load(&devices, &g, 1024, 2).unwrap());
+        let mut s = Session::new(Model::load(&devices, &g, 1024, 2, None).unwrap());
         let mut replies: Vec<Reply> = (0..2).map(|_| Reply::new(&tok, p.clone(), None)).collect();
         let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
         for (seq, q) in prompts.iter().enumerate() {

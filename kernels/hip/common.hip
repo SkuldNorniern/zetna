@@ -4,6 +4,9 @@
 #define ZETNA_WMMA 0
 #endif
 
+#define KV_PAGE 64
+#define KV_ROW(tab, t) ((size_t)(tab)[(t) / KV_PAGE] * KV_PAGE + (t) % KV_PAGE)
+
 typedef _Float16 h8 __attribute__((ext_vector_type(8)));
 typedef float f8 __attribute__((ext_vector_type(8)));
 

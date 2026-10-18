@@ -11,7 +11,13 @@ use zetna::tokenizer::Tokenizer;
 
 use super::CliError;
 
-pub fn run(path: &str, addr: &str, ctx: usize, parallel: usize) -> Result<(), CliError> {
+pub fn run(
+    path: &str,
+    addr: &str,
+    ctx: usize,
+    parallel: usize,
+    kv: Option<usize>,
+) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let template = ChatTemplate::from_gguf(&g).map_err(CliError::Chat)?;
@@ -26,17 +32,18 @@ pub fn run(path: &str, addr: &str, ctx: usize, parallel: usize) -> Result<(), Cl
         return Err(CliError::NoDevice);
     }
     let t = Instant::now();
-    let model = Model::load(&devices, &g, ctx, parallel).map_err(|e| {
+    let model = Model::load(&devices, &g, ctx, parallel, kv).map_err(|e| {
         eprintln!(
             "zetna: {parallel} x {ctx} token sequences did not load, lower --ctx or --parallel"
         );
         CliError::Model(e)
     })?;
     eprintln!(
-        "zetna: loaded {path} on {} gpu(s) in {:.1}s, {} x {ctx} token sequences",
+        "zetna: loaded {path} on {} gpu(s) in {:.1}s, {} sequences of up to {ctx} tokens, kv pool {} tokens",
         devices.len(),
         t.elapsed().as_secs_f64(),
-        model.seqs()
+        model.seqs(),
+        model.kv_tokens()
     );
     let num = |k: &str| g.get(k).and_then(Value::as_f64);
     let defaults = Defaults {

@@ -8,6 +8,8 @@ use crate::gguf::GgufFile;
 use crate::model::DenseConfig;
 
 pub const CHUNK: usize = 2048;
+/// Tokens per KV cache page.
+pub const PAGE: usize = 64;
 pub(super) const MAX_SPLITS: u32 = 64;
 
 struct Block {
@@ -40,6 +42,7 @@ struct Scratch {
     last: BufferHandle,
     ids: BufferHandle,
     meta: BufferHandle,
+    table: BufferHandle,
     part: BufferHandle,
     best: BufferHandle,
     best_at: BufferHandle,
@@ -69,6 +72,7 @@ impl GpuModel {
         let mut gpu = Gpu::new(device);
         let k = Kernels::new(&mut gpu, cfg.head_dim)?;
         let kv_row = cfg.kv_heads * cfg.head_dim * 2;
+        let maxp = ctx.div_ceil(PAGE);
         let mut blocks = Vec::with_capacity(cfg.blocks);
         for i in 0..cfg.blocks {
             let name = |n: &str| format!("blk.{i}.{n}.weight");
@@ -84,8 +88,8 @@ impl GpuModel {
                 gate: gpu.upload(g, &name("ffn_gate"))?,
                 up: gpu.upload(g, &name("ffn_up"))?,
                 down: gpu.upload(g, &name("ffn_down"))?,
-                keys: gpu.buffer(ctx * kv_row)?,
-                values: gpu.buffer(ctx * kv_row)?,
+                keys: gpu.buffer(maxp * PAGE * kv_row)?,
+                values: gpu.buffer(maxp * PAGE * kv_row)?,
             });
         }
         let embed = gpu.upload(g, "token_embd.weight")?;
@@ -108,11 +112,14 @@ impl GpuModel {
             last: gpu.buffer(cfg.hidden * 4)?,
             ids: gpu.buffer(rows(1))?,
             meta: gpu.buffer(rows(2))?,
+            table: gpu.buffer(maxp * 4)?,
             part: gpu.buffer(cfg.heads * MAX_SPLITS as usize * (cfg.head_dim + 2) * 4)?,
             best: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
             best_at: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
             logits: gpu.buffer(cfg.vocab * 4)?,
         };
+        let identity: Vec<u8> = (0..maxp as u32).flat_map(u32::to_le_bytes).collect();
+        gpu.device.write_buffer(s.table, 0, &identity)?;
         Ok(Self {
             out_norm: gpu.upload_f32(g, "output_norm.weight")?,
             embed,
@@ -125,6 +132,10 @@ impl GpuModel {
             ctx,
             pos: 0,
         })
+    }
+
+    pub fn ctx(&self) -> usize {
+        self.ctx
     }
 
     pub fn reset(&mut self) {
@@ -198,6 +209,7 @@ impl GpuModel {
         let ffn = c.ffn as u32;
         let pos = self.pos as u32;
         let len = pos + n;
+        let maxp = self.ctx.div_ceil(PAGE) as u32;
         let eps = c.norm_eps;
         let group = (c.heads / c.kv_heads) as u32;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
@@ -224,12 +236,8 @@ impl GpuModel {
             );
             p.launch(
                 k.store_kv,
-                &[s.k, s.v, b.keys, b.values, s.meta],
-                vec![
-                    Scalar::U32(n * kvd),
-                    Scalar::U32(kvd),
-                    Scalar::U32(self.ctx as u32),
-                ],
+                &[s.k, s.v, b.keys, b.values, s.meta, s.table],
+                vec![Scalar::U32(n * kvd), Scalar::U32(kvd), Scalar::U32(maxp)],
                 flat(n * kvd),
             );
             attention(
@@ -240,10 +248,11 @@ impl GpuModel {
                 s.attn,
                 s.part,
                 s.meta,
+                s.table,
                 AttnShape {
                     pos,
-                    base: 0,
-                    ctx: self.ctx as u32,
+                    toff: 0,
+                    maxp,
                     batch: false,
                     heads: c.heads as u32,
                     kv_heads: c.kv_heads as u32,
@@ -272,8 +281,10 @@ impl GpuModel {
 #[derive(Clone, Copy)]
 pub(super) struct AttnShape {
     pub pos: u32,
-    pub base: u32,
-    pub ctx: u32,
+    /// Start of the prefill sequence's row in the page table.
+    pub toff: u32,
+    /// Page table row length.
+    pub maxp: u32,
     pub heads: u32,
     pub kv_heads: u32,
     pub d: u32,
@@ -295,6 +306,7 @@ pub(super) fn attention(
     out: BufferHandle,
     part: BufferHandle,
     meta: BufferHandle,
+    table: BufferHandle,
     a: AttnShape,
 ) {
     let (k, n) = (p.k, p.n);
@@ -303,9 +315,9 @@ pub(super) fn attention(
         let splits = a.len.div_ceil(split);
         p.launch(
             k.decode,
-            &[q, keys, values, out, part, meta],
+            &[q, keys, values, out, part, meta, table],
             vec![
-                Scalar::U32(a.ctx),
+                Scalar::U32(a.maxp),
                 Scalar::U32(a.heads),
                 Scalar::U32(a.group),
                 Scalar::U32(a.kv_stride),
@@ -325,10 +337,10 @@ pub(super) fn attention(
     } else if let Some(prefill) = k.prefill {
         p.launch(
             prefill,
-            &[q, keys, values, out],
+            &[q, keys, values, out, table],
             vec![
+                Scalar::U32(a.toff),
                 Scalar::U32(a.pos),
-                Scalar::U32(a.base),
                 Scalar::U32(n),
                 Scalar::U32(a.heads),
                 Scalar::U32(a.group),
@@ -340,10 +352,10 @@ pub(super) fn attention(
     } else {
         p.launch(
             k.attn,
-            &[q, keys, values, out, part],
+            &[q, keys, values, out, part, table],
             vec![
+                Scalar::U32(a.toff),
                 Scalar::U32(a.pos),
-                Scalar::U32(a.base),
                 Scalar::U32(a.d),
                 Scalar::U32(a.heads),
                 Scalar::U32(a.group),

@@ -26,7 +26,7 @@ pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> 
     if devices.is_empty() {
         return Err(CliError::NoDevice);
     }
-    let mut model = Model::load(&devices, &g, ctx, 1).map_err(CliError::Model)?;
+    let mut model = Model::load(&devices, &g, ctx, 1, None).map_err(CliError::Model)?;
 
     let start = Instant::now();
     let Some((last, head)) = ids.split_last() else {
