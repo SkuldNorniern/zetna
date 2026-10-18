@@ -5,7 +5,13 @@ mod plan;
 
 use std::{error, fmt};
 
-use zengpu_hal::GpuError;
+#[cfg(test)]
+use std::env;
+#[cfg(test)]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
 
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
@@ -59,15 +65,55 @@ impl From<GpuError> for GpuModelError {
     }
 }
 
-#[cfg(all(test, feature = "hip"))]
+#[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(dead_code))]
+fn open_all(inst: &dyn GpuInstance) -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
+    inst.enumerate_adapters()
+        .into_iter()
+        .map(|a| a.open(DeviceRequest::default()).map(Arc::from))
+        .collect()
+}
+
+/// Every device of the first built backend that has any, HIP then CUDA;
+/// empty when none is usable.
+pub fn open_devices() -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
+    #[cfg(feature = "hip")]
+    if let Ok(inst) = zengpu_hip::HipInstance::new() {
+        let devices = open_all(&inst)?;
+        if !devices.is_empty() {
+            return Ok(devices);
+        }
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let devices = open_all(&zengpu_cuda::CudaInstance::new())?;
+        if !devices.is_empty() {
+            return Ok(devices);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// A test model under `$ZETNA_MODELS` (default `~/.lmstudio/models`) and
+/// the devices to run it on, or `None` to skip; with `ZETNA_REQUIRE_GPU`
+/// set a missing model or device fails the test instead.
+#[cfg(test)]
+pub(crate) fn test_setup(model: &str) -> Option<(PathBuf, Vec<Arc<dyn GpuDevice>>)> {
+    let require = env::var_os("ZETNA_REQUIRE_GPU").is_some();
+    let root = env::var_os("ZETNA_MODELS")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".lmstudio/models")));
+    let path = root.map(|r| r.join(model)).filter(|p| p.exists());
+    let devices = open_devices().unwrap_or_default();
+    match path {
+        Some(path) if !devices.is_empty() => Some((path, devices)),
+        _ if require => panic!("ZETNA_REQUIRE_GPU: no model {model} or no gpu"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::{env, fs};
-
-    use std::sync::Arc;
-
-    use zengpu_hal::{AdapterRequest, DeviceRequest, GpuDevice, GpuInstance};
-    use zengpu_hip::HipInstance;
+    use std::fs;
 
     use super::plan::{Gpu, Kernels, Plan, QUANTS, Weight};
     use super::*;
@@ -77,17 +123,12 @@ mod tests {
 
     #[test]
     fn matches_cpu_reference_on_qwen3() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some((path, devices)) =
+            test_setup("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
+        else {
             return;
         };
-        let path = PathBuf::from(home)
-            .join(".lmstudio/models/lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf");
-        let Ok(inst) = HipInstance::new() else { return };
-        if !path.exists() {
-            return;
-        }
-        let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
-        let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
+        let device = devices[0].clone();
         let g = GgufFile::open(&path).unwrap();
         let mut gpu = GpuModel::load(device, &g, 1024).unwrap();
         let mut cpu = CpuModel::load(&g).unwrap();
@@ -130,17 +171,12 @@ mod tests {
 
     #[test]
     fn quant_gemv_matches_cpu_dequant() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some((path, devices)) =
+            test_setup("unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q5_K_M.gguf")
+        else {
             return;
         };
-        let path = PathBuf::from(home)
-            .join(".lmstudio/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q5_K_M.gguf");
-        let Ok(inst) = HipInstance::new() else { return };
-        if !path.exists() {
-            return;
-        }
-        let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
-        let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
+        let device = devices[0].clone();
         let mut gpu = Gpu::new(device);
         let k = Kernels::new(&mut gpu, 128).unwrap();
         let g = GgufFile::open(&path).unwrap();
@@ -226,17 +262,12 @@ mod tests {
 
     #[test]
     fn hybrid_matches_cpu_reference_on_qwen35() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some((path, devices)) =
+            test_setup("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
+        else {
             return;
         };
-        let path = PathBuf::from(home)
-            .join(".lmstudio/models/lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf");
-        let Ok(inst) = HipInstance::new() else { return };
-        if !path.exists() {
-            return;
-        }
-        let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
-        let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
+        let device = devices[0].clone();
         let g = GgufFile::open(&path).unwrap();
         let mut gpu = HybridGpuModel::load(&[device], &g, 1024, 1, None).unwrap();
         let mut cpu = HybridCpuModel::load(&g).unwrap();

@@ -813,22 +813,17 @@ impl Session {
     }
 }
 
-#[cfg(all(test, feature = "hip"))]
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::{env, fs, mem};
+    use std::{fs, mem};
 
-    use zengpu_hal::{DeviceRequest, GpuInstance};
-    use zengpu_hip::HipInstance;
+    use crate::gpu::test_setup;
 
     use super::*;
 
     #[test]
     fn shared_prefix_gives_same_reply_as_fresh_context() {
-        let Some(home) = env::var_os("HOME") else {
-            return;
-        };
-        let Ok(inst) = HipInstance::new() else { return };
         let models = [
             "lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf",
             "lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf",
@@ -837,18 +832,12 @@ mod tests {
             fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/gguf/mod.rs"))
                 .unwrap();
         for name in models {
-            let path = PathBuf::from(&home).join(".lmstudio/models").join(name);
-            if !path.exists() {
+            let Some((path, devices)) = test_setup(name) else {
                 continue;
-            }
+            };
+            let devices = &devices[..1];
             let g = GgufFile::open(&path).unwrap();
             let tok = Tokenizer::from_gguf(&g).unwrap();
-            let devices: Vec<Arc<dyn GpuDevice>> = inst
-                .enumerate_adapters()
-                .into_iter()
-                .take(1)
-                .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
-                .collect();
             let prefix = &tok.encode(&text, false)[..2500];
             let ask = |tail: &str| [prefix, &tok.encode(tail, false)].concat();
             let (a, b) = (
@@ -860,7 +849,7 @@ mod tests {
                 ..Params::default()
             };
             let cancel = AtomicBool::new(false);
-            let mut warm = Session::new(Model::load(&devices, &g, 4096, 2, None).unwrap());
+            let mut warm = Session::new(Model::load(devices, &g, 4096, 2, None).unwrap());
             let other = warm.seqs() - 1;
             warm.generate_on(0, &tok, &a, &p, None, &cancel, |_| true)
                 .unwrap();
@@ -873,7 +862,7 @@ mod tests {
                 reused.cached_tokens
             );
             drop(warm);
-            let mut cold = Session::new(Model::load(&devices, &g, 4096, 1, None).unwrap());
+            let mut cold = Session::new(Model::load(devices, &g, 4096, 1, None).unwrap());
             let fresh = cold
                 .generate(&tok, &b, &p, None, &cancel, |_| true)
                 .unwrap();
@@ -883,23 +872,13 @@ mod tests {
 
     #[test]
     fn speculative_decode_matches_plain_greedy() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some((path, devices)) = test_setup(
+            "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/Qwen3.8-27B-Uncensored-Q4_K_M.gguf",
+        ) else {
             return;
         };
-        let Ok(inst) = HipInstance::new() else { return };
-        let path = PathBuf::from(home).join(
-            ".lmstudio/models/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/Qwen3.8-27B-Uncensored-Q4_K_M.gguf",
-        );
-        if !path.exists() {
-            return;
-        }
         let g = GgufFile::open(&path).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
-        let devices: Vec<Arc<dyn GpuDevice>> = inst
-            .enumerate_adapters()
-            .into_iter()
-            .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
-            .collect();
         let prompt = tok.encode(
             "<|im_start|>user\nList the planets of the solar system with one fact each.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
             false,
@@ -931,22 +910,13 @@ mod tests {
 
     #[test]
     fn batched_and_pipelined_decode_match_each_sequence_alone() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some((path, devices)) =
+            test_setup("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
+        else {
             return;
         };
-        let Ok(inst) = HipInstance::new() else { return };
-        let path = PathBuf::from(home)
-            .join(".lmstudio/models/lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf");
-        if !path.exists() {
-            return;
-        }
         let g = GgufFile::open(&path).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
-        let devices: Vec<Arc<dyn GpuDevice>> = inst
-            .enumerate_adapters()
-            .into_iter()
-            .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
-            .collect();
         let all = devices.clone();
         let devices = &devices[..1];
         let prompts = [
