@@ -1,7 +1,8 @@
-mod dense;
-mod hybrid;
+mod engine;
 mod kernels;
+mod layers;
 mod plan;
+mod stage;
 
 use std::{error, fmt};
 
@@ -16,8 +17,7 @@ use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
-pub use dense::{CHUNK, GpuModel, PAGE};
-pub use hybrid::{Decoded, HybridGpuModel};
+pub use engine::{CHUNK, Decoded, Engine, PAGE};
 pub use plan::{MAX_BATCH, MAX_ROWS};
 
 #[derive(Debug)]
@@ -130,7 +130,7 @@ mod tests {
         };
         let device = devices[0].clone();
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = GpuModel::load(device, &g, 1024).unwrap();
+        let mut gpu = Engine::load(&[device], &g, 1024, 1, None).unwrap();
         let mut cpu = CpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3-0.6b.txt")).unwrap();
@@ -160,7 +160,7 @@ mod tests {
         assert!(worst < 0.05, "prefill logprob off by {worst}");
         let mut next = prompt[0];
         for i in 0..4 {
-            let (got, want) = (gpu.step(next).unwrap(), cpu.step(next));
+            let (got, want) = (gpu.forward(&[next]).unwrap(), cpu.step(next));
             let worst = close(&got, &want);
             assert!(worst < 0.05, "decode {i}: logprob off by {worst}");
             next = (0..want.len())
@@ -269,7 +269,7 @@ mod tests {
         };
         let device = devices[0].clone();
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = HybridGpuModel::load(&[device], &g, 1024, 1, None).unwrap();
+        let mut gpu = Engine::load(&[device], &g, 1024, 1, None).unwrap();
         let mut cpu = HybridCpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();

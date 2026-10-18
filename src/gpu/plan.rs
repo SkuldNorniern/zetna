@@ -142,10 +142,6 @@ impl Gpu {
             .collect())
     }
 
-    pub fn argmax(&self, best: BufferHandle, at: BufferHandle) -> Result<u32, GpuError> {
-        Ok(self.argmax_rows(best, at, 1)?[0])
-    }
-
     pub fn argmax_rows(
         &self,
         best: BufferHandle,
@@ -380,16 +376,6 @@ impl<'a> Plan<'a> {
         }));
     }
 
-    pub fn copy(&mut self, src: BufferHandle, src_offset: u64, dst: BufferHandle, len: u64) {
-        self.ops.push(Op::Copy(BufferCopyOp {
-            src,
-            src_offset,
-            dst,
-            dst_offset: 0,
-            len,
-        }));
-    }
-
     /// `y = W x` for each `(W, y, rows)`, in one launch per weight type.
     pub fn matmuls(&mut self, mats: &[(Weight, BufferHandle, u32)], x: BufferHandle, cols: u32) {
         let mut i = 0;
@@ -407,14 +393,6 @@ impl<'a> Plan<'a> {
 
     pub fn matmul(&mut self, w: Weight, x: BufferHandle, y: BufferHandle, rows: u32, cols: u32) {
         self.matmul_group(&[(w, y, rows)], x, cols);
-    }
-
-    /// Single-row matmul regardless of chunk size, for the logits.
-    pub fn gemv(&mut self, w: Weight, x: BufferHandle, y: BufferHandle, rows: u32, cols: u32) {
-        let n = self.n;
-        self.n = 1;
-        self.matmul(w, x, y, rows, cols);
-        self.n = n;
     }
 
     fn matmul_group(&mut self, mats: &[(Weight, BufferHandle, u32)], x: BufferHandle, cols: u32) {

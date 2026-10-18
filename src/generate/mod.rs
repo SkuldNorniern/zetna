@@ -1,175 +1,12 @@
 use std::str;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-use zengpu_hal::GpuDevice;
 
 use llguidance::Matcher;
 
-use crate::gguf::GgufFile;
-use crate::gpu::{Decoded, GpuModel, GpuModelError, HybridGpuModel};
+use crate::gpu::{Decoded, Engine, GpuModelError};
 use crate::tokenizer::{TokenKind, Tokenizer};
 
-pub enum Model {
-    Dense(Box<GpuModel>),
-    Hybrid(Box<HybridGpuModel>),
-}
-
-impl Model {
-    /// `seqs` concurrent sequences of `ctx` tokens sharing `kv` cache
-    /// tokens (default: what fits); dense models hold one sequence.
-    pub fn load(
-        devices: &[Arc<dyn GpuDevice>],
-        g: &GgufFile,
-        ctx: usize,
-        seqs: usize,
-        kv: Option<usize>,
-    ) -> Result<Self, GpuModelError> {
-        if g.architecture() == Some("qwen35") {
-            Ok(Model::Hybrid(Box::new(HybridGpuModel::load(
-                devices, g, ctx, seqs, kv,
-            )?)))
-        } else {
-            Ok(Model::Dense(Box::new(GpuModel::load(
-                devices[0].clone(),
-                g,
-                ctx,
-            )?)))
-        }
-    }
-
-    pub fn seqs(&self) -> usize {
-        match self {
-            Model::Dense(_) => 1,
-            Model::Hybrid(m) => m.seqs(),
-        }
-    }
-
-    pub fn kv_tokens(&self) -> usize {
-        match self {
-            Model::Dense(m) => m.ctx(),
-            Model::Hybrid(m) => m.kv_tokens(),
-        }
-    }
-
-    pub fn free_pages(&self) -> usize {
-        match self {
-            Model::Dense(_) => usize::MAX,
-            Model::Hybrid(m) => m.free_pages(),
-        }
-    }
-
-    pub fn pages_needed(&self, seq: usize, add: usize) -> usize {
-        match self {
-            Model::Dense(_) => 0,
-            Model::Hybrid(m) => m.pages_needed(seq, add),
-        }
-    }
-
-    pub fn has_draft(&self) -> bool {
-        matches!(self, Model::Hybrid(m) if m.has_draft())
-    }
-
-    /// Whether `pipeline` overlaps two groups across devices.
-    pub fn can_pipeline(&self) -> bool {
-        matches!(self, Model::Hybrid(m) if m.stages() == 2)
-    }
-
-    pub fn pipeline(
-        &mut self,
-        groups: [Vec<(usize, u32)>; 2],
-        logits: bool,
-        next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<(usize, u32)>,
-    ) -> Result<(), GpuModelError> {
-        match self {
-            Model::Dense(_) => Ok(()),
-            Model::Hybrid(m) => m.pipeline(groups, logits, next),
-        }
-    }
-
-    pub fn commit(&mut self, seq: usize, kept: usize) {
-        if let Model::Hybrid(m) = self {
-            m.commit(seq, kept);
-        }
-    }
-
-    pub fn draft(
-        &mut self,
-        rows: &[(usize, u32)],
-        head: bool,
-    ) -> Result<Vec<Option<u32>>, GpuModelError> {
-        match self {
-            Model::Dense(_) => Ok(vec![None; rows.len()]),
-            Model::Hybrid(m) => m.draft(rows, head),
-        }
-    }
-
-    pub fn resume_point(&self, seq: usize, keep: usize) -> usize {
-        match self {
-            Model::Dense(m) => m.pos().min(keep),
-            Model::Hybrid(m) => m.resume_point(seq, keep),
-        }
-    }
-
-    pub fn share_point(&self, donor: usize, limit: usize) -> Option<usize> {
-        match self {
-            Model::Dense(_) => None,
-            Model::Hybrid(m) => m.share_point(donor, limit),
-        }
-    }
-
-    pub fn share(&mut self, donor: usize, seq: usize, point: usize) -> Result<(), GpuModelError> {
-        match self {
-            Model::Dense(_) => Ok(()),
-            Model::Hybrid(m) => m.share(donor, seq, point),
-        }
-    }
-
-    pub fn rewind(&mut self, seq: usize, keep: usize) -> Result<usize, GpuModelError> {
-        match self {
-            Model::Dense(m) => Ok(m.rewind(keep)),
-            Model::Hybrid(m) => m.rewind(seq, keep),
-        }
-    }
-
-    pub fn set_marks(&mut self, seq: usize, marks: Vec<usize>) {
-        if let Model::Hybrid(m) = self {
-            m.set_marks(seq, marks);
-        }
-    }
-
-    pub fn prefill(&mut self, seq: usize, tokens: &[u32]) -> Result<(), GpuModelError> {
-        match self {
-            Model::Dense(m) => m.prefill(tokens),
-            Model::Hybrid(m) => m.prefill(seq, tokens),
-        }
-    }
-
-    pub fn decode(
-        &mut self,
-        rows: &[(usize, u32)],
-        logits: bool,
-    ) -> Result<Decoded, GpuModelError> {
-        match self {
-            Model::Dense(m) => {
-                let token = rows[0].1;
-                if logits {
-                    let l = m.forward(&[token])?;
-                    Ok(Decoded {
-                        next: vec![argmax(&l)],
-                        logits: Some(l),
-                    })
-                } else {
-                    Ok(Decoded {
-                        next: vec![m.forward_argmax(&[token])?],
-                        logits: None,
-                    })
-                }
-            }
-            Model::Hybrid(m) => m.decode(rows, logits),
-        }
-    }
-}
+pub type Model = Engine;
 
 fn argmax(logits: &[f32]) -> u32 {
     (0..logits.len())
@@ -816,6 +653,7 @@ mod tests {
     use std::path::PathBuf;
     use std::{fs, mem};
 
+    use crate::gguf::GgufFile;
     use crate::gpu::test_setup;
 
     use super::*;

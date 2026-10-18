@@ -1,5 +1,6 @@
 //! Zetna: LLM inference on ZenGPU.
 
+pub mod arch;
 pub mod chat;
 #[cfg(feature = "gpu")]
 pub mod generate;

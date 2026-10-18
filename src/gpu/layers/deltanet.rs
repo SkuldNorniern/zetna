@@ -1,0 +1,148 @@
+use zengpu_hal::{BufferHandle, Scalar};
+
+use super::super::GpuModelError;
+use super::super::engine::MAX_DRAFT;
+use super::super::plan::{Gpu, Plan, Weight, flat};
+use super::super::stage::{Shape, Stage};
+use crate::arch::DeltaNet;
+use crate::gguf::GgufFile;
+
+pub(in crate::gpu) struct DeltaWeights {
+    pub spec: DeltaNet,
+    qkv: Weight,
+    z: Weight,
+    alpha: Weight,
+    beta: Weight,
+    out: Weight,
+    a: BufferHandle,
+    dt: BufferHandle,
+    conv: BufferHandle,
+    norm: BufferHandle,
+    pub hist: BufferHandle,
+    pub state: BufferHandle,
+    /// History and state after each draft row, to roll back a rejection.
+    pub spec_hist: BufferHandle,
+    pub spec_state: BufferHandle,
+    pub hist_bytes: u64,
+    pub state_bytes: u64,
+}
+
+impl DeltaWeights {
+    pub fn load(
+        gpu: &mut Gpu,
+        g: &GgufFile,
+        spec: &DeltaNet,
+        name: impl Fn(&str) -> String,
+        seqs: usize,
+    ) -> Result<Self, GpuModelError> {
+        let hist_bytes = (spec.conv_kernel - 1) * spec.channels() * 4;
+        let state_bytes = spec.v_heads * spec.k_dim * spec.v_dim * 4;
+        Ok(Self {
+            spec: spec.clone(),
+            qkv: gpu.upload(g, &name("attn_qkv.weight"))?,
+            z: gpu.upload(g, &name("attn_gate.weight"))?,
+            alpha: gpu.upload(g, &name("ssm_alpha.weight"))?,
+            beta: gpu.upload(g, &name("ssm_beta.weight"))?,
+            out: gpu.upload(g, &name("ssm_out.weight"))?,
+            a: gpu.upload_f32(g, &name("ssm_a"))?,
+            dt: gpu.upload_f32(g, &name("ssm_dt.bias"))?,
+            conv: gpu.upload_f32(g, &name("ssm_conv1d.weight"))?,
+            norm: gpu.upload_f32(g, &name("ssm_norm.weight"))?,
+            hist: gpu.buffer(seqs * hist_bytes)?,
+            state: gpu.buffer(seqs * state_bytes)?,
+            spec_hist: gpu.buffer(seqs * MAX_DRAFT * hist_bytes)?,
+            spec_state: gpu.buffer(seqs * MAX_DRAFT * state_bytes)?,
+            hist_bytes: hist_bytes as u64,
+            state_bytes: state_bytes as u64,
+        })
+    }
+}
+
+impl Stage {
+    pub(in crate::gpu) fn delta_net(
+        &self,
+        p: &mut Plan<'_>,
+        d: &DeltaWeights,
+        hidden: u32,
+        eps: f32,
+        shape: Shape,
+    ) {
+        let (s, n, mk, c) = (&self.s, p.n, &self.mk, &d.spec);
+        let groups = shape.groups;
+        let (kd, vd) = ((c.k_heads * c.k_dim) as u32, (c.v_heads * c.v_dim) as u32);
+        let channels = 2 * kd + vd;
+        let vh = c.v_heads as u32;
+        p.matmuls(
+            &[(d.qkv, s.mixed, channels), (d.z, s.z, vd)],
+            s.normed,
+            hidden,
+        );
+        p.matmuls(
+            &[(d.alpha, s.alpha, vh), (d.beta, s.beta, vh)],
+            s.normed,
+            hidden,
+        );
+        p.launch(
+            mk.conv,
+            &[
+                s.mixed,
+                d.conv,
+                d.hist,
+                s.conv,
+                s.meta,
+                s.groups,
+                d.spec_hist,
+            ],
+            vec![Scalar::U32(channels), Scalar::U32(MAX_DRAFT as u32)],
+            [channels.div_ceil(256), groups, 1],
+        );
+        for (offset, scale) in [(0, 1.0 / (c.k_dim as f32).sqrt()), (kd, 1.0)] {
+            p.launch(
+                mk.l2,
+                &[s.conv],
+                vec![
+                    Scalar::U32(c.k_dim as u32),
+                    Scalar::U32(c.k_heads as u32),
+                    Scalar::U32(channels),
+                    Scalar::U32(offset),
+                    Scalar::F32(scale),
+                    Scalar::F32(eps),
+                ],
+                [n * c.k_heads as u32, 1, 1],
+            );
+        }
+        p.launch(
+            mk.gates,
+            &[s.alpha, s.beta, d.dt, d.a],
+            vec![Scalar::U32(n * vh), Scalar::U32(vh)],
+            flat(n * vh),
+        );
+        p.launch(
+            mk.delta,
+            &[
+                s.conv,
+                s.alpha,
+                s.beta,
+                d.state,
+                s.o,
+                s.meta,
+                s.groups,
+                d.spec_state,
+            ],
+            vec![
+                Scalar::U32(MAX_DRAFT as u32),
+                Scalar::U32(c.k_heads as u32),
+                Scalar::U32(vh),
+                Scalar::U32(channels),
+            ],
+            [vh, groups, 1],
+        );
+        p.launch(
+            mk.gated_rms,
+            &[s.o, s.z, d.norm],
+            vec![Scalar::U32(c.v_dim as u32), Scalar::F32(eps)],
+            [n * vh, 1, 1],
+        );
+        p.matmul(d.out, s.o, s.tmp, hidden, vd);
+    }
+}

@@ -1,161 +1,25 @@
-use std::cell::Cell;
 use std::mem;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zengpu_hal::{BufferHandle, GpuDevice, GpuError, PipelineHandle, Scalar, Submission};
+use zengpu_hal::{GpuDevice, Submission};
 
 use super::GpuModelError;
-use super::dense::{AttnShape, CHUNK, MAX_SPLITS, PAGE, attention};
-use super::kernels;
-use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_BATCH, MAX_ROWS, Plan, Weight, flat};
+use super::layers::Layer;
+use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
+use super::stage::{Loc, Shape, Stage};
+use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
-use crate::model::HybridConfig;
 use crate::quant::dequantize;
 
-struct HybridKernels {
-    conv: PipelineHandle,
-    l2: PipelineHandle,
-    gates: PipelineHandle,
-    gated_rms: PipelineHandle,
-    split: PipelineHandle,
-    sigmoid_gate: PipelineHandle,
-    delta: PipelineHandle,
-    mtp_concat: PipelineHandle,
-}
+pub const CHUNK: usize = 512;
+/// Tokens per KV cache page.
+pub const PAGE: usize = 64;
 
-impl HybridKernels {
-    fn new(gpu: &mut Gpu, k: &Kernels) -> Result<Self, GpuError> {
-        Ok(Self {
-            conv: gpu.zsl(&kernels::CONV_SILU, 256)?,
-            l2: gpu.zsl(&kernels::L2_HEADS, 64)?,
-            gates: gpu.zsl(&kernels::GDN_GATES, 256)?,
-            gated_rms: gpu.zsl(&kernels::GATED_RMS, 128)?,
-            split: gpu.zsl(&kernels::SPLIT_Q_ROPE, 64)?,
-            sigmoid_gate: gpu.zsl(&kernels::SIGMOID_GATE, 256)?,
-            delta: gpu.pipe(k.hip, "delta_rule_128", 128)?,
-            mtp_concat: gpu.zsl(&kernels::MTP_CONCAT, 256)?,
-        })
-    }
-}
-
-struct Attention {
-    q: Weight,
-    k: Weight,
-    v: Weight,
-    o: Weight,
-    q_norm: BufferHandle,
-    k_norm: BufferHandle,
-    /// Index of this block's paged keys and values in `Stage::kv`.
-    kv: usize,
-}
-
-struct DeltaNet {
-    qkv: Weight,
-    z: Weight,
-    alpha: Weight,
-    beta: Weight,
-    out: Weight,
-    a: BufferHandle,
-    dt: BufferHandle,
-    conv: BufferHandle,
-    norm: BufferHandle,
-    hist: BufferHandle,
-    state: BufferHandle,
-    /// History and state after each draft row, to roll back a rejection.
-    spec_hist: BufferHandle,
-    spec_state: BufferHandle,
-    hist_bytes: u64,
-    state_bytes: u64,
-}
-
-enum Mixer {
-    Attention(Attention),
-    DeltaNet(DeltaNet),
-}
-
-struct Block {
-    attn_norm: BufferHandle,
-    post_norm: BufferHandle,
-    mixer: Mixer,
-    gate: Weight,
-    up: Weight,
-    down: Weight,
-}
-
-struct Scratch {
-    x: BufferHandle,
-    normed: BufferHandle,
-    tmp: BufferHandle,
-    qg: BufferHandle,
-    q: BufferHandle,
-    k: BufferHandle,
-    v: BufferHandle,
-    attn: BufferHandle,
-    mixed: BufferHandle,
-    conv: BufferHandle,
-    z: BufferHandle,
-    alpha: BufferHandle,
-    beta: BufferHandle,
-    o: BufferHandle,
-    gate: BufferHandle,
-    up: BufferHandle,
-    act: BufferHandle,
-    ids: BufferHandle,
-    meta: BufferHandle,
-    groups: BufferHandle,
-    part: BufferHandle,
-    best: BufferHandle,
-    best_at: BufferHandle,
-    logits: BufferHandle,
-}
-
-struct Head {
-    out_norm: BufferHandle,
-    output: Weight,
-}
-
-/// Multi-token-prediction block drafting the token after next.
-struct Mtp {
-    block: Block,
-    eh_proj: Weight,
-    enorm: BufferHandle,
-    hnorm: BufferHandle,
-    head_norm: BufferHandle,
-    /// Last main hidden state of each sequence before its next MTP row.
-    h: BufferHandle,
-    e: BufferHandle,
-    hin: BufferHandle,
-    cat: BufferHandle,
-    meta: BufferHandle,
-    hb: u64,
-}
-
-/// Contiguous blocks on one device.
-struct Stage {
-    kv: Vec<(BufferHandle, BufferHandle)>,
-    kv_row: usize,
-    /// Staging for copies whose source and destination share a buffer.
-    bounce: Option<BufferHandle>,
-    table: BufferHandle,
-    /// Version of the page table this device holds.
-    table_at: Cell<u64>,
-    snap: Option<BufferHandle>,
-    snap_bytes: u64,
-    half: Option<BufferHandle>,
-    blocks: Vec<Block>,
-    embed: Option<Weight>,
-    head: Option<Head>,
-    mtp: Option<Mtp>,
-    s: Scratch,
-    hk: HybridKernels,
-    k: Kernels,
-    gpu: Gpu,
-}
-
-pub struct HybridGpuModel {
-    pub cfg: HybridConfig,
+/// Sequences of one model sharing a paged KV pool, run over its layers
+/// split across devices.
+pub struct Engine {
+    pub spec: ArchSpec,
     stages: Vec<Stage>,
     ctx: usize,
     seqs: Vec<Seq>,
@@ -170,6 +34,8 @@ pub struct HybridGpuModel {
     table_dirty: bool,
     table: Vec<u8>,
     table_version: u64,
+    /// Some layer carries recurrent state, so rewinds land on snapshots.
+    recurrent: bool,
     /// Host copy of the token embeddings, for MTP rows on the last device.
     embed: Option<HostEmbed>,
     /// `(seq, step)` states to restore before the next pass.
@@ -177,7 +43,7 @@ pub struct HybridGpuModel {
 }
 
 /// Draft rows per sequence and step the recurrent state can roll back.
-pub const MAX_DRAFT: usize = 1;
+pub(super) const MAX_DRAFT: usize = 1;
 
 struct HostEmbed {
     raw: Vec<u8>,
@@ -230,20 +96,8 @@ pub struct Decoded {
     pub logits: Option<Vec<f32>>,
 }
 
-const SNAPSHOTS: usize = 4;
+pub(super) const SNAPSHOTS: usize = 4;
 const SNAP_EVERY: usize = 2048;
-
-#[derive(Clone, Copy)]
-struct Shape {
-    /// Sequence and start position when every row continues one sequence.
-    prefill: Option<(u32, u32)>,
-    len: u32,
-    head: bool,
-    maxp: u32,
-    groups: u32,
-    /// Also run the MTP block over the prefill rows to fill its cache.
-    mtp: bool,
-}
 
 #[derive(Clone)]
 struct Chunk {
@@ -257,12 +111,6 @@ struct Chunk {
     restore: Vec<(usize, usize)>,
     /// Shared pages to copy before this chunk writes them.
     copies: Vec<(u32, u32)>,
-}
-
-#[derive(Clone, Copy)]
-enum Loc {
-    Live(usize),
-    Snap(usize, usize),
 }
 
 /// A prepared decode pass.
@@ -300,7 +148,7 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-impl HybridGpuModel {
+impl Engine {
     /// `seqs` independent sequences of up to `ctx` tokens each, sharing a
     /// pool of `kv` cache tokens, or all VRAM left after the weights.
     pub fn load(
@@ -310,13 +158,14 @@ impl HybridGpuModel {
         seqs: usize,
         kv: Option<usize>,
     ) -> Result<Self, GpuModelError> {
-        let c = HybridConfig::from_gguf(g)?;
+        let c = ArchSpec::from_gguf(g)?;
         let seqs = seqs.clamp(1, MAX_BATCH);
         let maxp = ctx.div_ceil(PAGE);
-        let starts = split_points(g, c.blocks, devices.len().max(1));
+        let blocks = c.layers.len();
+        let starts = split_points(g, blocks, devices.len().max(1));
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
-            let end = starts.get(si + 1).copied().unwrap_or(c.blocks);
+            let end = starts.get(si + 1).copied().unwrap_or(blocks);
             let last = si + 1 == starts.len();
             stages.push(Stage::load(
                 devices[si].clone(),
@@ -329,11 +178,10 @@ impl HybridGpuModel {
                 last,
             )?);
         }
-        let kv_row = (c.kv_heads * c.head_dim * 2) as u64;
         let fit = stages
             .iter()
             .filter_map(|st| {
-                let per_page = st.attention_blocks() as u64 * 2 * PAGE as u64 * kv_row;
+                let per_page = st.page_bytes();
                 let b = st.gpu.device.memory_budget()?;
                 let free = b.budget.saturating_sub(b.usage).saturating_sub(HEADROOM);
                 (per_page > 0).then(|| (free / per_page) as usize)
@@ -362,10 +210,11 @@ impl HybridGpuModel {
         }
         .max(1);
         for st in &mut stages {
-            st.alloc_kv(pages, kv_row as usize)?;
+            st.alloc_kv(pages)?;
         }
+        let recurrent = c.recurrent();
         let mut model = Self {
-            cfg: c,
+            spec: c,
             stages,
             ctx,
             pool: (0..pages as u32).collect(),
@@ -377,6 +226,7 @@ impl HybridGpuModel {
             table: Vec::new(),
             table_version: 0,
             embed,
+            recurrent,
             restore: Vec::new(),
             seqs: (0..seqs)
                 .map(|_| Seq {
@@ -467,8 +317,8 @@ impl HybridGpuModel {
     /// Position `seq` would resume from if rewound to keep `keep` tokens.
     pub fn resume_point(&self, seq: usize, keep: usize) -> usize {
         let s = &self.seqs[seq];
-        if keep >= s.pos {
-            return s.pos;
+        if keep >= s.pos || !self.recurrent {
+            return s.pos.min(keep);
         }
         s.snaps
             .iter()
@@ -483,6 +333,9 @@ impl HybridGpuModel {
     /// can start from: a recurrent-state snapshot position.
     pub fn share_point(&self, donor: usize, limit: usize) -> Option<usize> {
         let d = &self.seqs[donor];
+        if !self.recurrent {
+            return Some(limit.min(d.pos)).filter(|&p| p > 0);
+        }
         d.snaps
             .iter()
             .flatten()
@@ -494,9 +347,10 @@ impl HybridGpuModel {
     /// Start `seq` from `donor`'s first `point` tokens: share its full KV
     /// pages, copy the partial one, and copy its recurrent state snapshot.
     pub fn share(&mut self, donor: usize, seq: usize, point: usize) -> Result<(), GpuModelError> {
-        let Some(slot) = (0..SNAPSHOTS).find(|&i| self.seqs[donor].snaps[i] == Some(point)) else {
+        let slot = (0..SNAPSHOTS).find(|&i| self.seqs[donor].snaps[i] == Some(point));
+        if self.recurrent && slot.is_none() {
             return Err(GpuModelError::ContextFull(self.ctx));
-        };
+        }
         self.reset(seq)?;
         let full = point / PAGE;
         let mut copies = Vec::new();
@@ -514,8 +368,10 @@ impl HybridGpuModel {
         for st in &self.stages {
             let mut plan = Plan::new(&st.k, 1);
             st.copy_pages(&mut plan, &copies);
-            st.snap_copy(&mut plan, Loc::Snap(donor, slot), Loc::Live(seq));
-            st.snap_copy(&mut plan, Loc::Snap(donor, slot), Loc::Snap(seq, 0));
+            if let Some(slot) = slot {
+                st.snap_copy(&mut plan, Loc::Snap(donor, slot), Loc::Live(seq));
+                st.snap_copy(&mut plan, Loc::Snap(donor, slot), Loc::Snap(seq, 0));
+            }
             st.gpu.submit(&plan.ops)?;
         }
         let s = &mut self.seqs[seq];
@@ -531,6 +387,15 @@ impl HybridGpuModel {
         if keep >= self.seqs[seq].pos {
             self.shrink(seq);
             return Ok(self.seqs[seq].pos);
+        }
+        if !self.recurrent {
+            let s = &mut self.seqs[seq];
+            s.pos = keep;
+            s.mtp_next = keep;
+            s.last = None;
+            self.restore.retain(|r| r.0 != seq);
+            self.shrink(seq);
+            return Ok(keep);
         }
         let s = &mut self.seqs[seq];
         for snap in &mut s.snaps {
@@ -573,25 +438,23 @@ impl HybridGpuModel {
         self.shrink(seq);
         for st in &self.stages {
             if let Some(m) = &st.mtp {
-                let hb = (self.cfg.hidden * 4) as u64;
+                let hb = (self.spec.hidden * 4) as u64;
                 st.gpu
                     .device
                     .write_buffer(m.h, seq as u64 * hb, &vec![0u8; hb as usize])?;
             }
-            for b in &st.blocks {
-                if let Mixer::DeltaNet(n) = &b.mixer {
-                    let d = &st.gpu.device;
-                    d.write_buffer(
-                        n.hist,
-                        seq as u64 * n.hist_bytes,
-                        &vec![0u8; n.hist_bytes as usize],
-                    )?;
-                    d.write_buffer(
-                        n.state,
-                        seq as u64 * n.state_bytes,
-                        &vec![0u8; n.state_bytes as usize],
-                    )?;
-                }
+            for n in st.layers.iter().filter_map(Layer::delta) {
+                let d = &st.gpu.device;
+                d.write_buffer(
+                    n.hist,
+                    seq as u64 * n.hist_bytes,
+                    &vec![0u8; n.hist_bytes as usize],
+                )?;
+                d.write_buffer(
+                    n.state,
+                    seq as u64 * n.state_bytes,
+                    &vec![0u8; n.state_bytes as usize],
+                )?;
             }
         }
         Ok(())
@@ -629,7 +492,7 @@ impl HybridGpuModel {
             let pos0 = (start + at) as u32;
             let snaps = &self.seqs[seq].snaps;
             let cut = end == tokens.len() || (start + end).is_multiple_of(SNAP_EVERY);
-            let snap = (cut || marks.contains(&(start + end))).then(|| {
+            let snap = (self.recurrent && (cut || marks.contains(&(start + end)))).then(|| {
                 (0..SNAPSHOTS)
                     .min_by_key(|&i| snaps[i].map(|p| (marks.contains(&p), p)))
                     .unwrap_or(0)
@@ -721,7 +584,7 @@ impl HybridGpuModel {
             }
             return Ok(());
         }
-        let h = self.cfg.hidden;
+        let h = self.spec.hidden;
         let mut on0: Option<(usize, Step, Submission)> = None;
         let g = usize::from(groups[0].is_empty());
         if !groups[g].is_empty() {
@@ -846,7 +709,7 @@ impl HybridGpuModel {
         let last = self.last();
         let next = last.gpu.argmax_rows(last.s.best, last.s.best_at, n)?;
         let logits = if logits {
-            Some(last.gpu.read_f32(last.s.logits, n * self.cfg.vocab)?)
+            Some(last.gpu.read_f32(last.s.logits, n * self.spec.vocab)?)
         } else {
             None
         };
@@ -878,11 +741,16 @@ impl HybridGpuModel {
         for &(seq, step) in &ch.restore {
             st.roll_back(&mut plan, seq, step);
         }
-        st.plan(&mut plan, &self.cfg, ch.shape);
+        st.plan(&mut plan, &self.spec, ch.shape);
         if let Some((seq, slot)) = ch.snap {
             st.snap_copy(&mut plan, Loc::Live(seq), Loc::Snap(seq, slot));
         }
         Ok(st.gpu.submit_async(&plan.ops)?)
+    }
+
+    /// Whether `pipeline` overlaps two groups across devices.
+    pub fn can_pipeline(&self) -> bool {
+        self.stages.len() == 2
     }
 
     pub fn has_draft(&self) -> bool {
@@ -914,7 +782,7 @@ impl HybridGpuModel {
         if self.embed.is_none() || rows.is_empty() {
             return Ok(none);
         }
-        let h = self.cfg.hidden;
+        let h = self.spec.hidden;
         let hb = (h * 4) as u64;
         let mut tokens = Vec::new();
         let mut meta = Vec::new();
@@ -960,7 +828,7 @@ impl HybridGpuModel {
         let len = meta.chunks(2).map(|m| m[0] + 1).max().unwrap_or(1);
         self.upload_table()?;
         let maxp = self.maxp as u32;
-        let cfg = &self.cfg;
+        let cfg = &self.spec;
         let st = &self.stages[self.stages.len() - 1];
         let Some(m) = &st.mtp else {
             return Ok(none);
@@ -1046,7 +914,7 @@ impl HybridGpuModel {
     }
 
     fn run(&mut self, chunks: Vec<Chunk>) -> Result<(), GpuModelError> {
-        let h = self.cfg.hidden;
+        let h = self.spec.hidden;
         self.upload_table()?;
         let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
         let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
@@ -1077,538 +945,5 @@ impl HybridGpuModel {
             finish(sub)?;
         }
         Ok(())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_block(
-    gpu: &mut Gpu,
-    g: &GgufFile,
-    c: &HybridConfig,
-    i: usize,
-    attention: bool,
-    kv: &mut usize,
-    seqs: usize,
-) -> Result<Block, GpuModelError> {
-    let name = |n: &str| format!("blk.{i}.{n}");
-    let channels = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim;
-    let mixer = if attention {
-        *kv += 1;
-        Mixer::Attention(Attention {
-            q: gpu.upload(g, &name("attn_q.weight"))?,
-            k: gpu.upload(g, &name("attn_k.weight"))?,
-            v: gpu.upload(g, &name("attn_v.weight"))?,
-            o: gpu.upload(g, &name("attn_output.weight"))?,
-            q_norm: gpu.upload_f32(g, &name("attn_q_norm.weight"))?,
-            k_norm: gpu.upload_f32(g, &name("attn_k_norm.weight"))?,
-            kv: *kv - 1,
-        })
-    } else {
-        let hist_bytes = (c.conv_kernel - 1) * channels * 4;
-        let state_bytes = c.v_heads * c.k_dim * c.v_dim * 4;
-        Mixer::DeltaNet(DeltaNet {
-            qkv: gpu.upload(g, &name("attn_qkv.weight"))?,
-            z: gpu.upload(g, &name("attn_gate.weight"))?,
-            alpha: gpu.upload(g, &name("ssm_alpha.weight"))?,
-            beta: gpu.upload(g, &name("ssm_beta.weight"))?,
-            out: gpu.upload(g, &name("ssm_out.weight"))?,
-            a: gpu.upload_f32(g, &name("ssm_a"))?,
-            dt: gpu.upload_f32(g, &name("ssm_dt.bias"))?,
-            conv: gpu.upload_f32(g, &name("ssm_conv1d.weight"))?,
-            norm: gpu.upload_f32(g, &name("ssm_norm.weight"))?,
-            hist: gpu.buffer(seqs * hist_bytes)?,
-            state: gpu.buffer(seqs * state_bytes)?,
-            spec_hist: gpu.buffer(seqs * MAX_DRAFT * hist_bytes)?,
-            spec_state: gpu.buffer(seqs * MAX_DRAFT * state_bytes)?,
-            hist_bytes: hist_bytes as u64,
-            state_bytes: state_bytes as u64,
-        })
-    };
-    Ok(Block {
-        attn_norm: gpu.upload_f32(g, &name("attn_norm.weight"))?,
-        post_norm: gpu.upload_f32(g, &name("post_attention_norm.weight"))?,
-        mixer,
-        gate: gpu.upload(g, &name("ffn_gate.weight"))?,
-        up: gpu.upload(g, &name("ffn_up.weight"))?,
-        down: gpu.upload(g, &name("ffn_down.weight"))?,
-    })
-}
-
-impl Stage {
-    #[allow(clippy::too_many_arguments)]
-    fn load(
-        device: Arc<dyn GpuDevice>,
-        g: &GgufFile,
-        c: &HybridConfig,
-        maxp: usize,
-        seqs: usize,
-        range: Range<usize>,
-        first: bool,
-        last: bool,
-    ) -> Result<Self, GpuModelError> {
-        let mut gpu = Gpu::new(device);
-        let k = Kernels::new(&mut gpu, c.head_dim)?;
-        let hk = HybridKernels::new(&mut gpu, &k)?;
-        let (kd, vd) = (c.k_heads * c.k_dim, c.v_heads * c.v_dim);
-        let channels = 2 * kd + vd;
-        let mut blocks = Vec::with_capacity(range.len());
-        let mut kv = 0;
-        for i in range {
-            blocks.push(load_block(
-                &mut gpu,
-                g,
-                c,
-                i,
-                c.is_attention(i),
-                &mut kv,
-                seqs,
-            )?);
-        }
-        let embed = if first {
-            Some(gpu.upload(g, "token_embd.weight")?)
-        } else {
-            None
-        };
-        let head = if last {
-            let output = match g.tensor("output.weight") {
-                Some(_) => gpu.upload(g, "output.weight")?,
-                None => match embed {
-                    Some(e) => e,
-                    None => gpu.upload(g, "token_embd.weight")?,
-                },
-            };
-            Some(Head {
-                out_norm: gpu.upload_f32(g, "output_norm.weight")?,
-                output,
-            })
-        } else {
-            None
-        };
-        let qd = c.heads * c.head_dim;
-        let kvd = c.kv_heads * c.head_dim;
-        let rows = |n: usize| n * 4 * CHUNK;
-        let nextn = format!("blk.{}.nextn.eh_proj.weight", c.blocks);
-        let mtp = match (last, g.tensor(&nextn)) {
-            (true, Some(_)) => {
-                let name = |n: &str| format!("blk.{}.nextn.{n}.weight", c.blocks);
-                let block = load_block(&mut gpu, g, c, c.blocks, true, &mut kv, seqs)?;
-                let head_norm = match g.tensor(&name("shared_head_norm")) {
-                    Some(_) => gpu.upload_f32(g, &name("shared_head_norm"))?,
-                    None => gpu.upload_f32(g, "output_norm.weight")?,
-                };
-                Some(Mtp {
-                    block,
-                    eh_proj: gpu.upload(g, &name("eh_proj"))?,
-                    enorm: gpu.upload_f32(g, &name("enorm"))?,
-                    hnorm: gpu.upload_f32(g, &name("hnorm"))?,
-                    head_norm,
-                    h: gpu.buffer(seqs * c.hidden * 4)?,
-                    e: gpu.buffer(rows(c.hidden))?,
-                    hin: gpu.buffer(rows(c.hidden))?,
-                    cat: gpu.buffer(rows(2 * c.hidden))?,
-                    meta: gpu.buffer(MAX_ROWS * 2 * 4)?,
-                    hb: (c.hidden * 4) as u64,
-                })
-            }
-            _ => None,
-        };
-        let s = Scratch {
-            x: gpu.buffer(rows(c.hidden))?,
-            normed: gpu.buffer(rows(c.hidden))?,
-            tmp: gpu.buffer(rows(c.hidden))?,
-            qg: gpu.buffer(rows(2 * qd))?,
-            q: gpu.buffer(rows(qd))?,
-            k: gpu.buffer(rows(kvd))?,
-            v: gpu.buffer(rows(kvd))?,
-            attn: gpu.buffer(rows(qd))?,
-            mixed: gpu.buffer(rows(channels))?,
-            conv: gpu.buffer(rows(channels))?,
-            z: gpu.buffer(rows(vd))?,
-            alpha: gpu.buffer(rows(c.v_heads))?,
-            beta: gpu.buffer(rows(c.v_heads))?,
-            o: gpu.buffer(rows(vd))?,
-            gate: gpu.buffer(rows(c.ffn))?,
-            up: gpu.buffer(rows(c.ffn))?,
-            act: gpu.buffer(rows(c.ffn))?,
-            ids: gpu.buffer(rows(1))?,
-            meta: gpu.buffer(rows(2))?,
-            groups: gpu.buffer(MAX_ROWS * 2 * 4)?,
-            part: gpu.buffer(MAX_ROWS * c.heads * MAX_SPLITS as usize * (c.head_dim + 2) * 4)?,
-            best: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
-            best_at: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
-            logits: gpu.buffer(MAX_ROWS * c.vocab * 4)?,
-        };
-        let half = match gpu.cols {
-            0 => None,
-            cols => Some(gpu.buffer(CHUNK * cols * 2)?),
-        };
-        let snap_bytes: u64 = blocks
-            .iter()
-            .filter(|b| matches!(b.mixer, Mixer::DeltaNet(_)))
-            .map(|_| (((c.conv_kernel - 1) * channels + c.v_heads * c.k_dim * c.v_dim) * 4) as u64)
-            .sum::<u64>()
-            + if mtp.is_some() {
-                (c.hidden * 4) as u64
-            } else {
-                0
-            };
-        let snap = match snap_bytes {
-            0 => None,
-            bytes => Some(gpu.buffer(bytes as usize * SNAPSHOTS * seqs)?),
-        };
-        Ok(Self {
-            kv: Vec::new(),
-            kv_row: 0,
-            bounce: None,
-            table: gpu.buffer(seqs * maxp * 4)?,
-            table_at: Cell::new(0),
-            snap,
-            snap_bytes,
-            half,
-            blocks,
-            embed,
-            head,
-            mtp,
-            s,
-            hk,
-            k,
-            gpu,
-        })
-    }
-
-    fn attention_blocks(&self) -> usize {
-        self.blocks
-            .iter()
-            .filter(|b| matches!(b.mixer, Mixer::Attention(_)))
-            .count()
-            + usize::from(self.mtp.is_some())
-    }
-
-    /// Put back `seq`'s recurrent state as it was after draft step `step`.
-    fn roll_back(&self, p: &mut Plan<'_>, seq: usize, step: usize) {
-        for b in &self.blocks {
-            if let Mixer::DeltaNet(n) = &b.mixer {
-                let at = (seq * MAX_DRAFT + step) as u64;
-                p.copy_to(
-                    n.spec_hist,
-                    at * n.hist_bytes,
-                    n.hist,
-                    seq as u64 * n.hist_bytes,
-                    n.hist_bytes,
-                );
-                p.copy_to(
-                    n.spec_state,
-                    at * n.state_bytes,
-                    n.state,
-                    seq as u64 * n.state_bytes,
-                    n.state_bytes,
-                );
-            }
-        }
-    }
-
-    /// MTP block over `p.n` rows whose embeddings and hidden inputs are
-    /// already in `e` and `hin`.
-    fn mtp_block(&self, p: &mut Plan<'_>, c: &HybridConfig, shape: Shape, meta: BufferHandle) {
-        let Some(m) = &self.mtp else { return };
-        let Mixer::Attention(a) = &m.block.mixer else {
-            return;
-        };
-        let (s, n) = (&self.s, p.n);
-        let h = c.hidden as u32;
-        let eps = c.norm_eps;
-        p.launch(
-            self.hk.mtp_concat,
-            &[m.e, m.hin, m.enorm, m.hnorm, m.cat],
-            vec![Scalar::U32(h), Scalar::F32(eps)],
-            [n, 1, 1],
-        );
-        p.matmul(m.eh_proj, m.cat, s.x, h, 2 * h);
-        p.rms(s.x, m.block.attn_norm, s.normed, h, n, eps);
-        self.attention(p, a, c, shape, meta);
-        p.add_rms(s.x, s.tmp, m.block.post_norm, s.normed, h, eps);
-        let ffn = c.ffn as u32;
-        p.matmuls(
-            &[(m.block.gate, s.gate, ffn), (m.block.up, s.up, ffn)],
-            s.normed,
-            h,
-        );
-        p.down(m.block.down, [s.gate, s.up, s.act], s.tmp, h, ffn);
-        p.add(s.x, s.tmp, n * h);
-        if let (Some(head), true) = (&self.head, shape.head) {
-            let vocab = c.vocab as u32;
-            p.rms(s.x, m.head_norm, s.normed, h, n, eps);
-            p.matmul(head.output, s.normed, s.logits, vocab, h);
-            p.argmax(s.logits, s.best, s.best_at, vocab, n);
-        }
-    }
-
-    fn alloc_kv(&mut self, pages: usize, kv_row: usize) -> Result<(), GpuError> {
-        self.kv_row = kv_row;
-        let state = self
-            .blocks
-            .iter()
-            .filter_map(|b| match &b.mixer {
-                Mixer::DeltaNet(n) => Some(n.state_bytes.max(n.hist_bytes) as usize),
-                Mixer::Attention(_) => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let hb = self.mtp.as_ref().map_or(0, |m| m.hb as usize);
-        self.bounce = Some(self.gpu.buffer((PAGE * kv_row).max(state).max(hb))?);
-        for _ in 0..self.attention_blocks() {
-            let keys = self.gpu.buffer(pages * PAGE * kv_row)?;
-            let values = self.gpu.buffer(pages * PAGE * kv_row)?;
-            self.kv.push((keys, values));
-        }
-        Ok(())
-    }
-
-    /// Copy every delta-net block's conv history and state, and the MTP
-    /// hidden input, from one place to another.
-    fn snap_copy(&self, p: &mut Plan<'_>, from: Loc, to: Loc) {
-        let Some(snap) = self.snap else { return };
-        let mut at = 0u64;
-        let mut copy = |live: BufferHandle, len: u64, at: u64| {
-            let place = |l: Loc| match l {
-                Loc::Live(seq) => (live, seq as u64 * len),
-                Loc::Snap(seq, slot) => {
-                    (snap, (seq * SNAPSHOTS + slot) as u64 * self.snap_bytes + at)
-                }
-            };
-            let ((sb, so), (db, dofs)) = (place(from), place(to));
-            match self.bounce.filter(|_| sb == db) {
-                Some(b) => {
-                    p.copy_to(sb, so, b, 0, len);
-                    p.copy_to(b, 0, db, dofs, len);
-                }
-                None => p.copy_to(sb, so, db, dofs, len),
-            }
-        };
-        for b in &self.blocks {
-            if let Mixer::DeltaNet(n) = &b.mixer {
-                for (buf, len) in [(n.hist, n.hist_bytes), (n.state, n.state_bytes)] {
-                    copy(buf, len, at);
-                    at += len;
-                }
-            }
-        }
-        if let Some(m) = &self.mtp {
-            copy(m.h, m.hb, at);
-        }
-    }
-
-    fn copy_pages(&self, p: &mut Plan<'_>, pages: &[(u32, u32)]) {
-        let bytes = (PAGE * self.kv_row) as u64;
-        for &(from, to) in pages {
-            let Some(b) = self.bounce else { return };
-            for &(keys, values) in &self.kv {
-                for buf in [keys, values] {
-                    p.copy_to(buf, u64::from(from) * bytes, b, 0, bytes);
-                    p.copy_to(b, 0, buf, u64::from(to) * bytes, bytes);
-                }
-            }
-        }
-    }
-
-    fn plan(&self, p: &mut Plan<'_>, c: &HybridConfig, shape: Shape) {
-        let (s, n) = (&self.s, p.n);
-        let h = c.hidden as u32;
-        let eps = c.norm_eps;
-        if let Some(embed) = self.embed {
-            p.embed(embed, s.ids, s.x, h);
-        }
-        p.rms(s.x, self.blocks[0].attn_norm, s.normed, h, n, eps);
-        for (li, b) in self.blocks.iter().enumerate() {
-            match &b.mixer {
-                Mixer::Attention(a) => self.attention(p, a, c, shape, s.meta),
-                Mixer::DeltaNet(d) => self.delta_net(p, d, c, shape),
-            }
-            p.add_rms(s.x, s.tmp, b.post_norm, s.normed, h, eps);
-            let ffn = c.ffn as u32;
-            p.matmuls(&[(b.gate, s.gate, ffn), (b.up, s.up, ffn)], s.normed, h);
-            p.down(b.down, [s.gate, s.up, s.act], s.tmp, h, ffn);
-            match self.blocks.get(li + 1) {
-                Some(next) => p.add_rms(s.x, s.tmp, next.attn_norm, s.normed, h, eps),
-                None => p.add(s.x, s.tmp, n * h),
-            }
-        }
-        if let (Some(head), true) = (&self.head, shape.head) {
-            let vocab = c.vocab as u32;
-            p.rms(s.x, head.out_norm, s.normed, h, n, eps);
-            p.matmul(head.output, s.normed, s.logits, vocab, h);
-            p.argmax(s.logits, s.best, s.best_at, vocab, n);
-        }
-        if let (Some(head), Some(m), true, Some((seq, _))) =
-            (&self.head, &self.mtp, shape.mtp, shape.prefill)
-        {
-            let hb = u64::from(h) * 4;
-            let seq = u64::from(seq);
-            p.rms(s.x, head.out_norm, s.normed, h, n, eps);
-            p.copy_to(m.h, seq * hb, m.hin, 0, hb);
-            if n > 1 {
-                p.copy_to(s.normed, 0, m.hin, hb, u64::from(n - 1) * hb);
-            }
-            p.copy_to(s.normed, u64::from(n - 1) * hb, m.h, seq * hb, hb);
-            self.mtp_block(
-                p,
-                c,
-                Shape {
-                    head: false,
-                    ..shape
-                },
-                s.meta,
-            );
-        }
-    }
-
-    fn attention(
-        &self,
-        p: &mut Plan<'_>,
-        a: &Attention,
-        c: &HybridConfig,
-        shape: Shape,
-        meta: BufferHandle,
-    ) {
-        let (s, n, hk) = (&self.s, p.n, &self.hk);
-        let (keys, values) = self.kv[a.kv];
-        let h = c.hidden as u32;
-        let d = c.head_dim as u32;
-        let (qd, kvd) = (
-            (c.heads * c.head_dim) as u32,
-            (c.kv_heads * c.head_dim) as u32,
-        );
-        p.matmuls(
-            &[(a.q, s.qg, 2 * qd), (a.k, s.k, kvd), (a.v, s.v, kvd)],
-            s.normed,
-            h,
-        );
-        p.launch(
-            hk.split,
-            &[s.qg, s.q, a.q_norm, s.k, a.k_norm, meta],
-            vec![
-                Scalar::U32(d),
-                Scalar::U32(c.heads as u32),
-                Scalar::U32(c.kv_heads as u32),
-                Scalar::U32(c.rope_dims as u32),
-                Scalar::F32(c.rope_base),
-                Scalar::F32(c.norm_eps),
-            ],
-            [n * (c.heads + c.kv_heads) as u32, 1, 1],
-        );
-        p.launch(
-            p.k.store_kv,
-            &[s.k, s.v, keys, values, meta, self.table],
-            vec![
-                Scalar::U32(n * kvd),
-                Scalar::U32(kvd),
-                Scalar::U32(shape.maxp),
-            ],
-            flat(n * kvd),
-        );
-        let (seq, pos) = shape.prefill.unwrap_or((0, 0));
-        attention(
-            p,
-            s.q,
-            keys,
-            values,
-            s.attn,
-            s.part,
-            meta,
-            self.table,
-            AttnShape {
-                pos,
-                toff: seq * shape.maxp,
-                maxp: shape.maxp,
-                batch: shape.prefill.is_none(),
-                heads: c.heads as u32,
-                kv_heads: c.kv_heads as u32,
-                d,
-                group: (c.heads / c.kv_heads) as u32,
-                kv_stride: kvd,
-                scale: 1.0 / (c.head_dim as f32).sqrt(),
-                len: shape.len,
-            },
-        );
-        p.launch(
-            hk.sigmoid_gate,
-            &[s.attn, s.qg],
-            vec![Scalar::U32(n * qd), Scalar::U32(d)],
-            flat(n * qd),
-        );
-        p.matmul(a.o, s.attn, s.tmp, h, qd);
-    }
-
-    fn delta_net(&self, p: &mut Plan<'_>, d: &DeltaNet, c: &HybridConfig, shape: Shape) {
-        let (s, n, hk) = (&self.s, p.n, &self.hk);
-        let groups = shape.groups;
-        let h = c.hidden as u32;
-        let (kd, vd) = ((c.k_heads * c.k_dim) as u32, (c.v_heads * c.v_dim) as u32);
-        let channels = 2 * kd + vd;
-        let vh = c.v_heads as u32;
-        p.matmuls(&[(d.qkv, s.mixed, channels), (d.z, s.z, vd)], s.normed, h);
-        p.matmuls(&[(d.alpha, s.alpha, vh), (d.beta, s.beta, vh)], s.normed, h);
-        p.launch(
-            hk.conv,
-            &[
-                s.mixed,
-                d.conv,
-                d.hist,
-                s.conv,
-                s.meta,
-                s.groups,
-                d.spec_hist,
-            ],
-            vec![Scalar::U32(channels), Scalar::U32(MAX_DRAFT as u32)],
-            [channels.div_ceil(256), groups, 1],
-        );
-        for (offset, scale) in [(0, 1.0 / (c.k_dim as f32).sqrt()), (kd, 1.0)] {
-            p.launch(
-                hk.l2,
-                &[s.conv],
-                vec![
-                    Scalar::U32(c.k_dim as u32),
-                    Scalar::U32(c.k_heads as u32),
-                    Scalar::U32(channels),
-                    Scalar::U32(offset),
-                    Scalar::F32(scale),
-                    Scalar::F32(c.norm_eps),
-                ],
-                [n * c.k_heads as u32, 1, 1],
-            );
-        }
-        p.launch(
-            hk.gates,
-            &[s.alpha, s.beta, d.dt, d.a],
-            vec![Scalar::U32(n * vh), Scalar::U32(vh)],
-            flat(n * vh),
-        );
-        p.launch(
-            hk.delta,
-            &[
-                s.conv,
-                s.alpha,
-                s.beta,
-                d.state,
-                s.o,
-                s.meta,
-                s.groups,
-                d.spec_state,
-            ],
-            vec![
-                Scalar::U32(MAX_DRAFT as u32),
-                Scalar::U32(c.k_heads as u32),
-                Scalar::U32(vh),
-                Scalar::U32(channels),
-            ],
-            [vh, groups, 1],
-        );
-        p.launch(
-            hk.gated_rms,
-            &[s.o, s.z, d.norm],
-            vec![Scalar::U32(c.v_dim as u32), Scalar::F32(c.norm_eps)],
-            [n * vh, 1, 1],
-        );
-        p.matmul(d.out, s.o, s.tmp, h, vd);
     }
 }
