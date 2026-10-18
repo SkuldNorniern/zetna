@@ -347,10 +347,19 @@ __device__ void dequant(const unsigned char* w, f16* out, unsigned int rows, uns
     }
 }
 
+extern "C" __global__ __launch_bounds__(256) void to_f16(const float* x, f16* y, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i * 8 >= n) return;
+    const float4* src = (const float4*)(x + (size_t)i * 8);
+    float4 p = src[0], q = src[1];
+    *(h8*)(y + (size_t)i * 8) = h8{(f16)p.x, (f16)p.y, (f16)p.z, (f16)p.w,
+                                  (f16)q.x, (f16)q.y, (f16)q.z, (f16)q.w};
+}
+
 #if ZETNA_WMMA
 #define GEMM_GROUP 4
 extern "C" __global__ __launch_bounds__(256) void gemm_f16(
-    const f16* w, const float* x, float* y, unsigned int n, unsigned int rows,
+    const f16* w, const f16* x, float* y, unsigned int n, unsigned int rows,
     unsigned int cols) {
     __shared__ f16 as[128][72];
     __shared__ f16 bs[128][72];
@@ -362,23 +371,17 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     unsigned int m0 = (first + in % size) * 128, o0 = in / size * 128;
     unsigned int r = tid >> 1, k0 = (tid & 1) * 32;
     bool a_live = m0 + r < n, b_live = o0 + r < rows;
-    const float4* xa = (const float4*)(x + (size_t)min(m0 + r, n - 1) * cols + k0);
+    const h8* xa = (const h8*)(x + (size_t)min(m0 + r, n - 1) * cols + k0);
     const h8* wb = (const h8*)(w + (size_t)min(o0 + r, rows - 1) * cols + k0);
-    float4 ra[8];
-    h8 rb[4];
+    h8 ra[4], rb[4];
     auto load = [&](unsigned int c) {
-        for (int v = 0; v < 8; ++v) ra[v] = a_live ? xa[c / 4 + v] : float4{0.f, 0.f, 0.f, 0.f};
+        for (int v = 0; v < 4; ++v) ra[v] = a_live ? xa[c / 8 + v] : h8{};
         for (int v = 0; v < 4; ++v) rb[v] = b_live ? wb[c / 8 + v] : h8{};
     };
     f8 acc[2][4] = {};
     load(0);
     for (unsigned int c = 0; c < cols; c += 64) {
-        for (int v = 0; v < 4; ++v) {
-            float4 p = ra[2 * v], q = ra[2 * v + 1];
-            h8 h = {(f16)p.x, (f16)p.y, (f16)p.z, (f16)p.w,
-                    (f16)q.x, (f16)q.y, (f16)q.z, (f16)q.w};
-            *(h8*)&as[r][k0 + v * 8] = h;
-        }
+        for (int v = 0; v < 4; ++v) *(h8*)&as[r][k0 + v * 8] = ra[v];
         for (int v = 0; v < 4; ++v) *(h8*)&bs[r][k0 + v * 8] = rb[v];
         __syncthreads();
         if (c + 64 < cols) load(c + 64);

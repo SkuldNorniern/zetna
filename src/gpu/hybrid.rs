@@ -144,6 +144,7 @@ struct Stage {
     snap: Option<BufferHandle>,
     snap_bytes: u64,
     dequant: Option<BufferHandle>,
+    half: Option<BufferHandle>,
     blocks: Vec<Block>,
     embed: Option<Weight>,
     head: Option<Head>,
@@ -870,6 +871,7 @@ impl HybridGpuModel {
         }
         let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
         plan.dequant = st.dequant;
+        plan.half = st.half;
         st.copy_pages(&mut plan, &ch.copies);
         for &(seq, step) in &ch.restore {
             st.roll_back(&mut plan, seq, step);
@@ -966,6 +968,7 @@ impl HybridGpuModel {
         st.gpu.device.write_buffer(m.meta, 0, &bytes(&meta))?;
         let mut plan = Plan::new(&st.k, n as u32);
         plan.dequant = st.dequant;
+        plan.half = st.half;
         for (saved, from, to) in copies {
             match saved {
                 Some(seq) => plan.copy_to(m.h, seq as u64 * hb, m.hin, to as u64 * hb, hb),
@@ -1234,9 +1237,12 @@ impl Stage {
             best_at: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
             logits: gpu.buffer(MAX_ROWS * c.vocab * 4)?,
         };
-        let dequant = match gpu.widest {
-            0 => None,
-            elems => Some(gpu.buffer(elems * 2)?),
+        let (dequant, half) = match gpu.widest {
+            0 => (None, None),
+            elems => (
+                Some(gpu.buffer(elems * 2)?),
+                Some(gpu.buffer(CHUNK * gpu.cols * 2)?),
+            ),
         };
         let snap_bytes: u64 = blocks
             .iter()
@@ -1261,6 +1267,7 @@ impl Stage {
             snap,
             snap_bytes,
             dequant,
+            half,
             blocks,
             embed,
             head,

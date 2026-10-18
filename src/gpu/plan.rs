@@ -42,6 +42,8 @@ pub(super) struct Gpu {
     pub device: Arc<dyn GpuDevice>,
     /// Largest k-quant block weight, in elements, for the f16 dequant scratch.
     pub widest: usize,
+    /// Largest k-quant weight row, in elements, for the f16 activation scratch.
+    pub cols: usize,
     buffers: Vec<BufferHandle>,
     pipelines: Vec<PipelineHandle>,
     shaders: Vec<ShaderHandle>,
@@ -52,6 +54,7 @@ impl Gpu {
         Self {
             device,
             widest: 0,
+            cols: 0,
             buffers: Vec::new(),
             pipelines: Vec::new(),
             shaders: Vec::new(),
@@ -89,6 +92,7 @@ impl Gpu {
         self.device.write_buffer(buf, 0, &raw)?;
         if name.starts_with("blk.") && !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0) {
             self.widest = self.widest.max(t.elements() as usize);
+            self.cols = self.cols.max(t.dims[0] as usize);
         }
         Ok(Weight { buf, ty: t.ty })
     }
@@ -227,6 +231,7 @@ pub(super) struct Kernels {
     pub hip: ShaderHandle,
     mm: HashMap<GgmlType, Matmul>,
     gemm_f16: Option<PipelineHandle>,
+    to_f16: PipelineHandle,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
     pub prefill: Option<PipelineHandle>,
@@ -278,6 +283,7 @@ impl Kernels {
                 None
             },
             mm,
+            to_f16: gpu.pipe(hip, "to_f16", 256)?,
             attn: gpu.pipe(hip, "attention", 128)?,
             combine: gpu.pipe(hip, "attention_combine", 128)?,
             prefill: gpu
@@ -334,6 +340,8 @@ pub(super) struct Plan<'a> {
     pub ops: Vec<Op>,
     /// f16 scratch holding one dequantized weight for prefill gemms.
     pub dequant: Option<BufferHandle>,
+    /// f16 scratch holding the prefill gemm input.
+    pub half: Option<BufferHandle>,
 }
 
 pub(super) fn flat(count: u32) -> [u32; 3] {
@@ -347,6 +355,7 @@ impl<'a> Plan<'a> {
             n,
             ops: Vec::new(),
             dequant: None,
+            half: None,
         }
     }
 
@@ -423,7 +432,15 @@ impl<'a> Plan<'a> {
         let n = self.n;
         let m = self.k.mm(mats[0].0.ty);
         let wide = n as usize > MAX_ROWS && mats[0].0.ty != GgmlType::Q8_0;
-        if let (true, Some(gemm), Some(wh)) = (wide, self.k.gemm_f16, self.dequant) {
+        if let (true, Some(gemm), Some(wh), Some(xh)) =
+            (wide, self.k.gemm_f16, self.dequant, self.half)
+        {
+            self.launch(
+                self.k.to_f16,
+                &[x, xh],
+                vec![Scalar::U32(n * cols)],
+                flat((n * cols).div_ceil(8)),
+            );
             for &(w, y, rows) in mats {
                 self.launch(
                     m.dequant,
@@ -433,7 +450,7 @@ impl<'a> Plan<'a> {
                 );
                 self.launch(
                     gemm,
-                    &[wh, x, y],
+                    &[wh, xh, y],
                     vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
                     [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
                 );
