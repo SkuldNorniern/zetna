@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
@@ -135,6 +136,8 @@ struct Mtp {
 struct Stage {
     kv: Vec<(BufferHandle, BufferHandle)>,
     table: BufferHandle,
+    /// Version of the page table this device holds.
+    table_at: Cell<u64>,
     snap: Option<BufferHandle>,
     snap_bytes: u64,
     dequant: Option<BufferHandle>,
@@ -158,6 +161,8 @@ pub struct HybridGpuModel {
     pages: usize,
     maxp: usize,
     table_dirty: bool,
+    table: Vec<u8>,
+    table_version: u64,
     /// Host copy of the token embeddings, for MTP rows on the last device.
     embed: Option<HostEmbed>,
     /// `(seq, step)` states to restore before the next pass.
@@ -232,6 +237,7 @@ struct Shape {
     mtp: bool,
 }
 
+#[derive(Clone)]
 struct Chunk {
     ids: Vec<u32>,
     meta: Vec<u32>,
@@ -239,6 +245,15 @@ struct Chunk {
     embeds: Option<Vec<u8>>,
     shape: Shape,
     snap: Option<(usize, usize)>,
+    /// Rollbacks of this chunk's sequences to apply first.
+    restore: Vec<(usize, usize)>,
+}
+
+/// A prepared decode pass.
+struct Step {
+    chunk: Chunk,
+    runs: Vec<(usize, usize, usize)>,
+    rows: Vec<(usize, u32)>,
 }
 
 /// First block of each stage, splitting block weight bytes evenly.
@@ -341,6 +356,8 @@ impl HybridGpuModel {
             pages,
             maxp,
             table_dirty: true,
+            table: Vec::new(),
+            table_version: 0,
             embed,
             restore: Vec::new(),
             seqs: (0..seqs)
@@ -362,6 +379,10 @@ impl HybridGpuModel {
 
     pub fn seqs(&self) -> usize {
         self.seqs.len()
+    }
+
+    pub fn stages(&self) -> usize {
+        self.stages.len()
     }
 
     /// Tokens the shared KV pool holds.
@@ -522,6 +543,11 @@ impl HybridGpuModel {
                 embeds,
                 ids,
                 snap: Some((seq, slot)),
+                restore: if at == 0 {
+                    self.take_restore(&[seq])
+                } else {
+                    Vec::new()
+                },
             });
             self.seqs[seq].snaps[slot] = Some(start + end);
             at = end;
@@ -541,6 +567,100 @@ impl HybridGpuModel {
         rows: &[(usize, u32)],
         logits: bool,
     ) -> Result<Decoded, GpuModelError> {
+        let step = self.prepare(rows)?;
+        let n = rows.len();
+        self.run(vec![step.chunk.clone()])?;
+        self.complete(&step);
+        self.outputs(n, logits)
+    }
+
+    /// Decode two disjoint groups of one-row sequences in turn, so the
+    /// second device runs one group while the first runs the other.
+    /// `next` takes a group's output and returns its next rows, empty to
+    /// stop that group; a group also stops when the KV pool runs out.
+    pub fn pipeline(
+        &mut self,
+        mut groups: [Vec<(usize, u32)>; 2],
+        logits: bool,
+        mut next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<(usize, u32)>,
+    ) -> Result<(), GpuModelError> {
+        if self.stages.len() != 2 {
+            let mut g = 0;
+            while groups.iter().any(|r| !r.is_empty()) {
+                if !groups[g].is_empty() {
+                    let rows = mem::take(&mut groups[g]);
+                    let out = match self.decode(&rows, logits) {
+                        Err(GpuModelError::KvFull) => return Ok(()),
+                        r => r?,
+                    };
+                    groups[g] = next(g, &rows, out);
+                    if self.has_draft() && !groups[g].is_empty() {
+                        self.draft(&groups[g], false)?;
+                    }
+                }
+                g = 1 - g;
+            }
+            return Ok(());
+        }
+        let h = self.cfg.hidden;
+        let mut on0: Option<(usize, Step, Submission)> = None;
+        let g = usize::from(groups[0].is_empty());
+        if !groups[g].is_empty() {
+            on0 = self.begin(&groups[g])?.map(|(st, sub)| (g, st, sub));
+            groups[g].clear();
+        }
+        while let Some((g, step, sub)) = on0.take() {
+            sub.wait(Duration::MAX)?;
+            let n = step.rows.len();
+            let first = &self.stages[0];
+            let x = first
+                .gpu
+                .device
+                .read_buffer(first.s.x, 0, (n * h * 4) as u64)?;
+            let sub1 = self.submit_stage(1, &step.chunk, Some(&x))?;
+            let other = 1 - g;
+            if !groups[other].is_empty() {
+                on0 = self
+                    .begin(&groups[other])?
+                    .map(|(st, sub)| (other, st, sub));
+                groups[other].clear();
+            }
+            sub1.wait(Duration::MAX)?;
+            self.complete(&step);
+            let out = self.outputs(n, logits)?;
+            groups[g] = next(g, &step.rows, out);
+            if self.has_draft() && !groups[g].is_empty() {
+                self.draft(&groups[g], false)?;
+            }
+            if on0.is_none() && !groups[g].is_empty() {
+                on0 = self.begin(&groups[g])?.map(|(st, sub)| (g, st, sub));
+                groups[g].clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn begin(
+        &mut self,
+        rows: &[(usize, u32)],
+    ) -> Result<Option<(Step, Submission)>, GpuModelError> {
+        let step = match self.prepare(rows) {
+            Err(GpuModelError::KvFull) => return Ok(None),
+            r => r?,
+        };
+        let sub = self.submit_stage(0, &step.chunk, None)?;
+        Ok(Some((step, sub)))
+    }
+
+    fn take_restore(&mut self, seqs: &[usize]) -> Vec<(usize, usize)> {
+        let (mine, rest) = mem::take(&mut self.restore)
+            .into_iter()
+            .partition(|r| seqs.contains(&r.0));
+        self.restore = rest;
+        mine
+    }
+
+    fn prepare(&mut self, rows: &[(usize, u32)]) -> Result<Step, GpuModelError> {
         assert!(!rows.is_empty() && rows.len() <= MAX_ROWS);
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         for (i, &(s, _)) in rows.iter().enumerate() {
@@ -565,43 +685,83 @@ impl HybridGpuModel {
             groups.extend([first as u32, m as u32]);
         }
         let len = runs.iter().map(|&(s, _, m)| self.seqs[s].pos + m).max();
-        self.run(vec![Chunk {
-            ids: rows.iter().map(|&(_, t)| t).collect(),
-            meta,
-            groups,
-            embeds: None,
-            shape: Shape {
-                prefill: None,
-                len: len.unwrap_or(1) as u32,
-                head: true,
-                maxp: self.maxp as u32,
-                groups: runs.len() as u32,
-                mtp: false,
+        self.upload_table()?;
+        let seqs: Vec<usize> = runs.iter().map(|r| r.0).collect();
+        let restore = self.take_restore(&seqs);
+        Ok(Step {
+            chunk: Chunk {
+                ids: rows.iter().map(|&(_, t)| t).collect(),
+                meta,
+                groups,
+                embeds: None,
+                shape: Shape {
+                    prefill: None,
+                    len: len.unwrap_or(1) as u32,
+                    head: true,
+                    maxp: self.maxp as u32,
+                    groups: runs.len() as u32,
+                    mtp: false,
+                },
+                snap: None,
+                restore,
             },
-            snap: None,
-        }])?;
-        for &(s, first, m) in &runs {
+            runs,
+            rows: rows.to_vec(),
+        })
+    }
+
+    fn complete(&mut self, step: &Step) {
+        for &(s, first, m) in &step.runs {
             let seq = &mut self.seqs[s];
             seq.last = Some(Last {
                 pos: seq.pos,
                 row: first,
-                tokens: rows[first..first + m].iter().map(|r| r.1).collect(),
+                tokens: step.rows[first..first + m].iter().map(|r| r.1).collect(),
             });
             seq.pos += m;
         }
+    }
+
+    fn outputs(&self, n: usize, logits: bool) -> Result<Decoded, GpuModelError> {
         let last = self.last();
-        let next = last
-            .gpu
-            .argmax_rows(last.s.best, last.s.best_at, rows.len())?;
+        let next = last.gpu.argmax_rows(last.s.best, last.s.best_at, n)?;
         let logits = if logits {
-            Some(
-                last.gpu
-                    .read_f32(last.s.logits, rows.len() * self.cfg.vocab)?,
-            )
+            Some(last.gpu.read_f32(last.s.logits, n * self.cfg.vocab)?)
         } else {
             None
         };
         Ok(Decoded { next, logits })
+    }
+
+    /// Queue `ch` on stage `si`, fed `x` from the stage before it.
+    fn submit_stage(
+        &self,
+        si: usize,
+        ch: &Chunk,
+        x: Option<&[u8]>,
+    ) -> Result<Submission, GpuModelError> {
+        let st = &self.stages[si];
+        self.sync_table(st)?;
+        let d = &st.gpu.device;
+        match x {
+            Some(x) => d.write_buffer(st.s.x, 0, x)?,
+            None => d.write_buffer(st.s.ids, 0, &bytes(&ch.ids))?,
+        }
+        d.write_buffer(st.s.meta, 0, &bytes(&ch.meta))?;
+        d.write_buffer(st.s.groups, 0, &bytes(&ch.groups))?;
+        if let (Some(m), Some(e)) = (&st.mtp, &ch.embeds) {
+            d.write_buffer(m.e, 0, e)?;
+        }
+        let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
+        plan.dequant = st.dequant;
+        for &(seq, step) in &ch.restore {
+            st.roll_back(&mut plan, seq, step);
+        }
+        st.plan(&mut plan, &self.cfg, ch.shape);
+        if let Some((seq, slot)) = ch.snap {
+            st.snapshot(&mut plan, seq, slot, false);
+        }
+        Ok(st.gpu.submit_async(&plan.ops)?)
     }
 
     pub fn has_draft(&self) -> bool {
@@ -684,6 +844,7 @@ impl HybridGpuModel {
         let Some(m) = &st.mtp else {
             return Ok(none);
         };
+        self.sync_table(st)?;
         st.gpu.device.write_buffer(m.e, 0, &embeds)?;
         st.gpu.device.write_buffer(m.meta, 0, &bytes(&meta))?;
         let mut plan = Plan::new(&st.k, n as u32);
@@ -734,11 +895,18 @@ impl HybridGpuModel {
             for (i, s) in self.seqs.iter().enumerate() {
                 table[i * self.maxp..i * self.maxp + s.pages.len()].copy_from_slice(&s.pages);
             }
-            let table = bytes(&table);
-            for st in &self.stages {
-                st.gpu.device.write_buffer(st.table, 0, &table)?;
-            }
+            self.table = bytes(&table);
+            self.table_version += 1;
             self.table_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Bring `st`'s page table up to date; only while `st` is idle.
+    fn sync_table(&self, st: &Stage) -> Result<(), GpuModelError> {
+        if st.table_at.get() != self.table_version {
+            st.gpu.device.write_buffer(st.table, 0, &self.table)?;
+            st.table_at.set(self.table_version);
         }
         Ok(())
     }
@@ -759,7 +927,6 @@ impl HybridGpuModel {
     fn run(&mut self, chunks: Vec<Chunk>) -> Result<(), GpuModelError> {
         let h = self.cfg.hidden;
         self.upload_table()?;
-        let restore = mem::take(&mut self.restore);
         let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
         let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
             if let Some(s) = sub.take() {
@@ -767,10 +934,8 @@ impl HybridGpuModel {
             }
             Ok(())
         };
-        for (ci, ch) in chunks.into_iter().enumerate() {
-            let first_chunk = ci == 0;
+        for ch in &chunks {
             let n = ch.ids.len();
-            let meta = bytes(&ch.meta);
             for si in 0..self.stages.len() {
                 let x = if si == 0 {
                     None
@@ -784,30 +949,7 @@ impl HybridGpuModel {
                     )
                 };
                 finish(&mut pending[si])?;
-                let st = &self.stages[si];
-                match x {
-                    Some(x) => st.gpu.device.write_buffer(st.s.x, 0, &x)?,
-                    None => st.gpu.device.write_buffer(st.s.ids, 0, &bytes(&ch.ids))?,
-                }
-                st.gpu.device.write_buffer(st.s.meta, 0, &meta)?;
-                st.gpu
-                    .device
-                    .write_buffer(st.s.groups, 0, &bytes(&ch.groups))?;
-                if let (Some(m), Some(e)) = (&st.mtp, &ch.embeds) {
-                    st.gpu.device.write_buffer(m.e, 0, e)?;
-                }
-                let mut plan = Plan::new(&st.k, n as u32);
-                plan.dequant = st.dequant;
-                if first_chunk {
-                    for &(seq, step) in &restore {
-                        st.roll_back(&mut plan, seq, step);
-                    }
-                }
-                st.plan(&mut plan, &self.cfg, ch.shape);
-                if let Some((seq, slot)) = ch.snap {
-                    st.snapshot(&mut plan, seq, slot, false);
-                }
-                pending[si] = Some(st.gpu.submit_async(&plan.ops)?);
+                pending[si] = Some(self.submit_stage(si, ch, x.as_deref())?);
             }
         }
         for sub in &mut pending {
@@ -996,6 +1138,7 @@ impl Stage {
         Ok(Self {
             kv: Vec::new(),
             table: gpu.buffer(seqs * maxp * 4)?,
+            table_at: Cell::new(0),
             snap,
             snap_bytes,
             dequant,

@@ -70,6 +70,23 @@ impl Model {
         matches!(self, Model::Hybrid(m) if m.has_draft())
     }
 
+    /// Whether `pipeline` overlaps two groups across devices.
+    pub fn can_pipeline(&self) -> bool {
+        matches!(self, Model::Hybrid(m) if m.stages() == 2)
+    }
+
+    pub fn pipeline(
+        &mut self,
+        groups: [Vec<(usize, u32)>; 2],
+        logits: bool,
+        next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<(usize, u32)>,
+    ) -> Result<(), GpuModelError> {
+        match self {
+            Model::Dense(_) => Ok(()),
+            Model::Hybrid(m) => m.pipeline(groups, logits, next),
+        }
+    }
+
     pub fn commit(&mut self, seq: usize, kept: usize) {
         if let Model::Hybrid(m) = self {
             m.commit(seq, kept);
@@ -619,6 +636,30 @@ impl Session {
         r
     }
 
+    /// Decode two groups of one-row sequences overlapped across devices
+    /// until `next` stops both; see `HybridGpuModel::pipeline`.
+    pub fn pipeline(
+        &mut self,
+        groups: [Vec<(usize, u32)>; 2],
+        logits: bool,
+        mut next: impl FnMut(usize, Decoded) -> Vec<(usize, u32)>,
+    ) -> Result<(), GpuModelError> {
+        let caches = &mut self.caches;
+        let seqs: Vec<usize> = groups.iter().flatten().map(|r| r.0).collect();
+        let r = self.model.pipeline(groups, logits, |g, rows, out| {
+            for &(seq, t) in rows {
+                caches[seq].push(t);
+            }
+            next(g, out)
+        });
+        if r.is_err() {
+            for seq in seqs {
+                self.forget(seq);
+            }
+        }
+        r
+    }
+
     /// Keep `kept` of the `fed` tokens `seq` took in its last step.
     pub fn commit(&mut self, seq: usize, fed: usize, kept: usize) {
         if kept < fed {
@@ -704,7 +745,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::{env, fs};
+    use std::{env, fs, mem};
 
     use zengpu_hal::{DeviceRequest, GpuInstance};
     use zengpu_hip::HipInstance;
@@ -817,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_decode_matches_each_sequence_alone() {
+    fn batched_and_pipelined_decode_match_each_sequence_alone() {
         let Some(home) = env::var_os("HOME") else {
             return;
         };
@@ -832,19 +873,21 @@ mod tests {
         let devices: Vec<Arc<dyn GpuDevice>> = inst
             .enumerate_adapters()
             .into_iter()
-            .take(1)
             .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
             .collect();
+        let all = devices.clone();
+        let devices = &devices[..1];
         let prompts = [
             tok.encode("The capital of France is", true),
             tok.encode("fn main() {\n    let numbers = vec![3, 1, 2];\n", true),
+            tok.encode("Water boils at", true),
         ];
         let p = Params {
             max_tokens: 16,
             ..Params::default()
         };
         let cancel = AtomicBool::new(false);
-        let mut alone = Session::new(Model::load(&devices, &g, 1024, 1, None).unwrap());
+        let mut alone = Session::new(Model::load(devices, &g, 1024, 1, None).unwrap());
         let want: Vec<String> = prompts
             .iter()
             .map(|q| {
@@ -855,14 +898,14 @@ mod tests {
             })
             .collect();
         drop(alone);
-        let mut s = Session::new(Model::load(&devices, &g, 1024, 2, None).unwrap());
-        let mut replies: Vec<Reply> = (0..2).map(|_| Reply::new(&tok, p.clone(), None)).collect();
+        let mut s = Session::new(Model::load(devices, &g, 1024, 3, None).unwrap());
+        let mut replies: Vec<Reply> = (0..3).map(|_| Reply::new(&tok, p.clone(), None)).collect();
         let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
         for (seq, q) in prompts.iter().enumerate() {
             s.admit(&tok, seq, q).unwrap();
             s.prefill(seq, CHUNK).unwrap();
         }
-        let mut live = vec![0, 1];
+        let mut live = vec![0, 1, 2];
         while !live.is_empty() {
             let rows: Vec<(usize, u32)> = live.iter().map(|&q| (q, input[q])).collect();
             let out = s.step(&rows, false).unwrap();
@@ -877,6 +920,37 @@ mod tests {
                 }
             });
         }
+        for (r, w) in replies.iter().zip(&want) {
+            assert_eq!(&r.text, w);
+        }
+        if all.len() < 2 {
+            return;
+        }
+        let mut s = Session::new(Model::load(&all, &g, 1024, 3, None).unwrap());
+        assert!(s.model.can_pipeline());
+        let mut replies: Vec<Reply> = (0..3).map(|_| Reply::new(&tok, p.clone(), None)).collect();
+        for (seq, q) in prompts.iter().enumerate() {
+            s.admit(&tok, seq, q).unwrap();
+            s.prefill(seq, CHUNK).unwrap();
+        }
+        let last = |q: usize| prompts[q][prompts[q].len() - 1];
+        let mut cur = [vec![0, 2], vec![1]];
+        let groups = [vec![(0, last(0)), (2, last(2))], vec![(1, last(1))]];
+        s.pipeline(groups, false, |g, out| {
+            let mut rows = Vec::new();
+            let seqs = mem::take(&mut cur[g]);
+            for (i, q) in seqs.into_iter().enumerate() {
+                if replies[q]
+                    .accept(&tok, out.next[i], &mut |_| true)
+                    .is_none()
+                {
+                    rows.push((q, out.next[i]));
+                    cur[g].push(q);
+                }
+            }
+            rows
+        })
+        .unwrap();
         for (r, w) in replies.iter().zip(&want) {
             assert_eq!(&r.text, w);
         }

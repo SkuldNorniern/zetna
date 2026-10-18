@@ -118,6 +118,10 @@ pub fn serve(
     Ok(())
 }
 
+/// Fewest decoding sequences worth splitting into two groups that overlap
+/// across the two devices.
+const PIPELINE_MIN: usize = 3;
+
 /// Most decoding sequences that still draft; past this the batch is
 /// compute bound and verifying drafts costs more than it saves.
 const DRAFT_MAX: usize = 2;
@@ -344,6 +348,70 @@ fn worker(
         }
         live = waiting;
         if decoding.is_empty() {
+            continue;
+        }
+        if decoding.len() >= PIPELINE_MIN
+            && live.is_empty()
+            && queue.is_empty()
+            && session.model.can_pipeline()
+        {
+            let mut halves: [Vec<Live>; 2] = [Vec::new(), Vec::new()];
+            for (i, mut l) in decoding.into_iter().enumerate() {
+                l.draft = None;
+                halves[i % 2].push(l);
+            }
+            let groups = [0, 1].map(|g| {
+                halves[g]
+                    .iter()
+                    .map(|l| (l.seq, l.input))
+                    .collect::<Vec<_>>()
+            });
+            let want = halves.iter().flatten().any(|l| l.reply.wants_logits());
+            let mut arrived = Vec::new();
+            let r = session.pipeline(groups, want, |g, out| {
+                while let Ok(job) = jobs.try_recv() {
+                    arrived.push(job);
+                }
+                for (i, mut l) in mem::take(&mut halves[g]).into_iter().enumerate() {
+                    if l.job.cancel.load(Ordering::Relaxed) {
+                        l.done(Finish::Cancelled);
+                        continue;
+                    }
+                    let (events, index) = (l.job.events.clone(), l.job.index);
+                    let cancel = Arc::clone(&l.job.cancel);
+                    let mut emit = |text: &str| {
+                        let ok = events.send(Event::Text(index, text.to_string())).is_ok();
+                        if !ok {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        ok
+                    };
+                    match l.reply.verify(&tok, &out, i, None, &mut emit).1 {
+                        Ok(t) => {
+                            l.input = t;
+                            halves[g].push(l);
+                        }
+                        Err(f) => l.done(f),
+                    }
+                }
+                if arrived.is_empty() {
+                    halves[g].iter().map(|l| (l.seq, l.input)).collect()
+                } else {
+                    Vec::new()
+                }
+            });
+            let [a, b] = halves;
+            match r {
+                Ok(()) => live.extend(a.into_iter().chain(b)),
+                Err(e) => {
+                    for l in a.into_iter().chain(b) {
+                        l.fail(&e);
+                    }
+                }
+            }
+            for job in arrived {
+                queue.extend(prepare(job, &tok, grammar.as_ref(), ctx));
+            }
             continue;
         }
         let busy: Vec<bool> = (0..session.seqs())
