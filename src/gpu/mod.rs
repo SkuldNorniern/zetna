@@ -10,8 +10,9 @@ use zengpu_hal::GpuError;
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
-pub use dense::GpuModel;
-pub use hybrid::HybridGpuModel;
+pub use dense::{CHUNK, GpuModel};
+pub use hybrid::{Decoded, HybridGpuModel};
+pub use plan::MAX_BATCH;
 
 #[derive(Debug)]
 pub enum GpuModelError {
@@ -169,25 +170,26 @@ mod tests {
                 )
                 .unwrap();
             let yb = gpu.buffer(rows * 4).unwrap();
-            let x3: Vec<u8> = x
-                .iter()
-                .chain(&x)
-                .chain(&x)
-                .flat_map(|v| v.to_le_bytes())
+            let wide_n = MAX_BATCH + 1;
+            let xn: Vec<u8> = (0..wide_n)
+                .flat_map(|_| x.iter().flat_map(|v| v.to_le_bytes()))
                 .collect();
-            let x3b = gpu.buffer(x3.len()).unwrap();
-            gpu.device.write_buffer(x3b, 0, &x3).unwrap();
+            let xnb = gpu.buffer(xn.len()).unwrap();
+            gpu.device.write_buffer(xnb, 0, &xn).unwrap();
             let y3b = gpu.buffer(3 * rows * 4).unwrap();
+            let ynb = gpu.buffer(wide_n * rows * 4).unwrap();
             let scratch = gpu.buffer(rows * cols * 2).unwrap();
-            let mut p = Plan::new(&k, 1);
-            p.matmul(Weight { buf: wb, ty }, xb, yb, rows as u32, cols as u32);
-            gpu.submit(&p.ops).unwrap();
-            let mut p = Plan::new(&k, 3);
-            p.dequant = Some(scratch);
-            p.matmul(Weight { buf: wb, ty }, x3b, y3b, rows as u32, cols as u32);
-            gpu.submit(&p.ops).unwrap();
+            let w8 = Weight { buf: wb, ty };
+            let (r32, c32) = (rows as u32, cols as u32);
+            for (n, y) in [(1, yb), (3, y3b), (wide_n, ynb)] {
+                let mut p = Plan::new(&k, n as u32);
+                p.dequant = Some(scratch);
+                p.matmul(w8, if n == 1 { xb } else { xnb }, y, r32, c32);
+                gpu.submit(&p.ops).unwrap();
+            }
             let got = gpu.read_f32(yb, rows).unwrap();
             let got3 = gpu.read_f32(y3b, 3 * rows).unwrap();
+            let gotn = gpu.read_f32(ynb, wide_n * rows).unwrap();
             for r in 0..rows {
                 let want: f32 = w[r * cols..(r + 1) * cols]
                     .iter()
@@ -199,7 +201,12 @@ mod tests {
                     "{name} row {r}: {} vs {want}",
                     got[r]
                 );
-                let wide = got3[2 * rows + r];
+                let few = got3[2 * rows + r];
+                assert!(
+                    (few - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    "{name} rows gemv row {r}: {few} vs {want}"
+                );
+                let wide = gotn[(wide_n - 1) * rows + r];
                 assert!(
                     (wide - want).abs() <= 2e-2 * want.abs().max(1.0),
                     "{name} gemm row {r}: {wide} vs {want}"
@@ -222,7 +229,7 @@ mod tests {
         let adapter = inst.request_adapter(AdapterRequest::default()).unwrap();
         let device: Arc<dyn GpuDevice> = Arc::from(adapter.open(DeviceRequest::default()).unwrap());
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = HybridGpuModel::load(&[device], &g, 1024).unwrap();
+        let mut gpu = HybridGpuModel::load(&[device], &g, 1024, 1).unwrap();
         let mut cpu = HybridCpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();

@@ -24,7 +24,8 @@ const USAGE: &str = "usage:
   zetna run <file.gguf> <prompt> greedy generate on gpu
           [--tokens N]          tokens to generate (default 128)
   zetna serve <file.gguf>       OpenAI-compatible server
-          [--host H] [--port P] [--ctx N]   default 127.0.0.1, 1235, 32768";
+          [--host H] [--port P]         default 127.0.0.1, 1235
+          [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -143,6 +144,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         #[cfg(feature = "hip")]
         "serve" => {
             let (mut host, mut port, mut ctx) = ("127.0.0.1".to_string(), 1235u16, 32768usize);
+            let mut parallel = 4usize;
             let mut path = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
@@ -158,6 +160,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         let v = value("--ctx value")?;
                         ctx = v.parse().map_err(|_| CliError::BadNumber(v))?;
                     }
+                    "--parallel" => {
+                        let v = value("--parallel value")?;
+                        parallel = v.parse().map_err(|_| CliError::BadNumber(v))?;
+                    }
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -165,7 +171,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 }
             }
             let path = path.ok_or(CliError::MissingArgument("GGUF file path"))?;
-            serve::run(&path, &format!("{host}:{port}"), ctx)
+            serve::run(&path, &format!("{host}:{port}"), ctx, parallel)
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");

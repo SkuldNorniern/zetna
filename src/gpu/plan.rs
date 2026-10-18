@@ -14,6 +14,8 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 
 pub(super) const ARGMAX_GROUPS: u32 = 64;
+/// Most rows one decode step carries.
+pub const MAX_BATCH: usize = 8;
 
 pub(super) const QUANTS: [(GgmlType, &str); 6] = [
     (GgmlType::Q8_0, "q8_0"),
@@ -33,7 +35,7 @@ pub(super) struct Weight {
 /// Owns every buffer, shader and pipeline it made and frees them on drop.
 pub(super) struct Gpu {
     pub device: Arc<dyn GpuDevice>,
-    /// Largest k-quant weight, in elements, for the f16 dequant scratch.
+    /// Largest k-quant block weight, in elements, for the f16 dequant scratch.
     pub widest: usize,
     buffers: Vec<BufferHandle>,
     pipelines: Vec<PipelineHandle>,
@@ -80,7 +82,7 @@ impl Gpu {
         raw.resize(raw.len().next_multiple_of(4), 0);
         let buf = self.buffer(raw.len())?;
         self.device.write_buffer(buf, 0, &raw)?;
-        if !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0) {
+        if name.starts_with("blk.") && !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0) {
             self.widest = self.widest.max(t.elements() as usize);
         }
         Ok(Weight { buf, ty: t.ty })
@@ -133,15 +135,29 @@ impl Gpu {
     }
 
     pub fn argmax(&self, best: BufferHandle, at: BufferHandle) -> Result<u32, GpuError> {
-        let n = u64::from(ARGMAX_GROUPS) * 4;
+        Ok(self.argmax_rows(best, at, 1)?[0])
+    }
+
+    pub fn argmax_rows(
+        &self,
+        best: BufferHandle,
+        at: BufferHandle,
+        rows: usize,
+    ) -> Result<Vec<u32>, GpuError> {
+        let g = ARGMAX_GROUPS as usize;
+        let n = (g * rows * 4) as u64;
         let best = self.device.read_buffer(best, 0, n)?;
         let at = self.device.read_buffer(at, 0, n)?;
         let word = |b: &[u8], i: usize| [b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]];
         let value = |i: usize| f32::from_le_bytes(word(&best, i));
-        let pick = (0..ARGMAX_GROUPS as usize)
-            .max_by(|&a, &b| value(a).total_cmp(&value(b)).then(b.cmp(&a)))
-            .unwrap_or(0);
-        Ok(u32::from_le_bytes(word(&at, pick)))
+        Ok((0..rows)
+            .map(|r| {
+                let pick = (r * g..(r + 1) * g)
+                    .max_by(|&a, &b| value(a).total_cmp(&value(b)).then(b.cmp(&a)))
+                    .unwrap_or(r * g);
+                u32::from_le_bytes(word(&at, pick))
+            })
+            .collect())
     }
 
     pub fn submit(&self, ops: &[Op]) -> Result<(), GpuError> {
@@ -191,6 +207,7 @@ impl Drop for Gpu {
 
 pub(super) struct Matmul {
     gemv: PipelineHandle,
+    gemv_rows: PipelineHandle,
     gemv_silu: PipelineHandle,
     gemm: PipelineHandle,
     embed: PipelineHandle,
@@ -229,6 +246,7 @@ impl Kernels {
                 ty,
                 Matmul {
                     gemv: gpu.pipe(hip, &format!("gemv_{name}"), 256)?,
+                    gemv_rows: gpu.pipe(hip, &format!("gemv_rows_{name}"), 256)?,
                     gemv_silu: gpu.pipe(hip, &format!("gemv_silu_{name}"), 256)?,
                     gemm,
                     embed: gpu.pipe(hip, &format!("embed_{name}"), 256)?,
@@ -389,7 +407,7 @@ impl<'a> Plan<'a> {
     fn matmul_group(&mut self, mats: &[(Weight, BufferHandle, u32)], x: BufferHandle, cols: u32) {
         let n = self.n;
         let m = self.k.mm(mats[0].0.ty);
-        let wide = n > 1 && mats[0].0.ty != GgmlType::Q8_0;
+        let wide = n as usize > MAX_BATCH && mats[0].0.ty != GgmlType::Q8_0;
         if let (true, Some(gemm), Some(wh)) = (wide, self.k.gemm_f16, self.dequant) {
             for &(w, y, rows) in mats {
                 self.launch(
@@ -417,18 +435,24 @@ impl<'a> Plan<'a> {
                     acc.2.push(r);
                     acc
                 });
-        let per = if n == 1 { 8 } else { 64 };
+        let rows_gemv = n as usize <= MAX_BATCH;
+        let per = if rows_gemv { 8 } else { 64 };
         let blocks: u32 = r.iter().map(|r| r.div_ceil(per)).sum();
         let mut scalars: Vec<Scalar> = r.iter().map(|&r| Scalar::U32(r)).collect();
         if n > 1 {
             scalars.push(Scalar::U32(n));
         }
         scalars.push(Scalar::U32(cols));
+        let (pipe, groups) = match n {
+            1 => (m.gemv, 1),
+            _ if rows_gemv => (m.gemv_rows, 1),
+            _ => (m.gemm, n.div_ceil(64)),
+        };
         self.launch(
-            if n == 1 { m.gemv } else { m.gemm },
+            pipe,
             &[w[0], w[1], w[2], x, y[0], y[1], y[2]],
             scalars,
-            [blocks, n.div_ceil(64), 1],
+            [blocks, groups, 1],
         );
     }
 
@@ -511,19 +535,25 @@ impl<'a> Plan<'a> {
         self.launch(self.k.add, &[x, y], vec![Scalar::U32(count)], flat(count));
     }
 
+    /// Per-row argmax of `rows` logit rows, reduced on the host.
     pub fn argmax(
         &mut self,
         logits: BufferHandle,
         best: BufferHandle,
         at: BufferHandle,
         vocab: u32,
+        rows: u32,
     ) {
         let per = vocab.div_ceil(ARGMAX_GROUPS);
         self.launch(
             self.k.argmax,
             &[logits, best, at],
-            vec![Scalar::U32(vocab), Scalar::U32(per)],
-            [ARGMAX_GROUPS, 1, 1],
+            vec![
+                Scalar::U32(vocab),
+                Scalar::U32(per),
+                Scalar::U32(ARGMAX_GROUPS),
+            ],
+            [ARGMAX_GROUPS, rows, 1],
         );
     }
 }

@@ -37,6 +37,7 @@ pub struct RenderOptions {
 
 pub struct ChatTemplate {
     env: Environment<'static>,
+    xml_calls: bool,
 }
 
 pub fn to_value(j: &Json) -> Value {
@@ -131,13 +132,25 @@ impl ChatTemplate {
     }
 
     pub fn new(src: String) -> Result<Self, ChatError> {
+        let xml_calls = src.contains("<function=");
         let mut env = Environment::new();
         env.set_unknown_method_callback(string_method);
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", |fmt: String, _rest: Rest<Value>| fmt);
         env.add_template_owned("chat", src)?;
-        Ok(Self { env })
+        Ok(Self { env, xml_calls })
+    }
+
+    /// Text that opens a tool call in this template's format, naming the
+    /// function when one is forced.
+    pub fn call_prefix(&self, name: Option<&str>) -> String {
+        match (self.xml_calls, name) {
+            (true, Some(n)) => format!("<tool_call>\n<function={n}>\n"),
+            (true, None) => "<tool_call>\n<function=".to_string(),
+            (false, Some(n)) => format!("<tool_call>\n{{\"name\": \"{n}\", \"arguments\": "),
+            (false, None) => "<tool_call>\n{\"name\": \"".to_string(),
+        }
     }
 
     pub fn render(

@@ -33,9 +33,9 @@ pub(super) const RMS_NORM: ZslShader = zsl!(
 );
 
 pub(super) const HEAD_NORM_ROPE: ZslShader = zsl!(
-    push P { d: u32, heads: u32, kv_heads: u32, pos: u32, base: f32, eps: f32 }
+    push P { d: u32, heads: u32, kv_heads: u32, base: f32, eps: f32 }
     @workgroup_size(64)
-    kernel head_norm_rope(x: device mut buffer<f32>, w: device buffer<f32>, xk: device mut buffer<f32>, wk: device buffer<f32>, p: P) {
+    kernel head_norm_rope(x: device mut buffer<f32>, w: device buffer<f32>, xk: device mut buffer<f32>, wk: device buffer<f32>, meta: device buffer<u32>, p: P) {
         shared t: array<f32, 512>
         shared nw: array<f32, 512>
         let lx = local_id().x
@@ -64,7 +64,7 @@ pub(super) const HEAD_NORM_ROPE: ZslShader = zsl!(
         barrier()
         let inv = 1.0 / sqrt(total / f32(p.d) + p.eps)
         let half = p.d / 2
-        let theta0 = f32(p.pos + row)
+        let theta0 = f32(meta[row * 2])
         for j in 0..(half + 63) / 64 {
             let i = lx + j * 64
             if i < half {
@@ -109,24 +109,27 @@ pub(super) const SILU_MUL: ZslShader = zsl!(
 );
 
 pub(super) const STORE_KV: ZslShader = zsl!(
-    push P { count: u32, offset: u32 }
+    push P { count: u32, width: u32, ctx: u32 }
     @workgroup_size(256)
-    kernel store_kv(k: device buffer<f32>, v: device buffer<f32>, kc: device mut buffer<f16>, vc: device mut buffer<f16>, p: P, id: global_id) {
+    kernel store_kv(k: device buffer<f32>, v: device buffer<f32>, kc: device mut buffer<f16>, vc: device mut buffer<f16>, meta: device buffer<u32>, p: P, id: global_id) {
         let i = id.x
         if i < p.count {
-            kc[p.offset + i] = k[i]
-            vc[p.offset + i] = v[i]
+            let row = i / p.width
+            let at = (meta[row * 2 + 1] * p.ctx + meta[row * 2]) * p.width + i - row * p.width
+            kc[at] = k[i]
+            vc[at] = v[i]
         }
     }
 );
 
 pub(super) const ARGMAX: ZslShader = zsl!(
-    push P { n: u32, per: u32 }
+    push P { n: u32, per: u32, groups: u32 }
     @workgroup_size(256)
     kernel argmax(x: device buffer<f32>, best: device mut buffer<f32>, at: device mut buffer<u32>, p: P) {
         shared sv: array<f32, 256>
         shared si: array<f32, 256>
         let lx = local_id().x
+        let row = group_id().y
         let start = group_id().x * p.per
         let bv: f32 = 0.0 - 3.0e38
         let bi: f32 = 0.0
@@ -134,7 +137,7 @@ pub(super) const ARGMAX: ZslShader = zsl!(
             let k = j * 256 + lx
             let i = start + k
             if k < p.per && i < p.n {
-                let v = x[i]
+                let v = x[row * p.n + i]
                 if v > bv {
                     bv = v
                     bi = f32(i)
@@ -157,8 +160,9 @@ pub(super) const ARGMAX: ZslShader = zsl!(
             barrier()
         }
         if lx == 0 {
-            best[group_id().x] = sv[0]
-            at[group_id().x] = u32(si[0])
+            let slot = row * p.groups + group_id().x
+            best[slot] = sv[0]
+            at[slot] = u32(si[0])
         }
     }
 );
@@ -192,17 +196,20 @@ pub(super) const ADD_RMS_NORM: ZslShader = zsl!(
 pub(super) const CONV_SILU: ZslShader = zsl!(
     push P { n: u32, channels: u32 }
     @workgroup_size(256)
-    kernel conv_silu(x: device buffer<f32>, w: device buffer<f32>, hist: device mut buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
+    kernel conv_silu(x: device buffer<f32>, w: device buffer<f32>, hist: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, p: P, id: global_id) {
         let c = id.x
         if c < p.channels {
-            let h0 = hist[c]
-            let h1 = hist[p.channels + c]
-            let h2 = hist[2 * p.channels + c]
+            let t0 = id.y * p.n
+            let hb = meta[t0 * 2 + 1] * 3 * p.channels + c
+            let h0 = hist[hb]
+            let h1 = hist[hb + p.channels]
+            let h2 = hist[hb + 2 * p.channels]
             let w0 = w[c * 4]
             let w1 = w[c * 4 + 1]
             let w2 = w[c * 4 + 2]
             let w3 = w[c * 4 + 3]
-            for t in 0..p.n {
+            for j in 0..p.n {
+                let t = t0 + j
                 let v = x[t * p.channels + c]
                 let s = w0 * h0 + w1 * h1 + w2 * h2 + w3 * v
                 out[t * p.channels + c] = s / (1.0 + exp(0.0 - s))
@@ -210,9 +217,9 @@ pub(super) const CONV_SILU: ZslShader = zsl!(
                 h1 = h2
                 h2 = v
             }
-            hist[c] = h0
-            hist[p.channels + c] = h1
-            hist[2 * p.channels + c] = h2
+            hist[hb] = h0
+            hist[hb + p.channels] = h1
+            hist[hb + 2 * p.channels] = h2
         }
     }
 );
@@ -289,9 +296,9 @@ pub(super) const GATED_RMS: ZslShader = zsl!(
 );
 
 pub(super) const SPLIT_Q_ROPE: ZslShader = zsl!(
-    push P { d: u32, heads: u32, kv_heads: u32, pos: u32, rope: u32, base: f32, eps: f32 }
+    push P { d: u32, heads: u32, kv_heads: u32, rope: u32, base: f32, eps: f32 }
     @workgroup_size(64)
-    kernel split_q_rope(qg: device buffer<f32>, q: device mut buffer<f32>, w: device buffer<f32>, k: device mut buffer<f32>, wk: device buffer<f32>, p: P) {
+    kernel split_q_rope(qg: device buffer<f32>, q: device mut buffer<f32>, w: device buffer<f32>, k: device mut buffer<f32>, wk: device buffer<f32>, meta: device buffer<u32>, p: P) {
         shared t: array<f32, 512>
         shared nw: array<f32, 512>
         let lx = local_id().x
@@ -321,7 +328,7 @@ pub(super) const SPLIT_Q_ROPE: ZslShader = zsl!(
         barrier()
         let inv = 1.0 / sqrt(total / f32(p.d) + p.eps)
         let half = p.rope / 2
-        let theta0 = f32(p.pos + row)
+        let theta0 = f32(meta[row * 2])
         for j in 0..(p.d + 63) / 64 {
             let i = lx + j * 64
             if i < p.d {

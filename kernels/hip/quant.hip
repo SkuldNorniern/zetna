@@ -103,6 +103,33 @@ __device__ void gemv(const unsigned char* w0, const unsigned char* w1, const uns
 }
 
 template <int T>
+__device__ void gemv_rows(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                          const float* x, float* y0, float* y1, float* y2, unsigned int r0,
+                          unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
+    constexpr int R = 8;
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8);
+    unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
+    unsigned int row = m.block * 8 + g;
+    if (row >= m.rows) return;
+    const unsigned char* r = row_ptr<T>(m.w, row, cols);
+    float sum[R] = {}, v[32];
+    for (unsigned int c = lane; c < cols / 32; c += 32) {
+        chunk<T>(r, c, v);
+        for (int i = 0; i < R; ++i) {
+            if (i >= (int)n) break;
+            const float* xv = x + (size_t)i * cols + c * 32;
+            for (int l = 0; l < 32; ++l) sum[i] += v[l] * xv[l];
+        }
+    }
+    for (int i = 0; i < R; ++i) {
+        if (i >= (int)n) break;
+        float t = sum[i];
+        for (int off = 16; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
+        if (lane == 0) m.y[(size_t)i * m.rows + row] = t;
+    }
+}
+
+template <int T>
 __device__ void gemv_silu(const unsigned char* w, const float* gate, const float* up, float* y,
                           unsigned int rows, unsigned int cols) {
     unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -316,6 +343,10 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
 #define MATMUL_BASE(NAME, T)                                                                      \
     extern "C" __global__ __launch_bounds__(256) void gemv_##NAME(PICKED_ARGS, unsigned int cols) { \
         gemv<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, cols);                                     \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(256) void gemv_rows_##NAME(PICKED_ARGS, unsigned int n, \
+                                                                       unsigned int cols) {       \
+        gemv_rows<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                             \
     }                                                                                             \
     extern "C" __global__ __launch_bounds__(256) void gemv_silu_##NAME(                          \
         const unsigned char* w, const float* gate, const float* up, float* y, unsigned int rows,  \

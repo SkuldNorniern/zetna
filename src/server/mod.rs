@@ -1,16 +1,20 @@
 mod http;
+mod responses;
 
+use std::collections::VecDeque;
 use std::io::{self, BufReader};
+use std::mem;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{error, fmt};
 use std::{str, thread};
 
-use crate::chat::{ChatTemplate, RenderOptions, Reply, parse_reply};
-use crate::generate::{Constraint, Finish, Model, Outcome, Params, Session};
+use crate::chat::{self, ChatTemplate, RenderOptions, parse_reply};
+use crate::generate::{Constraint, Finish, Model, Outcome, Params, Reply, Session};
+use crate::gpu::CHUNK;
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
@@ -38,12 +42,18 @@ pub struct Defaults {
     pub top_k: usize,
 }
 
+/// Text and outcome of choice `.0` of a request.
 enum Event {
-    Text(String),
-    Done(Result<Outcome, String>),
+    Text(usize, String),
+    Done(usize, Result<Outcome, String>),
 }
 
 struct Job {
+    id: u64,
+    index: usize,
+    route: &'static str,
+    forced: String,
+    banned: Vec<&'static str>,
     prompt: String,
     params: Params,
     schema: Option<Json>,
@@ -52,19 +62,30 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
+impl Job {
+    fn tag(&self) -> String {
+        match self.index {
+            0 => format!("#{}", self.id),
+            i => format!("#{}.{i}", self.id),
+        }
+    }
+}
+
 struct Shared {
     name: String,
+    aliases: Vec<String>,
     template: ChatTemplate,
     defaults: Defaults,
     jobs: Mutex<Sender<Job>>,
     ids: AtomicU64,
 }
 
+/// `names[0]` is the advertised model id; the rest are accepted aliases.
 pub fn serve(
     model: Model,
     tok: Tokenizer,
     template: ChatTemplate,
-    name: String,
+    mut names: Vec<String>,
     defaults: Defaults,
     ctx: usize,
     addr: &str,
@@ -76,8 +97,10 @@ pub fn serve(
         .eos
         .and_then(|eos| Grammar::new(Arc::clone(&tok), eos).ok());
     thread::spawn(move || worker(model, tok, grammar, ctx, rx));
+    let name = names.remove(0);
     let shared = Arc::new(Shared {
         name,
+        aliases: names,
         template,
         defaults,
         jobs: Mutex::new(tx),
@@ -93,6 +116,117 @@ pub fn serve(
     Ok(())
 }
 
+/// Prompt tokens prefilled between decode steps while other replies stream.
+const PREFILL_SLICE: usize = 1024;
+
+struct Live {
+    seq: usize,
+    job: Job,
+    reply: Reply,
+    input: u32,
+    prompt_tokens: usize,
+    cached: usize,
+    admitted: Instant,
+    decoding: Option<Instant>,
+}
+
+impl Live {
+    fn log(&self, end: &str) {
+        let now = Instant::now();
+        let first = self.decoding.unwrap_or(now);
+        let prefill = first.duration_since(self.admitted).as_secs_f64();
+        let decode = now.duration_since(first).as_secs_f64();
+        let rate = if decode > 0.0 {
+            self.reply.count as f64 / decode
+        } else {
+            0.0
+        };
+        eprintln!(
+            "zetna: {} {end}, {} tokens, prefill {} ({} cached) {prefill:.1}s, decode {rate:.1} tok/s",
+            self.job.tag(),
+            self.reply.count,
+            self.prompt_tokens - self.cached,
+            self.cached
+        );
+    }
+
+    fn done(mut self, finish: Finish) {
+        self.log(match finish {
+            Finish::Stop => "stop",
+            Finish::Length => "length",
+            Finish::Cancelled => "cancelled",
+        });
+        let (events, i) = (self.job.events.clone(), self.job.index);
+        self.reply.flush(finish, &mut |t| {
+            events.send(Event::Text(i, t.to_string())).is_ok()
+        });
+        let _ = self.job.events.send(Event::Done(
+            i,
+            Ok(Outcome {
+                text: self.reply.text,
+                prompt_tokens: self.prompt_tokens,
+                cached_tokens: self.cached,
+                completion_tokens: self.reply.count,
+                reasoning_tokens: self.reply.reasoning,
+                finish,
+            }),
+        ));
+    }
+
+    fn fail(self, e: &dyn fmt::Display) {
+        self.log(&format!("error: {e}"));
+        let _ = self
+            .job
+            .events
+            .send(Event::Done(self.job.index, Err(e.to_string())));
+    }
+}
+
+struct Waiting {
+    job: Job,
+    ids: Vec<u32>,
+    reply: Reply,
+}
+
+fn prepare(job: Job, tok: &Tokenizer, grammar: Option<&Grammar>, ctx: usize) -> Option<Waiting> {
+    let ids = tok.encode(&job.prompt, true);
+    let fail = |msg: String| {
+        eprintln!("zetna: {} rejected: {msg}", job.tag());
+        let _ = job.events.send(Event::Done(job.index, Err(msg)));
+        None
+    };
+    if ids.is_empty() || ids.len() >= ctx {
+        return fail(format!(
+            "prompt of {} tokens does not fit context of {ctx}",
+            ids.len()
+        ));
+    }
+    let mut params = job.params.clone();
+    params.max_tokens = params.max_tokens.min(ctx - ids.len());
+    let constraint = match (&job.schema, grammar) {
+        (None, _) => None,
+        (Some(schema), Some(g)) => match g.json_schema(schema) {
+            Ok(matcher) => Some(Constraint {
+                matcher,
+                after_think: job.thinking,
+            }),
+            Err(e) => return fail(e.to_string()),
+        },
+        (Some(_), None) => return fail("json schema needs a tokenizer eos token".into()),
+    };
+    let forced = if job.forced.is_empty() {
+        Vec::new()
+    } else {
+        tok.encode(&job.forced, false)
+    };
+    let banned = job.banned.iter().filter_map(|t| tok.token(t)).collect();
+    let reply = Reply::new(tok, params, constraint)
+        .thinking(job.thinking)
+        .force(forced)
+        .ban(banned);
+    Some(Waiting { job, ids, reply })
+}
+
 fn worker(
     model: Model,
     tok: Arc<Tokenizer>,
@@ -101,48 +235,117 @@ fn worker(
     jobs: Receiver<Job>,
 ) {
     let mut session = Session::new(model);
-    for job in jobs {
-        let ids = tok.encode(&job.prompt, true);
-        if ids.len() >= ctx {
-            let _ = job.events.send(Event::Done(Err(format!(
-                "prompt of {} tokens exceeds context of {ctx}",
-                ids.len()
-            ))));
+    let mut queue: VecDeque<Waiting> = VecDeque::new();
+    let mut live: Vec<Live> = Vec::new();
+    loop {
+        if live.is_empty() && queue.is_empty() {
+            let Ok(job) = jobs.recv() else { return };
+            queue.extend(prepare(job, &tok, grammar.as_ref(), ctx));
+        }
+        while let Ok(job) = jobs.try_recv() {
+            queue.extend(prepare(job, &tok, grammar.as_ref(), ctx));
+        }
+        while let Some(w) = queue.front() {
+            let busy: Vec<bool> = (0..session.seqs())
+                .map(|s| live.iter().any(|l| l.seq == s))
+                .collect();
+            let Some(seq) = session.pick(&w.ids, &busy) else {
+                break;
+            };
+            let Some(w) = queue.pop_front() else { break };
+            match session.admit(&tok, seq, &w.ids) {
+                Ok(cached) => {
+                    eprintln!(
+                        "zetna: {} {} on seq {seq}, prompt {} tokens, {cached} cached, {} active, {} queued",
+                        w.job.tag(),
+                        w.job.route,
+                        w.ids.len(),
+                        live.len() + 1,
+                        queue.len()
+                    );
+                    live.push(Live {
+                        seq,
+                        input: w.ids[w.ids.len() - 1],
+                        prompt_tokens: w.ids.len(),
+                        cached,
+                        reply: w.reply,
+                        job: w.job,
+                        admitted: Instant::now(),
+                        decoding: None,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("zetna: {} admit failed: {e}", w.job.tag());
+                    let _ = w
+                        .job
+                        .events
+                        .send(Event::Done(w.job.index, Err(e.to_string())));
+                }
+            }
+        }
+        for l in mem::take(&mut live) {
+            if l.job.cancel.load(Ordering::Relaxed) {
+                l.done(Finish::Cancelled);
+            } else {
+                live.push(l);
+            }
+        }
+        let ready = |session: &Session, l: &Live| session.pending(l.seq) == 0;
+        if let Some(i) = live.iter().position(|l| !ready(&session, l)) {
+            let budget = if live.iter().any(|l| ready(&session, l)) {
+                PREFILL_SLICE
+            } else {
+                CHUNK
+            };
+            if let Err(e) = session.prefill(live[i].seq, budget) {
+                live.swap_remove(i).fail(&e);
+            }
+        }
+        let (mut decoding, waiting): (Vec<Live>, Vec<Live>) = mem::take(&mut live)
+            .into_iter()
+            .partition(|l| ready(&session, l));
+        for l in &mut decoding {
+            l.decoding.get_or_insert_with(Instant::now);
+        }
+        live = waiting;
+        if decoding.is_empty() {
             continue;
         }
-        let mut params = job.params;
-        params.max_tokens = params.max_tokens.min(ctx - ids.len());
-        let constraint = match (&job.schema, &grammar) {
-            (None, _) => None,
-            (Some(schema), Some(g)) => match g.json_schema(schema) {
-                Ok(matcher) => Some(Constraint {
-                    matcher,
-                    after_think: job.thinking,
-                }),
-                Err(e) => {
-                    let _ = job.events.send(Event::Done(Err(e.to_string())));
-                    continue;
+        let rows: Vec<(usize, u32)> = decoding.iter().map(|l| (l.seq, l.input)).collect();
+        let want = decoding.iter().any(|l| l.reply.wants_logits());
+        let out = match session.step(&rows, want) {
+            Ok(out) => out,
+            Err(e) => {
+                for l in decoding {
+                    l.fail(&e);
                 }
-            },
-            (Some(_), None) => {
-                let _ = job.events.send(Event::Done(Err(
-                    "json schema needs a tokenizer eos token".into(),
-                )));
                 continue;
             }
         };
-        let events = job.events.clone();
-        let cancel = Arc::clone(&job.cancel);
-        let result = session.generate(&tok, &ids, &params, constraint, &job.cancel, |text| {
-            let ok = events.send(Event::Text(text.to_string())).is_ok();
-            if !ok {
-                cancel.store(true, Ordering::Relaxed);
+        let vocab = out.logits.as_ref().map_or(0, |v| v.len() / rows.len());
+        for (i, mut l) in decoding.into_iter().enumerate() {
+            let logits = out.logits.as_ref().map(|v| &v[i * vocab..(i + 1) * vocab]);
+            let Some(next) = l.reply.choose(out.next[i], logits) else {
+                l.done(Finish::Stop);
+                continue;
+            };
+            let (events, index) = (l.job.events.clone(), l.job.index);
+            let cancel = Arc::clone(&l.job.cancel);
+            let mut emit = |text: &str| {
+                let ok = events.send(Event::Text(index, text.to_string())).is_ok();
+                if !ok {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                ok
+            };
+            match l.reply.accept(&tok, next, &mut emit) {
+                Some(f) => l.done(f),
+                None => {
+                    l.input = next;
+                    live.push(l);
+                }
             }
-            ok
-        });
-        let _ = job
-            .events
-            .send(Event::Done(result.map_err(|e| e.to_string())));
+        }
     }
 }
 
@@ -188,6 +391,400 @@ fn error_body(msg: &str) -> String {
     .to_string()
 }
 
+/// A request that failed before generation, with its http status.
+struct Reject {
+    status: u16,
+    msg: String,
+    body: String,
+}
+
+impl Reject {
+    fn bad(msg: impl AsRef<str>) -> Self {
+        Self {
+            status: 400,
+            msg: msg.as_ref().to_string(),
+            body: error_body(msg.as_ref()),
+        }
+    }
+
+    fn param(param: &str, msg: impl AsRef<str>) -> Self {
+        let msg = msg.as_ref();
+        Self {
+            status: 400,
+            msg: msg.to_string(),
+            body: Json::obj([(
+                "error",
+                Json::obj([
+                    ("message", Json::str(msg)),
+                    ("type", Json::str("invalid_request_error")),
+                    ("param", Json::str(param)),
+                    ("code", Json::str("invalid_value")),
+                ]),
+            )])
+            .to_string(),
+        }
+    }
+
+    fn send(&self, w: &mut TcpStream, keep: bool) -> io::Result<()> {
+        eprintln!("zetna: rejected {}: {}", self.status, self.msg);
+        respond(
+            w,
+            self.status,
+            "application/json",
+            self.body.as_bytes(),
+            keep,
+        )
+    }
+}
+
+fn check_model(j: &Json, shared: &Shared) -> Result<(), Reject> {
+    match j.get("model").and_then(Json::as_str) {
+        Some(m) if m != shared.name && !shared.aliases.iter().any(|a| a == m) => Err(Reject {
+            status: 404,
+            msg: format!("unknown model {m}"),
+            body: Json::obj([(
+                "error",
+                Json::obj([
+                    (
+                        "message",
+                        Json::str(format!(
+                            "model '{m}' not found, this server serves '{}'",
+                            shared.name
+                        )),
+                    ),
+                    ("type", Json::str("invalid_request_error")),
+                    ("code", Json::str("model_not_found")),
+                ]),
+            )])
+            .to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Tool call arguments arrive as a JSON string; templates need the object.
+fn call_arguments(v: &Json) -> Result<Json, Reject> {
+    match v {
+        Json::String(s) if s.trim().is_empty() => Ok(Json::Object(Vec::new())),
+        Json::String(s) => {
+            Json::parse(s).map_err(|e| Reject::bad(format!("tool call arguments: {e}")))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn normalize_messages(messages: &[Json]) -> Result<Json, Reject> {
+    let fix_call = |call: &Json| -> Result<Json, Reject> {
+        let Json::Object(fields) = call else {
+            return Ok(call.clone());
+        };
+        let mut out = Vec::with_capacity(fields.len());
+        for (k, v) in fields {
+            let v = match (k.as_str(), v) {
+                ("function", Json::Object(f)) => Json::Object(
+                    f.iter()
+                        .map(|(fk, fv)| {
+                            let fv = if fk == "arguments" {
+                                call_arguments(fv)?
+                            } else {
+                                fv.clone()
+                            };
+                            Ok((fk.clone(), fv))
+                        })
+                        .collect::<Result<_, Reject>>()?,
+                ),
+                _ => v.clone(),
+            };
+            out.push((k.clone(), v));
+        }
+        Ok(Json::Object(out))
+    };
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let Json::Object(fields) = m else {
+            out.push(m.clone());
+            continue;
+        };
+        let mut msg = Vec::with_capacity(fields.len());
+        for (k, v) in fields {
+            let v = match (k.as_str(), v) {
+                ("tool_calls", Json::Array(calls)) => {
+                    Json::Array(calls.iter().map(fix_call).collect::<Result<_, _>>()?)
+                }
+                _ => v.clone(),
+            };
+            msg.push((k.clone(), v));
+        }
+        out.push(Json::Object(msg));
+    }
+    Ok(Json::Array(out))
+}
+
+fn render_options(j: &Json, effort: Option<&str>) -> RenderOptions {
+    let kwargs = j.get("chat_template_kwargs");
+    let mut opts = RenderOptions {
+        enable_thinking: kwargs
+            .and_then(|k| k.get("enable_thinking"))
+            .and_then(Json::as_bool),
+        reasoning_effort: kwargs
+            .and_then(|k| k.get("reasoning_effort"))
+            .and_then(Json::as_str)
+            .map(str::to_string),
+    };
+    match effort {
+        Some("none" | "minimal") => opts.enable_thinking = Some(false),
+        Some(e) => opts.reasoning_effort = Some(e.to_string()),
+        None => {}
+    }
+    opts
+}
+
+fn number(j: &Json, key: &str) -> Result<Option<f64>, Reject> {
+    match j.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Number(n)) => Ok(Some(*n)),
+        Some(_) => Err(Reject::param(key, format!("{key} must be a number"))),
+    }
+}
+
+fn bounded(
+    j: &Json,
+    key: &str,
+    ok: impl Fn(f64) -> bool,
+    rule: &str,
+) -> Result<Option<f64>, Reject> {
+    match number(j, key)? {
+        Some(n) if !ok(n) => Err(Reject::param(key, format!("{key} must be {rule}, got {n}"))),
+        n => Ok(n),
+    }
+}
+
+fn integer(j: &Json, key: &str, min: f64, max: f64) -> Result<Option<f64>, Reject> {
+    bounded(
+        j,
+        key,
+        |n| n.fract() == 0.0 && (min..=max).contains(&n),
+        &format!("an integer from {min} to {max}"),
+    )
+}
+
+/// Most choices one request may ask for.
+const MAX_CHOICES: f64 = 8.0;
+
+fn sampling(j: &Json, d: &Defaults, max_keys: &[&str]) -> Result<Params, Reject> {
+    let stop = match j.get("stop") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(Json::Array(a))
+            if a.len() <= 4 && a.iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty())) =>
+        {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        }
+        Some(_) => {
+            return Err(Reject::param(
+                "stop",
+                "stop must be a string or an array of up to 4 non-empty strings",
+            ));
+        }
+    };
+    let mut max_tokens = None;
+    for k in max_keys {
+        if let Some(n) = integer(j, k, 1.0, 1e9)? {
+            max_tokens = max_tokens.or(Some(n as usize));
+        }
+    }
+    Ok(Params {
+        max_tokens: max_tokens.unwrap_or(usize::MAX),
+        temperature: bounded(
+            j,
+            "temperature",
+            |t| (0.0..=2.0).contains(&t),
+            "from 0 to 2",
+        )?
+        .map_or(d.temperature, |t| t as f32),
+        top_p: bounded(j, "top_p", |t| t > 0.0 && t <= 1.0, "above 0 and at most 1")?
+            .map_or(d.top_p, |t| t as f32),
+        top_k: integer(j, "top_k", 0.0, 1e6)?.map_or(d.top_k, |t| t as usize),
+        seed: integer(j, "seed", -9e15, 9e15)?.map_or(0x5eed, |s| s as i64 as u64),
+        stop,
+    })
+}
+
+#[derive(Clone, PartialEq)]
+enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+fn tool_names(tools: Option<&Json>) -> Vec<&str> {
+    tools
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Json::as_str)
+        })
+        .collect()
+}
+
+/// `tool_choice` in either the chat (`function.name`) or responses (`name`)
+/// shape, checked against the request's tools.
+fn tool_choice(j: &Json, tools: Option<&Json>) -> Result<ToolChoice, Reject> {
+    let names = tool_names(tools);
+    let choice = match j.get("tool_choice") {
+        None | Some(Json::Null) => return Ok(ToolChoice::Auto),
+        Some(Json::String(s)) => match s.as_str() {
+            "auto" => return Ok(ToolChoice::Auto),
+            "none" => return Ok(ToolChoice::None),
+            "required" => ToolChoice::Required,
+            other => {
+                return Err(Reject::param(
+                    "tool_choice",
+                    format!("tool_choice must be none, auto, required or a function, got {other}"),
+                ));
+            }
+        },
+        Some(v) if v.get("type").and_then(Json::as_str) == Some("function") => {
+            let name = v
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or(v.get("name"))
+                .and_then(Json::as_str)
+                .ok_or_else(|| Reject::param("tool_choice", "tool_choice function needs a name"))?;
+            if !names.contains(&name) {
+                return Err(Reject::param(
+                    "tool_choice",
+                    format!("tool_choice names {name}, which is not in tools"),
+                ));
+            }
+            ToolChoice::Named(name.to_string())
+        }
+        Some(_) => return Err(Reject::param("tool_choice", "tool_choice is not valid")),
+    };
+    if names.is_empty() {
+        return Err(Reject::param("tool_choice", "tool_choice needs tools"));
+    }
+    Ok(choice)
+}
+
+/// Everything one request asks the model for.
+struct Gen {
+    messages: Json,
+    tools: Option<Json>,
+    opts: RenderOptions,
+    params: Params,
+    schema: Option<Json>,
+    choice: ToolChoice,
+    n: usize,
+    stream: bool,
+}
+
+/// Rendered request queued as one job per choice.
+struct Running {
+    events: Receiver<Event>,
+    cancels: Vec<Arc<AtomicBool>>,
+    thinking: bool,
+    id: u64,
+}
+
+fn start(shared: &Shared, g: &Gen, route: &'static str) -> Result<Running, Reject> {
+    let tools = match g.choice {
+        ToolChoice::None => None,
+        _ => g.tools.as_ref(),
+    };
+    let prompt = shared
+        .template
+        .render(&g.messages, tools, &g.opts)
+        .map_err(|e| Reject::bad(e.to_string()))?;
+    let thinking = prompt.trim_end().ends_with("<think>");
+    let forced = match &g.choice {
+        ToolChoice::Required => shared.template.call_prefix(None),
+        ToolChoice::Named(n) => shared.template.call_prefix(Some(n)),
+        _ => String::new(),
+    };
+    let banned = if g.choice == ToolChoice::None {
+        vec!["<tool_call>"]
+    } else {
+        Vec::new()
+    };
+    let (tx, rx) = channel();
+    let id = shared.ids.fetch_add(1, Ordering::Relaxed);
+    let mut cancels = Vec::with_capacity(g.n);
+    for index in 0..g.n {
+        let cancel = Arc::new(AtomicBool::new(false));
+        cancels.push(Arc::clone(&cancel));
+        let mut params = g.params.clone();
+        params.seed = params.seed.wrapping_add(index as u64);
+        let job = Job {
+            id,
+            index,
+            route,
+            forced: forced.clone(),
+            banned: banned.clone(),
+            prompt: prompt.clone(),
+            params,
+            schema: g.schema.clone(),
+            thinking,
+            events: tx.clone(),
+            cancel,
+        };
+        let sent = shared
+            .jobs
+            .lock()
+            .map(|j| j.send(job).is_ok())
+            .unwrap_or(false);
+        if !sent {
+            return Err(Reject {
+                status: 503,
+                msg: "model worker stopped".into(),
+                body: error_body("model worker stopped"),
+            });
+        }
+    }
+    Ok(Running {
+        events: rx,
+        cancels,
+        thinking,
+        id,
+    })
+}
+
+impl Running {
+    fn cancel(&self) {
+        for c in &self.cancels {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Every choice's outcome, in order.
+    fn wait(&self) -> Result<Vec<Outcome>, String> {
+        let mut outs: Vec<Option<Outcome>> = (0..self.cancels.len()).map(|_| None).collect();
+        while outs.iter().any(Option::is_none) {
+            match self.events.recv() {
+                Ok(Event::Text(..)) => {}
+                Ok(Event::Done(i, Ok(o))) => outs[i] = Some(o),
+                Ok(Event::Done(_, Err(e))) => {
+                    self.cancel();
+                    return Err(e);
+                }
+                Err(_) => return Err("model worker stopped".into()),
+            }
+        }
+        Ok(outs.into_iter().flatten().collect())
+    }
+}
+
+fn parse_body(body: &[u8]) -> Result<Json, Reject> {
+    let text = str::from_utf8(body).map_err(|_| Reject::bad("body is not utf-8"))?;
+    Json::parse(text).map_err(|e| Reject::bad(format!("invalid json: {e}")))
+}
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -218,6 +815,7 @@ fn handle(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::
             )
         }
         ("POST", "/v1/chat/completions") => chat(w, req, shared, keep),
+        ("POST", "/v1/responses") => responses::handle(w, req, shared, keep),
         _ => respond(
             w,
             404,
@@ -228,79 +826,51 @@ fn handle(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::
     }
 }
 
-struct ChatRequest {
-    messages: Json,
-    tools: Option<Json>,
-    opts: RenderOptions,
-    params: Params,
-    schema: Option<Json>,
-    stream: bool,
+fn response_format(rf: Option<&Json>, param: &str) -> Result<Option<Json>, Reject> {
+    let Some(rf) = rf.filter(|v| **v != Json::Null) else {
+        return Ok(None);
+    };
+    match rf.get("type").and_then(Json::as_str) {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(Json::obj([("type", Json::str("object"))]))),
+        Some("json_schema") => rf
+            .get("json_schema")
+            .and_then(|s| s.get("schema"))
+            .or(rf.get("schema"))
+            .filter(|s| matches!(s, Json::Object(_)))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| Reject::param(param, "json_schema needs a schema object")),
+        _ => Err(Reject::param(
+            param,
+            format!("{param} type must be text, json_object or json_schema"),
+        )),
+    }
 }
 
-fn parse_chat(body: &[u8], d: &Defaults) -> Result<ChatRequest, String> {
-    let text = str::from_utf8(body).map_err(|_| "body is not utf-8".to_string())?;
-    let j = Json::parse(text).map_err(|e| format!("invalid json: {e}"))?;
+fn parse_chat(j: &Json, d: &Defaults) -> Result<Gen, Reject> {
     let messages = j
         .get("messages")
-        .filter(|m| m.as_array().is_some())
-        .cloned()
-        .ok_or("messages must be an array")?;
+        .and_then(Json::as_array)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| Reject::param("messages", "messages must be a non-empty array"))?;
     let tools = j
         .get("tools")
         .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         .cloned();
-    let kwargs = j.get("chat_template_kwargs");
-    let mut opts = RenderOptions {
-        enable_thinking: kwargs
-            .and_then(|k| k.get("enable_thinking"))
-            .and_then(Json::as_bool),
-        reasoning_effort: kwargs
-            .and_then(|k| k.get("reasoning_effort"))
-            .and_then(Json::as_str)
-            .map(str::to_string),
-    };
-    match j.get("reasoning_effort").and_then(Json::as_str) {
-        Some("none" | "minimal") => opts.enable_thinking = Some(false),
-        Some(e) => opts.reasoning_effort = Some(e.to_string()),
-        None => {}
-    }
-    let num = |k: &str| j.get(k).and_then(Json::as_f64);
-    let stop = match j.get("stop") {
-        Some(Json::String(s)) => vec![s.clone()],
-        Some(Json::Array(a)) => a
-            .iter()
-            .filter_map(|s| s.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let params = Params {
-        max_tokens: num("max_completion_tokens")
-            .or(num("max_tokens"))
-            .map_or(usize::MAX, |n| n.max(1.0) as usize),
-        temperature: num("temperature").map_or(d.temperature, |t| t as f32),
-        top_p: num("top_p").map_or(d.top_p, |t| t as f32),
-        top_k: num("top_k").map_or(d.top_k, |t| t as usize),
-        seed: num("seed").map_or(0x5eed, |s| s as u64),
-        stop,
-    };
-    let schema =
-        j.get("response_format")
-            .and_then(|rf| match rf.get("type").and_then(Json::as_str) {
-                Some("json_schema") => rf.get("json_schema").and_then(|s| s.get("schema")).cloned(),
-                Some("json_object") => Some(Json::obj([("type", Json::str("object"))])),
-                _ => None,
-            });
-    Ok(ChatRequest {
-        messages,
+    Ok(Gen {
+        messages: normalize_messages(messages)?,
+        choice: tool_choice(j, tools.as_ref())?,
         tools,
-        opts,
-        params,
-        schema,
+        opts: render_options(j, j.get("reasoning_effort").and_then(Json::as_str)),
+        params: sampling(j, d, &["max_completion_tokens", "max_tokens"])?,
+        schema: response_format(j.get("response_format"), "response_format")?,
+        n: integer(j, "n", 1.0, MAX_CHOICES)?.map_or(1, |n| n as usize),
         stream: j.get("stream").and_then(Json::as_bool).unwrap_or(false),
     })
 }
 
-fn tool_calls_json(reply: &Reply, base: u64) -> Json {
+fn tool_calls_json(reply: &chat::Reply, base: u64) -> Json {
     Json::Array(
         reply
             .tool_calls
@@ -324,7 +894,7 @@ fn tool_calls_json(reply: &Reply, base: u64) -> Json {
     )
 }
 
-fn finish_reason(out: &Outcome, reply: &Reply) -> &'static str {
+fn finish_reason(out: &Outcome, reply: &chat::Reply) -> &'static str {
     if !reply.tool_calls.is_empty() {
         "tool_calls"
     } else if out.finish == Finish::Length {
@@ -334,71 +904,37 @@ fn finish_reason(out: &Outcome, reply: &Reply) -> &'static str {
     }
 }
 
-fn usage(out: &Outcome) -> Json {
+fn usage(outs: &[Outcome]) -> Json {
+    let prompt = outs.first().map_or(0, |o| o.prompt_tokens);
+    let cached = outs.first().map_or(0, |o| o.cached_tokens);
+    let completion: usize = outs.iter().map(|o| o.completion_tokens).sum();
+    let reasoning: usize = outs.iter().map(|o| o.reasoning_tokens).sum();
     Json::obj([
-        ("prompt_tokens", Json::Number(out.prompt_tokens as f64)),
+        ("prompt_tokens", Json::Number(prompt as f64)),
         (
             "prompt_tokens_details",
-            Json::obj([("cached_tokens", Json::Number(out.cached_tokens as f64))]),
+            Json::obj([("cached_tokens", Json::Number(cached as f64))]),
         ),
+        ("completion_tokens", Json::Number(completion as f64)),
         (
-            "completion_tokens",
-            Json::Number(out.completion_tokens as f64),
+            "completion_tokens_details",
+            Json::obj([("reasoning_tokens", Json::Number(reasoning as f64))]),
         ),
-        (
-            "total_tokens",
-            Json::Number((out.prompt_tokens + out.completion_tokens) as f64),
-        ),
+        ("total_tokens", Json::Number((prompt + completion) as f64)),
     ])
 }
 
 fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Result<()> {
-    let bad = |w: &mut TcpStream, msg: String| {
-        respond(
-            w,
-            400,
-            "application/json",
-            error_body(&msg).as_bytes(),
-            keep,
-        )
+    let run = parse_body(&req.body).and_then(|j| {
+        check_model(&j, shared)?;
+        let g = parse_chat(&j, &shared.defaults)?;
+        Ok((g.stream, start(shared, &g, "chat")?))
+    });
+    let (stream, run) = match run {
+        Ok(r) => r,
+        Err(r) => return r.send(w, keep),
     };
-    let cr = match parse_chat(&req.body, &shared.defaults) {
-        Ok(cr) => cr,
-        Err(msg) => return bad(w, msg),
-    };
-    let prompt = match shared
-        .template
-        .render(&cr.messages, cr.tools.as_ref(), &cr.opts)
-    {
-        Ok(p) => p,
-        Err(e) => return bad(w, e.to_string()),
-    };
-    let thinking = prompt.trim_end().ends_with("<think>");
-    let (tx, rx) = channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let job = Job {
-        prompt,
-        params: cr.params,
-        schema: cr.schema,
-        thinking,
-        events: tx,
-        cancel: Arc::clone(&cancel),
-    };
-    let sent = shared
-        .jobs
-        .lock()
-        .map(|j| j.send(job).is_ok())
-        .unwrap_or(false);
-    if !sent {
-        return respond(
-            w,
-            503,
-            "application/json",
-            error_body("model worker stopped").as_bytes(),
-            keep,
-        );
-    }
-    let id = shared.ids.fetch_add(1, Ordering::Relaxed);
+    let (id, thinking, n) = (run.id, run.thinking, run.cancels.len());
     let base = |object: &str| {
         vec![
             ("id".to_string(), Json::str(format!("chatcmpl-{id}"))),
@@ -407,16 +943,8 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
             ("model".to_string(), Json::str(&shared.name)),
         ]
     };
-    if !cr.stream {
-        let mut text = String::new();
-        let out = loop {
-            match rx.recv() {
-                Ok(Event::Text(t)) => text.push_str(&t),
-                Ok(Event::Done(r)) => break r,
-                Err(_) => break Err("model worker stopped".into()),
-            }
-        };
-        let out = match out {
+    if !stream {
+        let outs = match run.wait() {
             Ok(o) => o,
             Err(msg) => {
                 return respond(
@@ -428,25 +956,31 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
                 );
             }
         };
-        let reply = parse_reply(&out.text, thinking);
-        let mut msg = vec![
-            ("role".to_string(), Json::str("assistant")),
-            ("content".to_string(), Json::str(&reply.content)),
-        ];
-        if let Some(r) = &reply.reasoning {
-            msg.push(("reasoning_content".to_string(), Json::str(r)));
-        }
-        if !reply.tool_calls.is_empty() {
-            msg.push(("tool_calls".to_string(), tool_calls_json(&reply, id)));
-        }
-        let choice = Json::obj([
-            ("index", Json::Number(0.0)),
-            ("message", Json::Object(msg)),
-            ("finish_reason", Json::str(finish_reason(&out, &reply))),
-        ]);
+        let choices = outs
+            .iter()
+            .enumerate()
+            .map(|(i, out)| {
+                let reply = parse_reply(&out.text, thinking);
+                let mut msg = vec![
+                    ("role".to_string(), Json::str("assistant")),
+                    ("content".to_string(), Json::str(&reply.content)),
+                ];
+                if let Some(r) = &reply.reasoning {
+                    msg.push(("reasoning_content".to_string(), Json::str(r)));
+                }
+                if !reply.tool_calls.is_empty() {
+                    msg.push(("tool_calls".to_string(), tool_calls_json(&reply, id)));
+                }
+                Json::obj([
+                    ("index", Json::Number(i as f64)),
+                    ("message", Json::Object(msg)),
+                    ("finish_reason", Json::str(finish_reason(out, &reply))),
+                ])
+            })
+            .collect();
         let mut body = base("chat.completion");
-        body.push(("choices".to_string(), Json::Array(vec![choice])));
-        body.push(("usage".to_string(), usage(&out)));
+        body.push(("choices".to_string(), Json::Array(choices)));
+        body.push(("usage".to_string(), usage(&outs)));
         return respond(
             w,
             200,
@@ -457,67 +991,86 @@ fn chat(w: &mut TcpStream, req: &Request, shared: &Shared, keep: bool) -> io::Re
     }
 
     let mut es = EventStream::start(w)?;
-    let chunk = |delta: Json, finish: Option<&str>| {
+    let chunk = |i: usize, delta: Json, finish: Option<&str>| {
         let mut c = base("chat.completion.chunk");
         let choice = Json::obj([
-            ("index", Json::Number(0.0)),
+            ("index", Json::Number(i as f64)),
             ("delta", delta),
             ("finish_reason", finish.map_or(Json::Null, Json::str)),
         ]);
         c.push(("choices".to_string(), Json::Array(vec![choice])));
-        Json::Object(c).to_string()
+        c
     };
-    let mut split = Splitter::new(thinking);
-    let mut alive = es
-        .send(&chunk(Json::obj([("role", Json::str("assistant"))]), None))
-        .is_ok();
-    let emit = |es: &mut EventStream<'_>, parts: Vec<(&'static str, String)>| -> bool {
-        parts.into_iter().all(|(field, text)| {
-            es.send(&chunk(
-                Json::Object(vec![(field.to_string(), Json::str(text))]),
+    let mut split: Vec<Splitter> = (0..n).map(|_| Splitter::new(thinking)).collect();
+    let mut alive = (0..n).all(|i| {
+        es.send(
+            &Json::Object(chunk(
+                i,
+                Json::obj([("role", Json::str("assistant"))]),
                 None,
             ))
+            .to_string(),
+        )
+        .is_ok()
+    });
+    let emit = |es: &mut EventStream<'_>, i: usize, parts: Vec<(&'static str, String)>| -> bool {
+        parts.into_iter().all(|(field, text)| {
+            es.send(
+                &Json::Object(chunk(
+                    i,
+                    Json::Object(vec![(field.to_string(), Json::str(text))]),
+                    None,
+                ))
+                .to_string(),
+            )
             .is_ok()
         })
     };
-    let out = loop {
-        match rx.recv() {
-            Ok(Event::Text(t)) => {
-                if alive && !emit(&mut es, split.push(&t)) {
-                    alive = false;
-                    cancel.store(true, Ordering::Relaxed);
+    let mut outs: Vec<Option<Outcome>> = (0..n).map(|_| None).collect();
+    let failed = loop {
+        if !alive {
+            run.cancel();
+            return Ok(());
+        }
+        if outs.iter().all(Option::is_some) {
+            break None;
+        }
+        match run.events.recv() {
+            Ok(Event::Text(i, t)) => alive = emit(&mut es, i, split[i].push(&t)),
+            Ok(Event::Done(i, Ok(out))) => {
+                alive = emit(&mut es, i, split[i].finish());
+                let reply = parse_reply(&out.text, thinking);
+                if alive && !reply.tool_calls.is_empty() {
+                    alive = es
+                        .send(
+                            &Json::Object(chunk(
+                                i,
+                                Json::obj([("tool_calls", tool_calls_json(&reply, id))]),
+                                None,
+                            ))
+                            .to_string(),
+                        )
+                        .is_ok();
                 }
+                let mut last = chunk(
+                    i,
+                    Json::Object(Vec::new()),
+                    Some(finish_reason(&out, &reply)),
+                );
+                outs[i] = Some(out);
+                if outs.iter().all(Option::is_some) {
+                    let all: Vec<Outcome> = outs.iter().flatten().cloned().collect();
+                    last.push(("usage".to_string(), usage(&all)));
+                }
+                alive = alive && es.send(&Json::Object(last).to_string()).is_ok();
             }
-            Ok(Event::Done(r)) => break r,
-            Err(_) => break Err("model worker stopped".into()),
+            Ok(Event::Done(_, Err(e))) => break Some(e),
+            Err(_) => break Some("model worker stopped".into()),
         }
     };
-    if !alive {
-        return Ok(());
-    }
-    match out {
-        Ok(out) => {
-            emit(&mut es, split.finish());
-            let reply = parse_reply(&out.text, thinking);
-            if !reply.tool_calls.is_empty() {
-                es.send(&chunk(
-                    Json::obj([("tool_calls", tool_calls_json(&reply, id))]),
-                    None,
-                ))?;
-            }
-            let mut last = base("chat.completion.chunk");
-            last.push((
-                "choices".to_string(),
-                Json::Array(vec![Json::obj([
-                    ("index", Json::Number(0.0)),
-                    ("delta", Json::Object(Vec::new())),
-                    ("finish_reason", Json::str(finish_reason(&out, &reply))),
-                ])]),
-            ));
-            last.push(("usage".to_string(), usage(&out)));
-            es.send(&Json::Object(last).to_string())?;
-        }
-        Err(msg) => es.send(&error_body(&msg))?,
+    if let Some(msg) = failed {
+        run.cancel();
+        es.send(&error_body(&msg))?;
     }
     es.send("[DONE]")?;
     es.finish()
@@ -631,5 +1184,47 @@ impl Splitter {
             break;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_requests_outside_openai_contract() {
+        let d = Defaults {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+        };
+        let req = |extra: &str| {
+            Json::parse(&format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"ping"}}}}]{extra}}}"#
+            ))
+            .unwrap()
+        };
+        for bad in [
+            r#","temperature":-1"#,
+            r#","top_p":2"#,
+            r#","n":0"#,
+            r#","stop":42"#,
+            r#","response_format":{"type":"xml"}"#,
+            r#","max_tokens":0"#,
+            r#","max_tokens":-3"#,
+            r#","max_tokens":1.5"#,
+            r#","max_tokens":-1,"max_completion_tokens":1"#,
+            r#","tool_choice":{"type":"function","function":{"name":"pong"}}"#,
+        ] {
+            assert!(parse_chat(&req(bad), &d).is_err(), "{bad}");
+        }
+        let ok = parse_chat(
+            &req(r#","n":2,"max_tokens":5,"tool_choice":{"type":"function","function":{"name":"ping"}}"#),
+            &d,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!((ok.n, ok.params.max_tokens), (2, 5));
+        assert!(ok.choice == ToolChoice::Named("ping".into()));
     }
 }

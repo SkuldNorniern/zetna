@@ -147,7 +147,14 @@ impl<'a> EventStream<'a> {
     }
 
     pub fn send(&mut self, data: &str) -> io::Result<()> {
-        let event = format!("data: {data}\n\n");
+        self.write(&format!("data: {data}\n\n"))
+    }
+
+    pub fn send_event(&mut self, name: &str, data: &str) -> io::Result<()> {
+        self.write(&format!("event: {name}\ndata: {data}\n\n"))
+    }
+
+    fn write(&mut self, event: &str) -> io::Result<()> {
         write!(self.w, "{:x}\r\n{event}\r\n", event.len())?;
         self.w.flush()
     }

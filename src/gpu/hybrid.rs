@@ -1,4 +1,3 @@
-use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +7,7 @@ use zengpu_hal::{BufferHandle, GpuDevice, GpuError, PipelineHandle, Scalar, Subm
 use super::GpuModelError;
 use super::dense::{AttnShape, CHUNK, MAX_SPLITS, attention};
 use super::kernels;
-use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, Plan, Weight, flat};
+use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_BATCH, Plan, Weight, flat};
 use crate::gguf::GgufFile;
 use crate::model::HybridConfig;
 
@@ -95,8 +94,8 @@ struct Scratch {
     gate: BufferHandle,
     up: BufferHandle,
     act: BufferHandle,
-    last: BufferHandle,
     ids: BufferHandle,
+    meta: BufferHandle,
     part: BufferHandle,
     best: BufferHandle,
     best_at: BufferHandle,
@@ -126,13 +125,39 @@ pub struct HybridGpuModel {
     pub cfg: HybridConfig,
     stages: Vec<Stage>,
     ctx: usize,
+    seqs: Vec<Seq>,
+}
+
+struct Seq {
     pos: usize,
     /// Position each recurrent-state snapshot slot holds.
-    slots: [Option<usize>; SNAPSHOTS],
+    snaps: [Option<usize>; SNAPSHOTS],
     marks: Vec<usize>,
 }
 
-const SNAPSHOTS: usize = 8;
+/// Next token of every decoded row, and their logits when asked for.
+pub struct Decoded {
+    pub next: Vec<u32>,
+    pub logits: Option<Vec<f32>>,
+}
+
+const SNAPSHOTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Sequence and start position when every row continues one sequence.
+    prefill: Option<(u32, u32)>,
+    len: u32,
+    head: bool,
+    ctx: u32,
+}
+
+struct Chunk {
+    ids: Vec<u32>,
+    meta: Vec<u32>,
+    shape: Shape,
+    snap: Option<(usize, usize)>,
+}
 
 /// First block of each stage, splitting block weight bytes evenly.
 fn split_points(g: &GgufFile, blocks: usize, stages: usize) -> Vec<usize> {
@@ -158,13 +183,20 @@ fn split_points(g: &GgufFile, blocks: usize, stages: usize) -> Vec<usize> {
     starts
 }
 
+fn bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
 impl HybridGpuModel {
+    /// `seqs` independent sequences of up to `ctx` tokens each.
     pub fn load(
         devices: &[Arc<dyn GpuDevice>],
         g: &GgufFile,
         ctx: usize,
+        seqs: usize,
     ) -> Result<Self, GpuModelError> {
         let c = HybridConfig::from_gguf(g)?;
+        let seqs = seqs.clamp(1, MAX_BATCH);
         let starts = split_points(g, c.blocks, devices.len().max(1));
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
@@ -175,6 +207,7 @@ impl HybridGpuModel {
                 g,
                 &c,
                 ctx,
+                seqs,
                 start..end,
                 si == 0,
                 last,
@@ -184,103 +217,95 @@ impl HybridGpuModel {
             cfg: c,
             stages,
             ctx,
-            pos: 0,
-            slots: [None; SNAPSHOTS],
-            marks: Vec::new(),
+            seqs: (0..seqs)
+                .map(|_| Seq {
+                    pos: 0,
+                    snaps: [None; SNAPSHOTS],
+                    marks: Vec::new(),
+                })
+                .collect(),
         };
-        model.reset()?;
+        for seq in 0..seqs {
+            model.reset(seq)?;
+        }
         Ok(model)
     }
 
-    /// Keep the first `keep` tokens of the context if a recurrent-state
-    /// snapshot allows it; returns the position the model now resumes from.
-    pub fn rewind(&mut self, keep: usize) -> Result<usize, GpuModelError> {
-        if keep >= self.pos {
-            return Ok(self.pos);
+    pub fn seqs(&self) -> usize {
+        self.seqs.len()
+    }
+
+    /// Keep the first `keep` tokens of `seq` if a recurrent-state snapshot
+    /// allows it; returns the position the sequence now resumes from.
+    pub fn rewind(&mut self, seq: usize, keep: usize) -> Result<usize, GpuModelError> {
+        let s = &mut self.seqs[seq];
+        if keep >= s.pos {
+            return Ok(s.pos);
         }
-        for slot in &mut self.slots {
-            if slot.is_some_and(|p| p > keep) {
-                *slot = None;
+        for snap in &mut s.snaps {
+            if snap.is_some_and(|p| p > keep) {
+                *snap = None;
             }
         }
         let best = (0..SNAPSHOTS)
-            .filter_map(|i| self.slots[i].map(|p| (p, i)))
+            .filter_map(|i| s.snaps[i].map(|p| (p, i)))
             .max();
         match best {
-            Some((pos, _)) if pos == self.pos => Ok(pos),
+            Some((pos, _)) if pos == s.pos => Ok(pos),
             Some((pos, slot)) => {
+                s.pos = pos;
                 for st in &self.stages {
                     let mut plan = Plan::new(&st.k, 1);
-                    st.snapshot(&mut plan, slot, true);
+                    st.snapshot(&mut plan, seq, slot, true);
                     st.gpu.submit(&plan.ops)?;
                 }
-                self.pos = pos;
                 Ok(pos)
             }
             None => {
-                self.reset()?;
+                self.reset(seq)?;
                 Ok(0)
             }
         }
     }
 
-    pub fn reset(&mut self) -> Result<(), GpuModelError> {
-        self.pos = 0;
-        self.slots = [None; SNAPSHOTS];
-        let c = &self.cfg;
-        let channels = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim;
-        let hist = vec![0u8; (c.conv_kernel - 1) * channels * 4];
-        let state = vec![0u8; c.v_heads * c.k_dim * c.v_dim * 4];
+    pub fn reset(&mut self, seq: usize) -> Result<(), GpuModelError> {
+        let s = &mut self.seqs[seq];
+        s.pos = 0;
+        s.snaps = [None; SNAPSHOTS];
         for st in &self.stages {
             for b in &st.blocks {
                 if let Mixer::DeltaNet(n) = &b.mixer {
-                    st.gpu.device.write_buffer(n.hist, 0, &hist)?;
-                    st.gpu.device.write_buffer(n.state, 0, &state)?;
+                    let d = &st.gpu.device;
+                    d.write_buffer(
+                        n.hist,
+                        seq as u64 * n.hist_bytes,
+                        &vec![0u8; n.hist_bytes as usize],
+                    )?;
+                    d.write_buffer(
+                        n.state,
+                        seq as u64 * n.state_bytes,
+                        &vec![0u8; n.state_bytes as usize],
+                    )?;
                 }
             }
         }
         Ok(())
     }
 
-    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
-        let marks = mem::take(&mut self.marks);
-        self.run(tokens, false, &marks)?;
-        let last = self.last();
-        Ok(last.gpu.read_f32(last.s.logits, self.cfg.vocab)?)
+    /// Snapshot state of `seq` at these absolute positions during its next
+    /// prefill, so a later prompt sharing exactly that prefix resumes there.
+    pub fn set_marks(&mut self, seq: usize, marks: Vec<usize>) {
+        self.seqs[seq].marks = marks;
     }
 
-    pub fn forward_argmax(&mut self, tokens: &[u32]) -> Result<u32, GpuModelError> {
-        let marks = mem::take(&mut self.marks);
-        self.run(tokens, true, &marks)?;
-        let last = self.last();
-        Ok(last.gpu.argmax(last.s.best, last.s.best_at)?)
-    }
-
-    /// Snapshot state at these absolute positions during the next prefill,
-    /// so a later prompt sharing exactly that prefix resumes there.
-    pub fn set_marks(&mut self, marks: Vec<usize>) {
-        self.marks = marks;
-    }
-
-    fn last(&self) -> &Stage {
-        &self.stages[self.stages.len() - 1]
-    }
-
-    fn run(&mut self, tokens: &[u32], argmax: bool, marks: &[usize]) -> Result<(), GpuModelError> {
-        if self.pos + tokens.len() > self.ctx {
+    /// Feed `tokens` to `seq` without computing logits.
+    pub fn prefill(&mut self, seq: usize, tokens: &[u32]) -> Result<(), GpuModelError> {
+        let start = self.seqs[seq].pos;
+        if start + tokens.len() > self.ctx {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
-        let h = self.cfg.hidden;
-        let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
-        let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
-            if let Some(s) = sub.take() {
-                s.wait(Duration::MAX)?;
-            }
-            Ok(())
-        };
-        let snapshot = tokens.len() > 1;
-        let start = self.pos;
-        let mut bounds = Vec::new();
+        let marks = self.seqs[seq].marks.clone();
+        let mut chunks = Vec::new();
         let mut at = 0;
         while at < tokens.len() {
             let mut end = (at + CHUNK).min(tokens.len());
@@ -292,18 +317,100 @@ impl HybridGpuModel {
             {
                 end = m;
             }
-            bounds.push(at..end);
+            let pos0 = (start + at) as u32;
+            let snaps = &self.seqs[seq].snaps;
+            let slot = (0..SNAPSHOTS)
+                .min_by_key(|&i| snaps[i].map_or(0, |p| p + 1))
+                .unwrap_or(0);
+            chunks.push(Chunk {
+                ids: tokens[at..end].to_vec(),
+                meta: (pos0..pos0 + (end - at) as u32)
+                    .flat_map(|p| [p, seq as u32])
+                    .collect(),
+                shape: Shape {
+                    prefill: Some((seq as u32, pos0)),
+                    len: (start + end) as u32,
+                    head: false,
+                    ctx: self.ctx as u32,
+                },
+                snap: Some((seq, slot)),
+            });
+            self.seqs[seq].snaps[slot] = Some(start + end);
             at = end;
         }
-        for range in bounds {
-            let chunk = &tokens[range];
-            let n = chunk.len();
-            let pos = self.pos as u32;
-            let slot = snapshot.then(|| {
-                (0..SNAPSHOTS)
-                    .min_by_key(|&i| self.slots[i].map_or(0, |p| p + 1))
-                    .unwrap_or(0)
-            });
+        self.run(chunks)?;
+        self.seqs[seq].pos += tokens.len();
+        Ok(())
+    }
+
+    /// One token for each `(seq, token)` row in a single forward pass.
+    pub fn decode(
+        &mut self,
+        rows: &[(usize, u32)],
+        logits: bool,
+    ) -> Result<Decoded, GpuModelError> {
+        assert!(!rows.is_empty() && rows.len() <= MAX_BATCH);
+        if rows.iter().any(|&(s, _)| self.seqs[s].pos >= self.ctx) {
+            return Err(GpuModelError::ContextFull(self.ctx));
+        }
+        let len = rows.iter().map(|&(s, _)| self.seqs[s].pos + 1).max();
+        self.run(vec![Chunk {
+            ids: rows.iter().map(|&(_, t)| t).collect(),
+            meta: rows
+                .iter()
+                .flat_map(|&(s, _)| [self.seqs[s].pos as u32, s as u32])
+                .collect(),
+            shape: Shape {
+                prefill: None,
+                len: len.unwrap_or(1) as u32,
+                head: true,
+                ctx: self.ctx as u32,
+            },
+            snap: None,
+        }])?;
+        for &(s, _) in rows {
+            self.seqs[s].pos += 1;
+        }
+        let last = self.last();
+        let next = last
+            .gpu
+            .argmax_rows(last.s.best, last.s.best_at, rows.len())?;
+        let logits = if logits {
+            Some(
+                last.gpu
+                    .read_f32(last.s.logits, rows.len() * self.cfg.vocab)?,
+            )
+        } else {
+            None
+        };
+        Ok(Decoded { next, logits })
+    }
+
+    /// Logits after feeding `tokens` to sequence 0.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
+        let Some((last, head)) = tokens.split_last() else {
+            return Ok(Vec::new());
+        };
+        self.prefill(0, head)?;
+        Ok(self.decode(&[(0, *last)], true)?.logits.unwrap_or_default())
+    }
+
+    fn last(&self) -> &Stage {
+        &self.stages[self.stages.len() - 1]
+    }
+
+    fn run(&mut self, chunks: Vec<Chunk>) -> Result<(), GpuModelError> {
+        let h = self.cfg.hidden;
+        let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
+        let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
+            if let Some(s) = sub.take() {
+                s.wait(Duration::MAX)?;
+            }
+            Ok(())
+        };
+        for ch in chunks {
+            let n = ch.ids.len();
+            let meta = bytes(&ch.meta);
             for si in 0..self.stages.len() {
                 let x = if si == 0 {
                     None
@@ -320,25 +427,16 @@ impl HybridGpuModel {
                 let st = &self.stages[si];
                 match x {
                     Some(x) => st.gpu.device.write_buffer(st.s.x, 0, &x)?,
-                    None => {
-                        let ids: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
-                        st.gpu.device.write_buffer(st.s.ids, 0, &ids)?;
-                    }
+                    None => st.gpu.device.write_buffer(st.s.ids, 0, &bytes(&ch.ids))?,
                 }
+                st.gpu.device.write_buffer(st.s.meta, 0, &meta)?;
                 let mut plan = Plan::new(&st.k, n as u32);
                 plan.dequant = st.dequant;
-                st.plan(&mut plan, &self.cfg, pos);
-                if argmax && st.head.is_some() {
-                    plan.argmax(st.s.logits, st.s.best, st.s.best_at, self.cfg.vocab as u32);
-                }
-                if let Some(slot) = slot {
-                    st.snapshot(&mut plan, slot, false);
+                st.plan(&mut plan, &self.cfg, ch.shape);
+                if let Some((seq, slot)) = ch.snap {
+                    st.snapshot(&mut plan, seq, slot, false);
                 }
                 pending[si] = Some(st.gpu.submit_async(&plan.ops)?);
-            }
-            self.pos += n;
-            if let Some(slot) = slot {
-                self.slots[slot] = Some(self.pos);
             }
         }
         for sub in &mut pending {
@@ -349,11 +447,13 @@ impl HybridGpuModel {
 }
 
 impl Stage {
+    #[allow(clippy::too_many_arguments)]
     fn load(
         device: Arc<dyn GpuDevice>,
         g: &GgufFile,
         c: &HybridConfig,
         ctx: usize,
+        seqs: usize,
         range: Range<usize>,
         first: bool,
         last: bool,
@@ -375,8 +475,8 @@ impl Stage {
                     o: gpu.upload(g, &name("attn_output.weight"))?,
                     q_norm: gpu.upload_f32(g, &name("attn_q_norm.weight"))?,
                     k_norm: gpu.upload_f32(g, &name("attn_k_norm.weight"))?,
-                    keys: gpu.buffer(ctx * kv_row)?,
-                    values: gpu.buffer(ctx * kv_row)?,
+                    keys: gpu.buffer(seqs * ctx * kv_row)?,
+                    values: gpu.buffer(seqs * ctx * kv_row)?,
                 })
             } else {
                 Mixer::DeltaNet(DeltaNet {
@@ -389,8 +489,8 @@ impl Stage {
                     dt: gpu.upload_f32(g, &name("ssm_dt.bias"))?,
                     conv: gpu.upload_f32(g, &name("ssm_conv1d.weight"))?,
                     norm: gpu.upload_f32(g, &name("ssm_norm.weight"))?,
-                    hist: gpu.buffer((c.conv_kernel - 1) * channels * 4)?,
-                    state: gpu.buffer(c.v_heads * c.k_dim * c.v_dim * 4)?,
+                    hist: gpu.buffer(seqs * (c.conv_kernel - 1) * channels * 4)?,
+                    state: gpu.buffer(seqs * c.v_heads * c.k_dim * c.v_dim * 4)?,
                     hist_bytes: ((c.conv_kernel - 1) * channels * 4) as u64,
                     state_bytes: (c.v_heads * c.k_dim * c.v_dim * 4) as u64,
                 })
@@ -445,12 +545,12 @@ impl Stage {
             gate: gpu.buffer(rows(c.ffn))?,
             up: gpu.buffer(rows(c.ffn))?,
             act: gpu.buffer(rows(c.ffn))?,
-            last: gpu.buffer(c.hidden * 4)?,
             ids: gpu.buffer(rows(1))?,
-            part: gpu.buffer(c.heads * MAX_SPLITS as usize * (c.head_dim + 2) * 4)?,
-            best: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
-            best_at: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
-            logits: gpu.buffer(c.vocab * 4)?,
+            meta: gpu.buffer(rows(2))?,
+            part: gpu.buffer(MAX_BATCH * c.heads * MAX_SPLITS as usize * (c.head_dim + 2) * 4)?,
+            best: gpu.buffer(MAX_BATCH * ARGMAX_GROUPS as usize * 4)?,
+            best_at: gpu.buffer(MAX_BATCH * ARGMAX_GROUPS as usize * 4)?,
+            logits: gpu.buffer(MAX_BATCH * c.vocab * 4)?,
         };
         let dequant = match gpu.widest {
             0 => None,
@@ -463,7 +563,7 @@ impl Stage {
             .sum();
         let snap = match snap_bytes {
             0 => None,
-            bytes => Some(gpu.buffer(bytes as usize * SNAPSHOTS)?),
+            bytes => Some(gpu.buffer(bytes as usize * SNAPSHOTS * seqs)?),
         };
         Ok(Self {
             snap,
@@ -479,18 +579,19 @@ impl Stage {
         })
     }
 
-    /// Copy every delta-net block's conv history and state into snapshot
-    /// `slot`, or back out of it.
-    fn snapshot(&self, p: &mut Plan<'_>, slot: usize, restore: bool) {
+    /// Copy every delta-net block's conv history and state of `seq` into
+    /// snapshot `slot`, or back out of it.
+    fn snapshot(&self, p: &mut Plan<'_>, seq: usize, slot: usize, restore: bool) {
         let Some(snap) = self.snap else { return };
-        let mut at = slot as u64 * self.snap_bytes;
+        let mut at = (seq * SNAPSHOTS + slot) as u64 * self.snap_bytes;
         for b in &self.blocks {
             if let Mixer::DeltaNet(n) = &b.mixer {
                 for (buf, len) in [(n.hist, n.hist_bytes), (n.state, n.state_bytes)] {
+                    let live = seq as u64 * len;
                     if restore {
-                        p.copy_to(snap, at, buf, 0, len);
+                        p.copy_to(snap, at, buf, live, len);
                     } else {
-                        p.copy_to(buf, 0, snap, at, len);
+                        p.copy_to(buf, live, snap, at, len);
                     }
                     at += len;
                 }
@@ -498,7 +599,7 @@ impl Stage {
         }
     }
 
-    fn plan(&self, p: &mut Plan<'_>, c: &HybridConfig, pos: u32) {
+    fn plan(&self, p: &mut Plan<'_>, c: &HybridConfig, shape: Shape) {
         let (s, n) = (&self.s, p.n);
         let h = c.hidden as u32;
         let eps = c.norm_eps;
@@ -508,8 +609,8 @@ impl Stage {
         p.rms(s.x, self.blocks[0].attn_norm, s.normed, h, n, eps);
         for (li, b) in self.blocks.iter().enumerate() {
             match &b.mixer {
-                Mixer::Attention(a) => self.attention(p, a, c, pos),
-                Mixer::DeltaNet(d) => self.delta_net(p, d, c),
+                Mixer::Attention(a) => self.attention(p, a, c, shape),
+                Mixer::DeltaNet(d) => self.delta_net(p, d, c, shape),
             }
             p.add_rms(s.x, s.tmp, b.post_norm, s.normed, h, eps);
             let ffn = c.ffn as u32;
@@ -520,14 +621,15 @@ impl Stage {
                 None => p.add(s.x, s.tmp, n * h),
             }
         }
-        if let Some(head) = &self.head {
-            p.copy(s.x, u64::from((n - 1) * h) * 4, s.last, u64::from(h) * 4);
-            p.rms(s.last, head.out_norm, s.normed, h, 1, eps);
-            p.gemv(head.output, s.normed, s.logits, c.vocab as u32, h);
+        if let (Some(head), true) = (&self.head, shape.head) {
+            let vocab = c.vocab as u32;
+            p.rms(s.x, head.out_norm, s.normed, h, n, eps);
+            p.matmul(head.output, s.normed, s.logits, vocab, h);
+            p.argmax(s.logits, s.best, s.best_at, vocab, n);
         }
     }
 
-    fn attention(&self, p: &mut Plan<'_>, a: &Attention, c: &HybridConfig, pos: u32) {
+    fn attention(&self, p: &mut Plan<'_>, a: &Attention, c: &HybridConfig, shape: Shape) {
         let (s, n, hk) = (&self.s, p.n, &self.hk);
         let h = c.hidden as u32;
         let d = c.head_dim as u32;
@@ -542,12 +644,11 @@ impl Stage {
         );
         p.launch(
             hk.split,
-            &[s.qg, s.q, a.q_norm, s.k, a.k_norm],
+            &[s.qg, s.q, a.q_norm, s.k, a.k_norm, s.meta],
             vec![
                 Scalar::U32(d),
                 Scalar::U32(c.heads as u32),
                 Scalar::U32(c.kv_heads as u32),
-                Scalar::U32(pos),
                 Scalar::U32(c.rope_dims as u32),
                 Scalar::F32(c.rope_base),
                 Scalar::F32(c.norm_eps),
@@ -556,10 +657,15 @@ impl Stage {
         );
         p.launch(
             p.k.store_kv,
-            &[s.k, s.v, a.keys, a.values],
-            vec![Scalar::U32(n * kvd), Scalar::U32(pos * kvd)],
+            &[s.k, s.v, a.keys, a.values, s.meta],
+            vec![
+                Scalar::U32(n * kvd),
+                Scalar::U32(kvd),
+                Scalar::U32(shape.ctx),
+            ],
             flat(n * kvd),
         );
+        let (seq, pos) = shape.prefill.unwrap_or((0, 0));
         attention(
             p,
             s.q,
@@ -567,15 +673,19 @@ impl Stage {
             a.values,
             s.attn,
             s.part,
+            s.meta,
             AttnShape {
                 pos,
+                base: seq * shape.ctx,
+                ctx: shape.ctx,
+                batch: shape.prefill.is_none(),
                 heads: c.heads as u32,
                 kv_heads: c.kv_heads as u32,
                 d,
                 group: (c.heads / c.kv_heads) as u32,
                 kv_stride: kvd,
                 scale: 1.0 / (c.head_dim as f32).sqrt(),
-                len: pos + n,
+                len: shape.len,
             },
         );
         p.launch(
@@ -587,8 +697,12 @@ impl Stage {
         p.matmul(a.o, s.attn, s.tmp, h, qd);
     }
 
-    fn delta_net(&self, p: &mut Plan<'_>, d: &DeltaNet, c: &HybridConfig) {
+    fn delta_net(&self, p: &mut Plan<'_>, d: &DeltaNet, c: &HybridConfig, shape: Shape) {
         let (s, n, hk) = (&self.s, p.n, &self.hk);
+        let (groups, steps) = match shape.prefill {
+            Some(_) => (1, n),
+            None => (n, 1),
+        };
         let h = c.hidden as u32;
         let (kd, vd) = ((c.k_heads * c.k_dim) as u32, (c.v_heads * c.v_dim) as u32);
         let channels = 2 * kd + vd;
@@ -597,9 +711,9 @@ impl Stage {
         p.matmuls(&[(d.alpha, s.alpha, vh), (d.beta, s.beta, vh)], s.normed, h);
         p.launch(
             hk.conv,
-            &[s.mixed, d.conv, d.hist, s.conv],
-            vec![Scalar::U32(n), Scalar::U32(channels)],
-            flat(channels),
+            &[s.mixed, d.conv, d.hist, s.conv, s.meta],
+            vec![Scalar::U32(steps), Scalar::U32(channels)],
+            [channels.div_ceil(256), groups, 1],
         );
         for (offset, scale) in [(0, 1.0 / (c.k_dim as f32).sqrt()), (kd, 1.0)] {
             p.launch(
@@ -624,14 +738,14 @@ impl Stage {
         );
         p.launch(
             hk.delta,
-            &[s.conv, s.alpha, s.beta, d.state, s.o],
+            &[s.conv, s.alpha, s.beta, d.state, s.o, s.meta],
             vec![
-                Scalar::U32(n),
+                Scalar::U32(steps),
                 Scalar::U32(c.k_heads as u32),
                 Scalar::U32(vh),
                 Scalar::U32(channels),
             ],
-            [vh, 1, 1],
+            [vh, groups, 1],
         );
         p.launch(
             hk.gated_rms,

@@ -7,7 +7,7 @@ use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, Plan, Weight, flat};
 use crate::gguf::GgufFile;
 use crate::model::DenseConfig;
 
-pub(super) const CHUNK: usize = 2048;
+pub const CHUNK: usize = 2048;
 pub(super) const MAX_SPLITS: u32 = 64;
 
 struct Block {
@@ -39,6 +39,7 @@ struct Scratch {
     act: BufferHandle,
     last: BufferHandle,
     ids: BufferHandle,
+    meta: BufferHandle,
     part: BufferHandle,
     best: BufferHandle,
     best_at: BufferHandle,
@@ -106,6 +107,7 @@ impl GpuModel {
             act: gpu.buffer(rows(cfg.ffn))?,
             last: gpu.buffer(cfg.hidden * 4)?,
             ids: gpu.buffer(rows(1))?,
+            meta: gpu.buffer(rows(2))?,
             part: gpu.buffer(cfg.heads * MAX_SPLITS as usize * (cfg.head_dim + 2) * 4)?,
             best: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
             best_at: gpu.buffer(ARGMAX_GROUPS as usize * 4)?,
@@ -139,6 +141,13 @@ impl GpuModel {
         self.forward(&[token])
     }
 
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), GpuModelError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.run(tokens, false)
+    }
+
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
         self.run(tokens, false)?;
         Ok(self.gpu.read_f32(self.s.logits, self.cfg.vocab)?)
@@ -156,6 +165,11 @@ impl GpuModel {
         for chunk in tokens.chunks(CHUNK) {
             let ids: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
             self.gpu.device.write_buffer(self.s.ids, 0, &ids)?;
+            let meta: Vec<u8> = (self.pos..self.pos + chunk.len())
+                .flat_map(|p| [p as u32, 0])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            self.gpu.device.write_buffer(self.s.meta, 0, &meta)?;
             let mut plan = Plan::new(&self.k, chunk.len() as u32);
             self.plan(&mut plan);
             if argmax {
@@ -164,6 +178,7 @@ impl GpuModel {
                     self.s.best,
                     self.s.best_at,
                     self.cfg.vocab as u32,
+                    1,
                 );
             }
             self.gpu.submit(&plan.ops)?;
@@ -197,12 +212,11 @@ impl GpuModel {
             );
             p.launch(
                 k.head,
-                &[s.q, b.q_norm, s.k, b.k_norm],
+                &[s.q, b.q_norm, s.k, b.k_norm, s.meta],
                 vec![
                     Scalar::U32(d),
                     Scalar::U32(c.heads as u32),
                     Scalar::U32(c.kv_heads as u32),
-                    Scalar::U32(pos),
                     Scalar::F32(c.rope_base),
                     Scalar::F32(eps),
                 ],
@@ -210,8 +224,12 @@ impl GpuModel {
             );
             p.launch(
                 k.store_kv,
-                &[s.k, s.v, b.keys, b.values],
-                vec![Scalar::U32(n * kvd), Scalar::U32(pos * kvd)],
+                &[s.k, s.v, b.keys, b.values, s.meta],
+                vec![
+                    Scalar::U32(n * kvd),
+                    Scalar::U32(kvd),
+                    Scalar::U32(self.ctx as u32),
+                ],
                 flat(n * kvd),
             );
             attention(
@@ -221,8 +239,12 @@ impl GpuModel {
                 b.values,
                 s.attn,
                 s.part,
+                s.meta,
                 AttnShape {
                     pos,
+                    base: 0,
+                    ctx: self.ctx as u32,
+                    batch: false,
                     heads: c.heads as u32,
                     kv_heads: c.kv_heads as u32,
                     d,
@@ -250,6 +272,8 @@ impl GpuModel {
 #[derive(Clone, Copy)]
 pub(super) struct AttnShape {
     pub pos: u32,
+    pub base: u32,
+    pub ctx: u32,
     pub heads: u32,
     pub kv_heads: u32,
     pub d: u32,
@@ -257,9 +281,12 @@ pub(super) struct AttnShape {
     pub kv_stride: u32,
     pub scale: f32,
     pub len: u32,
+    /// Each row is its own sequence at the position `meta` gives.
+    pub batch: bool,
 }
 
 /// Causal attention of the chunk's queries over the f16 cache.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attention(
     p: &mut Plan<'_>,
     q: BufferHandle,
@@ -267,15 +294,41 @@ pub(super) fn attention(
     values: BufferHandle,
     out: BufferHandle,
     part: BufferHandle,
+    meta: BufferHandle,
     a: AttnShape,
 ) {
     let (k, n) = (p.k, p.n);
-    if let (true, Some(prefill)) = (n > 1, k.prefill) {
+    if n == 1 || a.batch {
+        let split = a.len.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
+        let splits = a.len.div_ceil(split);
+        p.launch(
+            k.decode,
+            &[q, keys, values, out, part, meta],
+            vec![
+                Scalar::U32(a.ctx),
+                Scalar::U32(a.heads),
+                Scalar::U32(a.group),
+                Scalar::U32(a.kv_stride),
+                Scalar::U32(split),
+                Scalar::F32(a.scale),
+            ],
+            [a.kv_heads, n, splits],
+        );
+        if splits > 1 {
+            p.launch(
+                k.combine,
+                &[part, out],
+                vec![Scalar::U32(a.d), Scalar::U32(a.heads), Scalar::U32(splits)],
+                [a.heads, n, 1],
+            );
+        }
+    } else if let Some(prefill) = k.prefill {
         p.launch(
             prefill,
             &[q, keys, values, out],
             vec![
                 Scalar::U32(a.pos),
+                Scalar::U32(a.base),
                 Scalar::U32(n),
                 Scalar::U32(a.heads),
                 Scalar::U32(a.group),
@@ -284,36 +337,13 @@ pub(super) fn attention(
             ],
             [a.heads, n.div_ceil(64), 1],
         );
-    } else if n == 1 {
-        let split = a.len.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
-        let splits = a.len.div_ceil(split);
-        p.launch(
-            k.decode,
-            &[q, keys, values, out, part],
-            vec![
-                Scalar::U32(a.len),
-                Scalar::U32(a.heads),
-                Scalar::U32(a.group),
-                Scalar::U32(a.kv_stride),
-                Scalar::U32(split),
-                Scalar::F32(a.scale),
-            ],
-            [a.kv_heads, 1, splits],
-        );
-        if splits > 1 {
-            p.launch(
-                k.combine,
-                &[part, out],
-                vec![Scalar::U32(a.d), Scalar::U32(a.heads), Scalar::U32(splits)],
-                [a.heads, 1, 1],
-            );
-        }
     } else {
         p.launch(
             k.attn,
             &[q, keys, values, out, part],
             vec![
                 Scalar::U32(a.pos),
+                Scalar::U32(a.base),
                 Scalar::U32(a.d),
                 Scalar::U32(a.heads),
                 Scalar::U32(a.group),

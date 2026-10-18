@@ -1,6 +1,6 @@
 extern "C" __global__ __launch_bounds__(128) void attention(
     const float* q, const _Float16* keys, const _Float16* values, float* out, float* part,
-    unsigned int pos0, unsigned int d, unsigned int heads, unsigned int group,
+    unsigned int pos0, unsigned int base, unsigned int d, unsigned int heads, unsigned int group,
     unsigned int kv_stride, unsigned int split, float scale) {
     __shared__ float qs[512];
     __shared__ float sc[128];
@@ -10,6 +10,8 @@ extern "C" __global__ __launch_bounds__(128) void attention(
     unsigned int begin = z * split;
     unsigned int end = min(len, begin + split);
     unsigned int kv = (h / group) * d;
+    keys += (size_t)base * kv_stride;
+    values += (size_t)base * kv_stride;
     const float* qh = q + ((size_t)r * heads + h) * d;
     for (unsigned int i = tid; i < d; i += 128) qs[i] = qh[i];
     __syncthreads();
@@ -92,14 +94,20 @@ extern "C" __global__ __launch_bounds__(128) void attention_combine(
 template <int D>
 __device__ void attention_decode(
     const float* q, const _Float16* keys, const _Float16* values, float* out, float* part,
-    unsigned int len, unsigned int heads, unsigned int group, unsigned int kv_stride,
-    unsigned int split, float scale) {
+    const unsigned int* meta, unsigned int ctx, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, unsigned int split, float scale) {
     constexpr int V = D / 32;
     constexpr int GMAX = 8;
     __shared__ float merge[4][GMAX][D + 2];
-    unsigned int kvh = blockIdx.x, z = blockIdx.z, tid = threadIdx.x;
+    unsigned int kvh = blockIdx.x, r = blockIdx.y, z = blockIdx.z, tid = threadIdx.x;
     unsigned int lane = tid & 31, wave = tid >> 5;
+    unsigned int len = meta[2 * r] + 1;
     unsigned int begin = z * split, end = min(len, begin + split);
+    keys += (size_t)meta[2 * r + 1] * ctx * kv_stride;
+    values += (size_t)meta[2 * r + 1] * ctx * kv_stride;
+    q += (size_t)r * heads * D;
+    out += (size_t)r * heads * D;
+    part += (size_t)r * heads * gridDim.z * (D + 2);
     unsigned int kv = kvh * D + lane * V;
     float qv[GMAX][V], acc[GMAX][V], m[GMAX], l[GMAX];
     for (int g = 0; g < GMAX; ++g) {
@@ -167,23 +175,24 @@ __device__ void attention_decode(
 
 extern "C" __global__ __launch_bounds__(128) void attention_decode_128(
     const float* q, const _Float16* keys, const _Float16* values, float* out, float* part,
-    unsigned int len, unsigned int heads, unsigned int group, unsigned int kv_stride,
-    unsigned int split, float scale) {
-    attention_decode<128>(q, keys, values, out, part, len, heads, group, kv_stride, split, scale);
+    const unsigned int* meta, unsigned int ctx, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, unsigned int split, float scale) {
+    attention_decode<128>(q, keys, values, out, part, meta, ctx, heads, group, kv_stride, split, scale);
 }
 
 extern "C" __global__ __launch_bounds__(128) void attention_decode_256(
     const float* q, const _Float16* keys, const _Float16* values, float* out, float* part,
-    unsigned int len, unsigned int heads, unsigned int group, unsigned int kv_stride,
-    unsigned int split, float scale) {
-    attention_decode<256>(q, keys, values, out, part, len, heads, group, kv_stride, split, scale);
+    const unsigned int* meta, unsigned int ctx, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, unsigned int split, float scale) {
+    attention_decode<256>(q, keys, values, out, part, meta, ctx, heads, group, kv_stride, split, scale);
 }
 
 #if ZETNA_WMMA
 template <int D>
 __device__ void attention_wmma(
     const float* q, const _Float16* keys, const _Float16* values, float* out, unsigned int pos0,
-    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
+    unsigned int base, unsigned int n, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, float scale) {
     constexpr int F = D / 16;
     __shared__ _Float16 ks[32][D + 8];
     __shared__ _Float16 vt[D][40];
@@ -192,6 +201,8 @@ __device__ void attention_wmma(
     unsigned int lane = tid & 31, wave = tid >> 5;
     unsigned int qrow0 = q0 + wave * 16;
     unsigned int kv = (h / group) * D;
+    keys += (size_t)base * kv_stride;
+    values += (size_t)base * kv_stride;
     h8 qa[F];
     {
         unsigned int r = qrow0 + (lane & 15);
@@ -277,13 +288,15 @@ __device__ void attention_wmma(
 
 extern "C" __global__ __launch_bounds__(128) void attention_wmma_128(
     const float* q, const _Float16* keys, const _Float16* values, float* out, unsigned int pos0,
-    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
-    attention_wmma<128>(q, keys, values, out, pos0, n, heads, group, kv_stride, scale);
+    unsigned int base, unsigned int n, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, float scale) {
+    attention_wmma<128>(q, keys, values, out, pos0, base, n, heads, group, kv_stride, scale);
 }
 
 extern "C" __global__ __launch_bounds__(128) void attention_wmma_256(
     const float* q, const _Float16* keys, const _Float16* values, float* out, unsigned int pos0,
-    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
-    attention_wmma<256>(q, keys, values, out, pos0, n, heads, group, kv_stride, scale);
+    unsigned int base, unsigned int n, unsigned int heads, unsigned int group,
+    unsigned int kv_stride, float scale) {
+    attention_wmma<256>(q, keys, values, out, pos0, base, n, heads, group, kv_stride, scale);
 }
 #endif

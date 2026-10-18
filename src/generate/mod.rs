@@ -7,7 +7,7 @@ use zengpu_hal::GpuDevice;
 use llguidance::Matcher;
 
 use crate::gguf::GgufFile;
-use crate::gpu::{GpuModel, GpuModelError, HybridGpuModel};
+use crate::gpu::{CHUNK, Decoded, GpuModel, GpuModelError, HybridGpuModel};
 use crate::tokenizer::{TokenKind, Tokenizer};
 
 pub enum Model {
@@ -16,14 +16,16 @@ pub enum Model {
 }
 
 impl Model {
+    /// `seqs` concurrent sequences of `ctx` tokens; dense models hold one.
     pub fn load(
         devices: &[Arc<dyn GpuDevice>],
         g: &GgufFile,
         ctx: usize,
+        seqs: usize,
     ) -> Result<Self, GpuModelError> {
         if g.architecture() == Some("qwen35") {
             Ok(Model::Hybrid(Box::new(HybridGpuModel::load(
-                devices, g, ctx,
+                devices, g, ctx, seqs,
             )?)))
         } else {
             Ok(Model::Dense(Box::new(GpuModel::load(
@@ -34,42 +36,63 @@ impl Model {
         }
     }
 
-    pub fn rewind(&mut self, keep: usize) -> Result<usize, GpuModelError> {
+    pub fn seqs(&self) -> usize {
+        match self {
+            Model::Dense(_) => 1,
+            Model::Hybrid(m) => m.seqs(),
+        }
+    }
+
+    pub fn rewind(&mut self, seq: usize, keep: usize) -> Result<usize, GpuModelError> {
         match self {
             Model::Dense(m) => Ok(m.rewind(keep)),
-            Model::Hybrid(m) => m.rewind(keep),
+            Model::Hybrid(m) => m.rewind(seq, keep),
         }
     }
 
-    pub fn reset(&mut self) -> Result<(), GpuModelError> {
+    pub fn set_marks(&mut self, seq: usize, marks: Vec<usize>) {
+        if let Model::Hybrid(m) = self {
+            m.set_marks(seq, marks);
+        }
+    }
+
+    pub fn prefill(&mut self, seq: usize, tokens: &[u32]) -> Result<(), GpuModelError> {
+        match self {
+            Model::Dense(m) => m.prefill(tokens),
+            Model::Hybrid(m) => m.prefill(seq, tokens),
+        }
+    }
+
+    pub fn decode(
+        &mut self,
+        rows: &[(usize, u32)],
+        logits: bool,
+    ) -> Result<Decoded, GpuModelError> {
         match self {
             Model::Dense(m) => {
-                m.reset();
-                Ok(())
+                let token = rows[0].1;
+                if logits {
+                    let l = m.forward(&[token])?;
+                    Ok(Decoded {
+                        next: vec![argmax(&l)],
+                        logits: Some(l),
+                    })
+                } else {
+                    Ok(Decoded {
+                        next: vec![m.forward_argmax(&[token])?],
+                        logits: None,
+                    })
+                }
             }
-            Model::Hybrid(m) => m.reset(),
+            Model::Hybrid(m) => m.decode(rows, logits),
         }
     }
+}
 
-    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
-        match self {
-            Model::Dense(m) => m.forward(tokens),
-            Model::Hybrid(m) => m.forward(tokens),
-        }
-    }
-
-    pub fn set_marks(&mut self, marks: Vec<usize>) {
-        if let Model::Hybrid(m) = self {
-            m.set_marks(marks);
-        }
-    }
-
-    pub fn forward_argmax(&mut self, tokens: &[u32]) -> Result<u32, GpuModelError> {
-        match self {
-            Model::Dense(m) => m.forward_argmax(tokens),
-            Model::Hybrid(m) => m.forward_argmax(tokens),
-        }
-    }
+fn argmax(logits: &[f32]) -> u32 {
+    (0..logits.len())
+        .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+        .unwrap_or(0) as u32
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +131,7 @@ pub struct Outcome {
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
     pub completion_tokens: usize,
+    pub reasoning_tokens: usize,
     pub finish: Finish,
 }
 
@@ -184,60 +208,318 @@ pub struct Constraint {
     pub after_think: bool,
 }
 
-fn pick(
-    model: &mut Model,
-    input: &[u32],
-    p: &Params,
-    rng: &mut Rng,
-    matcher: Option<&mut Matcher>,
-) -> Result<Option<u32>, GpuModelError> {
-    let greedy = p.temperature <= 0.0;
-    let Some(m) = matcher else {
-        return Ok(Some(if greedy {
-            model.forward_argmax(input)?
-        } else {
-            sample(&model.forward(input)?, p, rng)
-        }));
-    };
-    let mut logits = model.forward(input)?;
-    let Ok(mask) = m.compute_mask() else {
-        return Ok(None);
-    };
-    for (t, l) in logits.iter_mut().enumerate() {
-        if !mask.is_allowed(t as u32) {
-            *l = f32::NEG_INFINITY;
-        }
-    }
-    let next = if greedy {
-        (0..logits.len())
-            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-            .unwrap_or(0) as u32
-    } else {
-        sample(&logits, p, rng)
-    };
-    if m.consume_token(next).is_err() {
-        return Ok(None);
-    }
-    Ok(Some(next))
+/// Sampling and text state of one reply being generated.
+pub struct Reply {
+    p: Params,
+    constraint: Option<Constraint>,
+    active: bool,
+    rng: Rng,
+    stops: Vec<u32>,
+    thinking: bool,
+    forced: Vec<u32>,
+    banned: Vec<u32>,
+    pub text: String,
+    pending: Vec<u8>,
+    sent: usize,
+    pub count: usize,
+    pub reasoning: usize,
 }
 
-/// A model and the tokens its context holds, so a prompt sharing a prefix
-/// with the last one skips that prefix.
+impl Reply {
+    pub fn new(tok: &Tokenizer, p: Params, constraint: Option<Constraint>) -> Self {
+        Self {
+            active: constraint.as_ref().is_some_and(|c| !c.after_think),
+            rng: Rng(p.seed | 1),
+            stops: stop_tokens(tok),
+            thinking: false,
+            forced: Vec::new(),
+            banned: Vec::new(),
+            p,
+            constraint,
+            text: String::new(),
+            pending: Vec::new(),
+            sent: 0,
+            count: 0,
+            reasoning: 0,
+        }
+    }
+
+    /// The prompt left a `<think>` block open.
+    pub fn thinking(mut self, open: bool) -> Self {
+        self.thinking = open;
+        self
+    }
+
+    /// Emit these tokens as soon as the answer starts.
+    pub fn force(mut self, tokens: Vec<u32>) -> Self {
+        self.forced = tokens;
+        self.forced.reverse();
+        self
+    }
+
+    /// Never sample these tokens.
+    pub fn ban(mut self, tokens: Vec<u32>) -> Self {
+        self.banned = tokens;
+        self
+    }
+
+    /// Byte offset where the answer after any reasoning block begins.
+    fn answer_start(&self) -> Option<usize> {
+        let opened = self.thinking || self.text.trim_start().starts_with("<think>");
+        if !opened {
+            return Some(0);
+        }
+        self.text.find("</think>").map(|i| i + "</think>".len())
+    }
+
+    fn matcher(&mut self) -> Option<&mut Matcher> {
+        let active = self.active;
+        self.constraint
+            .as_mut()
+            .filter(|_| active)
+            .map(|c| &mut c.matcher)
+    }
+
+    /// Whether choosing the next token needs the full logits row.
+    pub fn wants_logits(&self) -> bool {
+        self.p.temperature > 0.0
+            || !self.banned.is_empty()
+            || (self.active && self.constraint.is_some())
+    }
+
+    /// Next token from the model's argmax or logits; `None` when the grammar
+    /// admits nothing more.
+    pub fn choose(&mut self, best: u32, logits: Option<&[f32]>) -> Option<u32> {
+        if !self.forced.is_empty() && self.answer_start().is_some() {
+            return self.forced.pop();
+        }
+        let greedy = self.p.temperature <= 0.0;
+        let Some(logits) = logits else {
+            return Some(best);
+        };
+        let banned = &self.banned;
+        let mut masked: Vec<f32> = logits
+            .iter()
+            .enumerate()
+            .map(|(t, &l)| {
+                if banned.contains(&(t as u32)) {
+                    f32::NEG_INFINITY
+                } else {
+                    l
+                }
+            })
+            .collect();
+        let Some(m) = self.matcher() else {
+            return Some(if greedy {
+                argmax(&masked)
+            } else {
+                sample(&masked, &self.p, &mut self.rng)
+            });
+        };
+        let mask = m.compute_mask().ok()?;
+        for (t, l) in masked.iter_mut().enumerate() {
+            if !mask.is_allowed(t as u32) {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+        let next = if greedy {
+            argmax(&masked)
+        } else {
+            sample(&masked, &self.p, &mut self.rng)
+        };
+        self.matcher()?.consume_token(next).ok()?;
+        Some(next)
+    }
+
+    /// Take `next` into the reply and stream what is safe to show; returns
+    /// why the reply ended, or `None` when `next` should be fed back.
+    pub fn accept(
+        &mut self,
+        tok: &Tokenizer,
+        next: u32,
+        emit: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<Finish> {
+        if self.stops.contains(&next) {
+            return Some(Finish::Stop);
+        }
+        tok.decode_token(next, &mut self.pending);
+        let valid = match str::from_utf8(&self.pending) {
+            Ok(s) => s.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        self.text
+            .push_str(&String::from_utf8_lossy(&self.pending[..valid]));
+        self.pending.drain(..valid);
+        self.count += 1;
+        if self.answer_start().is_none() {
+            self.reasoning += 1;
+        }
+        let answer = self.answer_start();
+        if let Some(cut) = answer.and_then(|a| {
+            self.p
+                .stop
+                .iter()
+                .filter_map(|s| self.text[a..].find(s.as_str()))
+                .min()
+                .map(|i| a + i)
+        }) {
+            self.text.truncate(cut);
+            if cut > self.sent && !emit(&self.text[self.sent..]) {
+                return Some(Finish::Cancelled);
+            }
+            self.sent = self.text.len();
+            return Some(Finish::Stop);
+        }
+        let hold = self
+            .p
+            .stop
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        let mut safe = match answer {
+            Some(a) => self.text.len().saturating_sub(hold).max(a),
+            None => self.text.len(),
+        };
+        while !self.text.is_char_boundary(safe) {
+            safe -= 1;
+        }
+        if safe > self.sent {
+            if !emit(&self.text[self.sent..safe]) {
+                return Some(Finish::Cancelled);
+            }
+            self.sent = safe;
+        }
+        if self.count >= self.p.max_tokens {
+            return Some(Finish::Length);
+        }
+        if self.constraint.is_some() && !self.active && self.text.contains("</think>") {
+            self.active = true;
+        }
+        if self.active
+            && self
+                .constraint
+                .as_ref()
+                .is_some_and(|c| c.matcher.is_stopped())
+        {
+            return Some(Finish::Stop);
+        }
+        None
+    }
+
+    /// Stream any held-back text once the reply ended.
+    pub fn flush(&mut self, finish: Finish, emit: &mut dyn FnMut(&str) -> bool) {
+        if finish != Finish::Cancelled && self.text.len() > self.sent {
+            emit(&self.text[self.sent..]);
+            self.sent = self.text.len();
+        }
+    }
+}
+
+/// A model with one token cache per sequence, so a prompt sharing a prefix
+/// with an earlier one on the same sequence skips that prefix.
 pub struct Session {
     pub model: Model,
-    cache: Vec<u32>,
+    caches: Vec<Vec<u32>>,
+    todo: Vec<Vec<u32>>,
+    used: Vec<u64>,
+    clock: u64,
 }
 
 impl Session {
     pub fn new(model: Model) -> Self {
+        let n = model.seqs();
         Self {
             model,
-            cache: Vec::new(),
+            caches: vec![Vec::new(); n],
+            todo: vec![Vec::new(); n],
+            used: vec![0; n],
+            clock: 0,
         }
     }
 
-    /// Run `prompt` and stream decoded text to `emit`, which returns false
-    /// to stop.
+    pub fn seqs(&self) -> usize {
+        self.caches.len()
+    }
+
+    /// Free sequence sharing the longest prefix with `prompt`, else the one
+    /// idle longest.
+    pub fn pick(&self, prompt: &[u32], busy: &[bool]) -> Option<usize> {
+        (0..self.seqs()).filter(|&s| !busy[s]).max_by_key(|&s| {
+            let common = self.caches[s]
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count();
+            (common, u64::MAX - self.used[s])
+        })
+    }
+
+    /// Rewind `seq` to its longest reusable prefix of `prompt` and queue the
+    /// rest for prefill; returns how many prompt tokens were reused.
+    pub fn admit(
+        &mut self,
+        tok: &Tokenizer,
+        seq: usize,
+        prompt: &[u32],
+    ) -> Result<usize, GpuModelError> {
+        self.clock += 1;
+        self.used[seq] = self.clock;
+        let cache = &mut self.caches[seq];
+        let common = cache.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let start = self.model.rewind(seq, common.min(prompt.len() - 1))?;
+        cache.truncate(start);
+        if let Some(open) = tok.token("<|im_start|>") {
+            let turns: Vec<usize> = (start + 1..prompt.len())
+                .rev()
+                .filter(|&i| prompt[i] == open)
+                .take(2)
+                .collect();
+            self.model.set_marks(seq, turns);
+        }
+        self.todo[seq] = prompt[start..prompt.len() - 1].to_vec();
+        Ok(start)
+    }
+
+    pub fn pending(&self, seq: usize) -> usize {
+        self.todo[seq].len()
+    }
+
+    /// Prefill up to `budget` queued prompt tokens of `seq`.
+    pub fn prefill(&mut self, seq: usize, budget: usize) -> Result<(), GpuModelError> {
+        let take = budget.min(self.todo[seq].len());
+        let part: Vec<u32> = self.todo[seq].drain(..take).collect();
+        let r = self.model.prefill(seq, &part);
+        if r.is_err() {
+            self.forget(seq);
+        } else {
+            self.caches[seq].extend_from_slice(&part);
+        }
+        r
+    }
+
+    /// Feed one token per `(seq, token)` row and return the model's picks.
+    pub fn step(&mut self, rows: &[(usize, u32)], logits: bool) -> Result<Decoded, GpuModelError> {
+        let r = self.model.decode(rows, logits);
+        for &(seq, t) in rows {
+            if r.is_ok() {
+                self.caches[seq].push(t);
+            } else {
+                self.forget(seq);
+            }
+        }
+        r
+    }
+
+    /// Drop what `seq` holds so it starts fresh next time.
+    pub fn forget(&mut self, seq: usize) {
+        self.caches[seq].clear();
+        self.todo[seq].clear();
+        let _ = self.model.rewind(seq, 0);
+    }
+
+    /// Run `prompt` alone on the best sequence and stream decoded text to
+    /// `emit`, which returns false to stop.
     pub fn generate(
         &mut self,
         tok: &Tokenizer,
@@ -245,145 +527,39 @@ impl Session {
         p: &Params,
         constraint: Option<Constraint>,
         cancel: &AtomicBool,
-        emit: impl FnMut(&str) -> bool,
+        mut emit: impl FnMut(&str) -> bool,
     ) -> Result<Outcome, GpuModelError> {
-        generate(
-            &mut self.model,
-            tok,
-            prompt,
-            p,
-            constraint,
-            &mut self.cache,
-            cancel,
-            emit,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn generate(
-    model: &mut Model,
-    tok: &Tokenizer,
-    prompt: &[u32],
-    p: &Params,
-    mut constraint: Option<Constraint>,
-    cache: &mut Vec<u32>,
-    cancel: &AtomicBool,
-    mut emit: impl FnMut(&str) -> bool,
-) -> Result<Outcome, GpuModelError> {
-    let common = cache.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-    let start = model.rewind(common.min(prompt.len() - 1))?;
-    cache.truncate(start);
-    cache.extend_from_slice(&prompt[start..]);
-    let prompt_tail = &prompt[start..];
-    if let Some(open) = tok.token("<|im_start|>") {
-        let turns: Vec<usize> = (start + 1..prompt.len())
-            .rev()
-            .filter(|&i| prompt[i] == open)
-            .take(2)
-            .collect();
-        model.set_marks(turns);
-    }
-    let stops = stop_tokens(tok);
-    let mut rng = Rng(p.seed | 1);
-    let mut active = constraint.as_ref().is_some_and(|c| !c.after_think);
-    let mut next = match pick(
-        model,
-        prompt_tail,
-        p,
-        &mut rng,
-        constraint
-            .as_mut()
-            .filter(|_| active)
-            .map(|c| &mut c.matcher),
-    )? {
-        Some(t) => t,
-        None => {
-            return Ok(Outcome {
-                text: String::new(),
-                prompt_tokens: prompt.len(),
-                cached_tokens: start,
-                completion_tokens: 0,
-                finish: Finish::Stop,
-            });
+        let busy = vec![false; self.seqs()];
+        let seq = self.pick(prompt, &busy).unwrap_or(0);
+        let cached = self.admit(tok, seq, prompt)?;
+        while self.pending(seq) > 0 {
+            self.prefill(seq, CHUNK)?;
         }
-    };
-    let mut text = String::new();
-    let mut pending = Vec::new();
-    let mut sent = 0;
-    let mut count = 0;
-    let finish = loop {
-        if cancel.load(Ordering::Relaxed) {
-            break Finish::Cancelled;
-        }
-        if stops.contains(&next) {
-            break Finish::Stop;
-        }
-        tok.decode_token(next, &mut pending);
-        let valid = match str::from_utf8(&pending) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        text.push_str(&String::from_utf8_lossy(&pending[..valid]));
-        pending.drain(..valid);
-        count += 1;
-        if let Some(cut) = p.stop.iter().filter_map(|s| text.find(s.as_str())).min() {
-            text.truncate(cut);
-            if cut > sent && !emit(&text[sent..]) {
+        let mut reply = Reply::new(tok, p.clone(), constraint);
+        let mut input = prompt[prompt.len() - 1];
+        let finish = loop {
+            if cancel.load(Ordering::Relaxed) {
                 break Finish::Cancelled;
             }
-            break Finish::Stop;
-        }
-        let hold = p
-            .stop
-            .iter()
-            .map(|s| s.len().saturating_sub(1))
-            .max()
-            .unwrap_or(0);
-        let mut safe = text.len().saturating_sub(hold);
-        while !text.is_char_boundary(safe) {
-            safe -= 1;
-        }
-        if safe > sent {
-            if !emit(&text[sent..safe]) {
-                break Finish::Cancelled;
+            let out = self.step(&[(seq, input)], reply.wants_logits())?;
+            let Some(next) = reply.choose(out.next[0], out.logits.as_deref()) else {
+                break Finish::Stop;
+            };
+            if let Some(f) = reply.accept(tok, next, &mut emit) {
+                break f;
             }
-            sent = safe;
-        }
-        if count >= p.max_tokens {
-            break Finish::Length;
-        }
-        if constraint.is_some() && !active && text.contains("</think>") {
-            active = true;
-        }
-        if active && constraint.as_ref().is_some_and(|c| c.matcher.is_stopped()) {
-            break Finish::Stop;
-        }
-        cache.push(next);
-        next = match pick(
-            model,
-            &[next],
-            p,
-            &mut rng,
-            constraint
-                .as_mut()
-                .filter(|_| active)
-                .map(|c| &mut c.matcher),
-        )? {
-            Some(t) => t,
-            None => break Finish::Stop,
+            input = next;
         };
-    };
-    if finish != Finish::Cancelled && text.len() > sent {
-        emit(&text[sent..]);
+        reply.flush(finish, &mut emit);
+        Ok(Outcome {
+            text: reply.text,
+            prompt_tokens: prompt.len(),
+            cached_tokens: cached,
+            completion_tokens: reply.count,
+            reasoning_tokens: reply.reasoning,
+            finish,
+        })
     }
-    Ok(Outcome {
-        text,
-        prompt_tokens: prompt.len(),
-        cached_tokens: start,
-        completion_tokens: count,
-        finish,
-    })
 }
 
 #[cfg(test)]
@@ -433,7 +609,7 @@ mod tests {
                 ..Params::default()
             };
             let cancel = AtomicBool::new(false);
-            let mut warm = Session::new(Model::load(&devices, &g, 4096).unwrap());
+            let mut warm = Session::new(Model::load(&devices, &g, 4096, 1).unwrap());
             warm.generate(&tok, &a, &p, None, &cancel, |_| true)
                 .unwrap();
             let reused = warm
@@ -445,11 +621,77 @@ mod tests {
                 reused.cached_tokens
             );
             drop(warm);
-            let mut cold = Session::new(Model::load(&devices, &g, 4096).unwrap());
+            let mut cold = Session::new(Model::load(&devices, &g, 4096, 1).unwrap());
             let fresh = cold
                 .generate(&tok, &b, &p, None, &cancel, |_| true)
                 .unwrap();
             assert_eq!(reused.text, fresh.text, "{name}");
+        }
+    }
+
+    #[test]
+    fn batched_decode_matches_each_sequence_alone() {
+        let Some(home) = env::var_os("HOME") else {
+            return;
+        };
+        let Ok(inst) = HipInstance::new() else { return };
+        let path = PathBuf::from(home)
+            .join(".lmstudio/models/lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf");
+        if !path.exists() {
+            return;
+        }
+        let g = GgufFile::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let devices: Vec<Arc<dyn GpuDevice>> = inst
+            .enumerate_adapters()
+            .into_iter()
+            .take(1)
+            .map(|a| Arc::from(a.open(DeviceRequest::default()).unwrap()))
+            .collect();
+        let prompts = [
+            tok.encode("The capital of France is", true),
+            tok.encode("fn main() {\n    let numbers = vec![3, 1, 2];\n", true),
+        ];
+        let p = Params {
+            max_tokens: 16,
+            ..Params::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut alone = Session::new(Model::load(&devices, &g, 1024, 1).unwrap());
+        let want: Vec<String> = prompts
+            .iter()
+            .map(|q| {
+                alone
+                    .generate(&tok, q, &p, None, &cancel, |_| true)
+                    .unwrap()
+                    .text
+            })
+            .collect();
+        drop(alone);
+        let mut s = Session::new(Model::load(&devices, &g, 1024, 2).unwrap());
+        let mut replies: Vec<Reply> = (0..2).map(|_| Reply::new(&tok, p.clone(), None)).collect();
+        let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
+        for (seq, q) in prompts.iter().enumerate() {
+            s.admit(&tok, seq, q).unwrap();
+            s.prefill(seq, CHUNK).unwrap();
+        }
+        let mut live = vec![0, 1];
+        while !live.is_empty() {
+            let rows: Vec<(usize, u32)> = live.iter().map(|&q| (q, input[q])).collect();
+            let out = s.step(&rows, false).unwrap();
+            live.retain(|&q| {
+                let i = rows.iter().position(|r| r.0 == q).unwrap();
+                match replies[q].accept(&tok, out.next[i], &mut |_| true) {
+                    Some(_) => false,
+                    None => {
+                        input[q] = out.next[i];
+                        true
+                    }
+                }
+            });
+        }
+        for (r, w) in replies.iter().zip(&want) {
+            assert_eq!(&r.text, w);
         }
     }
 }

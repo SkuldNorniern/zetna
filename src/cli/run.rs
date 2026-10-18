@@ -26,10 +26,17 @@ pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> 
     if devices.is_empty() {
         return Err(CliError::NoDevice);
     }
-    let mut model = Model::load(&devices, &g, ctx).map_err(CliError::Model)?;
+    let mut model = Model::load(&devices, &g, ctx, 1).map_err(CliError::Model)?;
 
     let start = Instant::now();
-    let mut next = model.forward_argmax(&ids).map_err(CliError::Model)?;
+    let Some((last, head)) = ids.split_last() else {
+        return Ok(());
+    };
+    model.prefill(0, head).map_err(CliError::Model)?;
+    let mut next = model
+        .decode(&[(0, *last)], false)
+        .map_err(CliError::Model)?
+        .next[0];
     let prefill = start.elapsed();
     let start = Instant::now();
     let mut out = io::stdout();
@@ -48,7 +55,10 @@ pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> 
         let _ = out.flush();
         bytes.drain(..valid);
         generated += 1;
-        next = model.forward_argmax(&[next]).map_err(CliError::Model)?;
+        next = model
+            .decode(&[(0, next)], false)
+            .map_err(CliError::Model)?
+            .next[0];
     }
     let decode = start.elapsed();
     println!();
