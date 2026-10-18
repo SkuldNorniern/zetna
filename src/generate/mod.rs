@@ -813,7 +813,7 @@ impl Session {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hip"))]
 mod tests {
     use std::path::PathBuf;
     use std::{env, fs, mem};

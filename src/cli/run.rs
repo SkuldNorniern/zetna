@@ -1,10 +1,7 @@
 use std::io::{self, Write};
 use std::str;
-use std::sync::Arc;
 use std::time::Instant;
 
-use zengpu_hal::{DeviceRequest, GpuDevice, GpuInstance};
-use zengpu_hip::HipInstance;
 use zetna::generate::Model;
 use zetna::gguf::GgufFile;
 use zetna::tokenizer::Tokenizer;
@@ -14,18 +11,9 @@ use super::CliError;
 pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
-    let inst = HipInstance::new().map_err(CliError::Gpu)?;
     let ids = tok.encode(prompt, true);
     let ctx = (ids.len() + max_tokens).next_power_of_two().max(256);
-    let devices: Vec<Arc<dyn GpuDevice>> = inst
-        .enumerate_adapters()
-        .into_iter()
-        .map(|a| a.open(DeviceRequest::default()).map(Arc::from))
-        .collect::<Result<_, _>>()
-        .map_err(CliError::Gpu)?;
-    if devices.is_empty() {
-        return Err(CliError::NoDevice);
-    }
+    let devices = super::gpus::open()?;
     let mut model = Model::load(&devices, &g, ctx, 1, None).map_err(CliError::Model)?;
 
     let start = Instant::now();

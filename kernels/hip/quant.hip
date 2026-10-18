@@ -98,7 +98,7 @@ __device__ void gemv(const unsigned char* w0, const unsigned char* w1, const uns
         const float* xv = x + c * 32;
         for (int l = 0; l < 32; ++l) sum += v[l] * xv[l];
     }
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    for (int off = 16; off > 0; off >>= 1) sum += SHFL_XOR(sum, off, 32);
     if (lane == 0) m.y[row] = sum;
 }
 
@@ -140,7 +140,7 @@ __device__ void gemv_rows(const unsigned char* w0, const unsigned char* w1, cons
         if (i >= (int)n) break;
         for (int w = 0; w < W; ++w) {
             float t = acc[w][i];
-            for (int off = 16; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
+            for (int off = 16; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
             if (lane == 0 && w < (int)live) m.y[(size_t)i * m.rows + row0 + w] = t;
         }
     }
@@ -152,8 +152,8 @@ __device__ void gemv_wmma(const unsigned char* w0, const unsigned char* w1, cons
                           const float* x, float* y0, float* y1, float* y2, unsigned int r0,
                           unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
     constexpr int TK = 256, P = TK + 8;
-    __shared__ _Float16 xs[16][P];
-    __shared__ _Float16 ws[4][16][P];
+    __shared__ f16 xs[16][P];
+    __shared__ f16 ws[4][16][P];
     Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 64);
     unsigned int tid = threadIdx.x, g = tid >> 5, lane = tid & 31;
     unsigned int out0 = m.block * 64 + g * 16;
@@ -168,8 +168,8 @@ __device__ void gemv_wmma(const unsigned char* w0, const unsigned char* w1, cons
             if (k0 + k < cols) {
                 const float4* src = (const float4*)(x + (size_t)i * cols + k0 + k);
                 float4 q0 = src[0], q1 = src[1];
-                h = h8{(_Float16)q0.x, (_Float16)q0.y, (_Float16)q0.z, (_Float16)q0.w,
-                       (_Float16)q1.x, (_Float16)q1.y, (_Float16)q1.z, (_Float16)q1.w};
+                h = h8{(f16)q0.x, (f16)q0.y, (f16)q0.z, (f16)q0.w,
+                       (f16)q1.x, (f16)q1.y, (f16)q1.z, (f16)q1.w};
             }
             *(h8*)&xs[i][k] = h;
         }
@@ -183,7 +183,7 @@ __device__ void gemv_wmma(const unsigned char* w0, const unsigned char* w1, cons
             }
             for (int q = 0; q < 4; ++q) {
                 h8 h;
-                for (int e = 0; e < 8; ++e) h[e] = (_Float16)v[q * 8 + e];
+                for (int e = 0; e < 8; ++e) h[e] = (f16)v[q * 8 + e];
                 *(h8*)&ws[g][row][(lane & 7) * 32 + q * 8] = h;
             }
         }
@@ -219,7 +219,7 @@ __device__ void gemv_silu(const unsigned char* w, const float* gate, const float
             sum += v[l] * (gv / (1.f + __expf(-gv)) * up[c * 32 + l]);
         }
     }
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    for (int off = 16; off > 0; off >>= 1) sum += SHFL_XOR(sum, off, 32);
     if (lane == 0) y[row] = sum;
 }
 
@@ -273,8 +273,8 @@ template <int T>
 __device__ void gemm_wmma(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
                           const float* x, float* y0, float* y1, float* y2, unsigned int r0,
                           unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
-    __shared__ _Float16 as[64][72];
-    __shared__ _Float16 bs[64][72];
+    __shared__ f16 as[64][72];
+    __shared__ f16 bs[64][72];
     Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 64);
     unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     unsigned int wm = wave >> 1, wn = wave & 1;
@@ -290,10 +290,10 @@ __device__ void gemm_wmma(const unsigned char* w0, const unsigned char* w1, cons
         } else {
             for (int l = 0; l < 32; ++l) v[l] = 0.f;
         }
-        for (int l = 0; l < 32; ++l) bs[slot][half * 32 + l] = (_Float16)v[l];
+        for (int l = 0; l < 32; ++l) bs[slot][half * 32 + l] = (f16)v[l];
         bool live = m0 + slot < n && c < chunks;
         const float* src = x + (size_t)(m0 + slot) * cols + c * 32;
-        for (int l = 0; l < 32; ++l) as[slot][half * 32 + l] = live ? (_Float16)src[l] : (_Float16)0.f;
+        for (int l = 0; l < 32; ++l) as[slot][half * 32 + l] = live ? (f16)src[l] : (f16)0.f;
         __syncthreads();
         for (int kk = 0; kk < 4; ++kk) {
             h8 a[2], b[2];
@@ -332,7 +332,7 @@ __device__ void embed(const unsigned char* w, const unsigned int* ids, float* ou
 }
 
 template <int T>
-__device__ void dequant(const unsigned char* w, _Float16* out, unsigned int rows, unsigned int cols) {
+__device__ void dequant(const unsigned char* w, f16* out, unsigned int rows, unsigned int cols) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int per = cols / 32;
     if (i >= rows * per) return;
@@ -342,17 +342,17 @@ __device__ void dequant(const unsigned char* w, _Float16* out, unsigned int rows
     h8* dst = (h8*)(out + (size_t)row * cols + c * 32);
     for (int q = 0; q < 4; ++q) {
         h8 h;
-        for (int e = 0; e < 8; ++e) h[e] = (_Float16)v[q * 8 + e];
+        for (int e = 0; e < 8; ++e) h[e] = (f16)v[q * 8 + e];
         dst[q] = h;
     }
 }
 
 #if ZETNA_WMMA
 extern "C" __global__ __launch_bounds__(256) void gemm_f16(
-    const _Float16* w, const float* x, float* y, unsigned int n, unsigned int rows,
+    const f16* w, const float* x, float* y, unsigned int n, unsigned int rows,
     unsigned int cols) {
-    __shared__ _Float16 as[128][72];
-    __shared__ _Float16 bs[128][72];
+    __shared__ f16 as[128][72];
+    __shared__ f16 bs[128][72];
     unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     unsigned int wm = wave >> 1, wn = wave & 1;
     unsigned int m0 = blockIdx.y * 128, o0 = blockIdx.x * 128;
@@ -371,8 +371,8 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
     for (unsigned int c = 0; c < cols; c += 64) {
         for (int v = 0; v < 4; ++v) {
             float4 p = ra[2 * v], q = ra[2 * v + 1];
-            h8 h = {(_Float16)p.x, (_Float16)p.y, (_Float16)p.z, (_Float16)p.w,
-                    (_Float16)q.x, (_Float16)q.y, (_Float16)q.z, (_Float16)q.w};
+            h8 h = {(f16)p.x, (f16)p.y, (f16)p.z, (f16)p.w,
+                    (f16)q.x, (f16)q.y, (f16)q.z, (f16)q.w};
             *(h8*)&as[r][k0 + v * 8] = h;
         }
         for (int v = 0; v < 4; ++v) *(h8*)&bs[r][k0 + v * 8] = rb[v];
@@ -451,7 +451,7 @@ extern "C" __global__ __launch_bounds__(256) void gemm_f16(
         embed<T>(w, ids, out, n, hidden);                                                         \
     }                                                                                             \
     extern "C" __global__ __launch_bounds__(256) void dequant_##NAME(                            \
-        const unsigned char* w, _Float16* out, unsigned int rows, unsigned int cols) {            \
+        const unsigned char* w, f16* out, unsigned int rows, unsigned int cols) {            \
         dequant<T>(w, out, rows, cols);                                                           \
     }
 MATMUL_BASE(q8_0, Q8_0)
@@ -460,8 +460,8 @@ extern "C" __global__ __launch_bounds__(128) void gemm_wmma_q8_0(
     const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const float* x,
     float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1, unsigned int r2,
     unsigned int n, unsigned int cols) {
-    __shared__ _Float16 as[64][40];
-    __shared__ _Float16 bs[64][40];
+    __shared__ f16 as[64][40];
+    __shared__ f16 bs[64][40];
     __shared__ float ds[64];
     Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 64);
     unsigned int rows = m.rows;
@@ -474,21 +474,21 @@ extern "C" __global__ __launch_bounds__(128) void gemm_wmma_q8_0(
     for (unsigned int b = 0; b < blocks; ++b) {
         if (m0 + slot < n) {
             const float* src = x + (size_t)(m0 + slot) * cols + b * 32 + k0;
-            for (int j = 0; j < 16; ++j) as[slot][k0 + j] = (_Float16)src[j];
+            for (int j = 0; j < 16; ++j) as[slot][k0 + j] = (f16)src[j];
         } else {
-            for (int j = 0; j < 16; ++j) as[slot][k0 + j] = (_Float16)0.f;
+            for (int j = 0; j < 16; ++j) as[slot][k0 + j] = (f16)0.f;
         }
         if (o0 + slot < rows) {
             const unsigned char* blk = m.w + ((size_t)(o0 + slot) * blocks + b) * 34;
             if (k0 == 0) {
                 unsigned short bits = (unsigned short)(blk[0] | (blk[1] << 8));
-                ds[slot] = (float)__builtin_bit_cast(_Float16, bits);
+                ds[slot] = (float)f16_bits(bits);
             }
             const signed char* q = (const signed char*)(blk + 2);
-            for (int j = 0; j < 16; ++j) bs[slot][k0 + j] = (_Float16)q[k0 + j];
+            for (int j = 0; j < 16; ++j) bs[slot][k0 + j] = (f16)q[k0 + j];
         } else {
             if (k0 == 0) ds[slot] = 0.f;
-            for (int j = 0; j < 16; ++j) bs[slot][k0 + j] = (_Float16)0.f;
+            for (int j = 0; j < 16; ++j) bs[slot][k0 + j] = (f16)0.f;
         }
         __syncthreads();
         for (int i = 0; i < 2; ++i) {

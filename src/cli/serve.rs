@@ -1,8 +1,5 @@
-use std::sync::Arc;
 use std::time::Instant;
 
-use zengpu_hal::{DeviceRequest, GpuDevice, GpuInstance};
-use zengpu_hip::HipInstance;
 use zetna::chat::ChatTemplate;
 use zetna::generate::Model;
 use zetna::gguf::{GgufFile, Value};
@@ -22,16 +19,7 @@ pub fn run(
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let template = ChatTemplate::from_gguf(&g).map_err(CliError::Chat)?;
-    let inst = HipInstance::new().map_err(CliError::Gpu)?;
-    let devices: Vec<Arc<dyn GpuDevice>> = inst
-        .enumerate_adapters()
-        .into_iter()
-        .map(|a| a.open(DeviceRequest::default()).map(Arc::from))
-        .collect::<Result<_, _>>()
-        .map_err(CliError::Gpu)?;
-    if devices.is_empty() {
-        return Err(CliError::NoDevice);
-    }
+    let devices = super::gpus::open()?;
     let t = Instant::now();
     let model = Model::load(&devices, &g, ctx, parallel, kv).map_err(|e| {
         eprintln!(

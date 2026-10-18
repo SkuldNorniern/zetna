@@ -1,7 +1,7 @@
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 use zengpu_hal::GpuInstance;
 
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 use super::human;
 
 pub fn run() {
@@ -10,7 +10,11 @@ pub fn run() {
         let hip = hip();
         #[cfg(not(feature = "hip"))]
         let hip = 0;
-        hip
+        #[cfg(feature = "cuda")]
+        let cuda = cuda();
+        #[cfg(not(feature = "cuda"))]
+        let cuda = 0;
+        hip + cuda
     };
     if found == 0 {
         println!("no usable GPU found (built backends: {})", backends());
@@ -18,7 +22,39 @@ pub fn run() {
 }
 
 fn backends() -> &'static str {
-    if cfg!(feature = "hip") { "hip" } else { "none" }
+    match (cfg!(feature = "hip"), cfg!(feature = "cuda")) {
+        (true, true) => "hip, cuda",
+        (true, false) => "hip",
+        (false, true) => "cuda",
+        (false, false) => "none",
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn cuda() -> usize {
+    use zengpu_cuda::CudaInstance;
+
+    let adapters = CudaInstance::new().enumerate_adapters();
+    if adapters.is_empty() {
+        println!("cuda: no devices (driver missing or no NVIDIA GPU)");
+        return 0;
+    }
+    println!("cuda: {} device(s)", adapters.len());
+    for (i, a) in adapters.iter().enumerate() {
+        println!("  [{i}] {}", a.info().name);
+        if let Some(b) = a
+            .open(Default::default())
+            .ok()
+            .and_then(|d| d.memory_budget())
+        {
+            println!(
+                "      memory {} total, {} free for zetna",
+                human(b.device_local),
+                human(b.budget)
+            );
+        }
+    }
+    adapters.len()
 }
 
 #[cfg(feature = "hip")]

@@ -1,20 +1,22 @@
 mod device;
+#[cfg(feature = "gpu")]
+mod gpus;
 mod inspect;
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 mod run;
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 mod serve;
 
 use std::{error, fmt};
 
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 use zetna::chat::ChatError;
 use zetna::gguf::GgufError;
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 use zetna::gpu::GpuModelError;
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 use zetna::server::ServerError;
-#[cfg(feature = "hip")]
+#[cfg(feature = "gpu")]
 use zetna::tokenizer::TokenizerError;
 
 const USAGE: &str = "usage:
@@ -35,19 +37,19 @@ pub enum CliError {
     UnknownFlag(String),
     MissingArgument(&'static str),
     Gguf(GgufError),
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     Tokenizer(TokenizerError),
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     Gpu(zengpu_hal::GpuError),
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     NoDevice,
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     BadNumber(String),
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     Model(GpuModelError),
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     Chat(ChatError),
-    #[cfg(feature = "hip")]
+    #[cfg(feature = "gpu")]
     Server(ServerError),
 }
 
@@ -58,19 +60,19 @@ impl fmt::Display for CliError {
             CliError::UnknownFlag(c) => write!(f, "unknown flag {c:?}\n{USAGE}"),
             CliError::MissingArgument(a) => write!(f, "missing {a}\n{USAGE}"),
             CliError::Gguf(e) => write!(f, "{e}"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::Tokenizer(e) => write!(f, "{e}"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::Gpu(e) => write!(f, "gpu: {e}"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::NoDevice => write!(f, "no gpu found"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::Model(e) => write!(f, "{e}"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::Chat(e) => write!(f, "{e}"),
-            #[cfg(feature = "hip")]
+            #[cfg(feature = "gpu")]
             CliError::Server(e) => write!(f, "{e}"),
         }
     }
@@ -119,7 +121,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let path = path.ok_or(CliError::MissingArgument("GGUF file path"))?;
             inspect::run(path, tensors)
         }
-        #[cfg(feature = "hip")]
+        #[cfg(feature = "gpu")]
         "run" => {
             let mut positional = Vec::new();
             let mut tokens = 128;
@@ -143,7 +145,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             };
             run::run(path, prompt, tokens)
         }
-        #[cfg(feature = "hip")]
+        #[cfg(feature = "gpu")]
         "serve" => {
             let (mut host, mut port, mut ctx) = ("127.0.0.1".to_string(), 1235u16, 32768usize);
             let mut parallel = 4usize;

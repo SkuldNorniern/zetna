@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zengpu_hal::{
-    Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeOp, ComputePipelineDesc,
-    DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar, ShaderDesc, ShaderHandle,
-    Submission,
+    BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeOp,
+    ComputePipelineDesc, DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
+    ShaderDesc, ShaderHandle, Submission,
 };
 use zengpu_spirv::ZslShader;
 
@@ -105,7 +105,10 @@ impl Gpu {
     }
 
     pub fn shader(&mut self, src: &str) -> Result<ShaderHandle, GpuError> {
-        let s = self.device.create_shader(ShaderDesc::hip(src))?;
+        let s = match self.device.backend() {
+            BackendPreference::Cuda => self.device.create_shader(ShaderDesc::cuda_src(src))?,
+            _ => self.device.create_shader(ShaderDesc::hip(src))?,
+        };
         self.shaders.push(s);
         Ok(s)
     }
