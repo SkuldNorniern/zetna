@@ -10,6 +10,7 @@ use zengpu_hal::{
 use zengpu_spirv::ZslShader;
 
 use super::{GpuModelError, kernels};
+use crate::arch::Act;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 
@@ -223,22 +224,27 @@ pub(super) struct Kernels {
     pub hip: ShaderHandle,
     mm: HashMap<GgmlType, Matmul>,
     to_f16: PipelineHandle,
-    silu_f16: PipelineHandle,
+    glu: PipelineHandle,
+    glu_f16: PipelineHandle,
+    norm_rope: PipelineHandle,
+    post_add: PipelineHandle,
+    scale: PipelineHandle,
+    softcap: PipelineHandle,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
-    pub prefill: Option<PipelineHandle>,
-    pub decode: PipelineHandle,
+    /// Prefill attention per head dim, and the query rows each block takes.
+    prefill: Vec<(u32, PipelineHandle, u32)>,
+    /// Decode attention per head dim and query heads per block.
+    decode: Vec<(u32, u32, PipelineHandle)>,
     pub rms: PipelineHandle,
-    pub head: PipelineHandle,
     pub add: PipelineHandle,
-    pub silu: PipelineHandle,
     pub store_kv: PipelineHandle,
     pub argmax: PipelineHandle,
     pub add_rms: PipelineHandle,
 }
 
 impl Kernels {
-    pub fn new(gpu: &mut Gpu, head_dim: usize) -> Result<Self, GpuError> {
+    pub fn new(gpu: &mut Gpu) -> Result<Self, GpuError> {
         let hip = gpu.shader(kernels::HIP)?;
         let wmma = gpu.pipe(hip, "gemm_wmma_q8_0", 128).is_ok();
         let mut mm = HashMap::new();
@@ -266,42 +272,64 @@ impl Kernels {
                 },
             );
         }
-        let wide = head_dim == 256;
+        let prefill = [(128, 64), (256, 64), (512, 32)]
+            .into_iter()
+            .filter_map(|(d, rows)| {
+                let p = gpu.pipe(hip, &format!("attention_wmma_{d}"), 256).ok()?;
+                Some((d, p, rows))
+            })
+            .collect();
+        let mut decode = Vec::new();
+        for (d, g) in [(128, 8), (256, 8), (256, 2), (512, 4)] {
+            decode.push((
+                d,
+                g,
+                gpu.pipe(hip, &format!("attention_decode_{d}_{g}"), 128)?,
+            ));
+        }
         Ok(Self {
             hip,
             mm,
             to_f16: gpu.pipe(hip, "to_f16", 256)?,
-            silu_f16: gpu.pipe(hip, "silu_mul_f16", 256)?,
+            glu: gpu.pipe(hip, "glu", 256)?,
+            glu_f16: gpu.pipe(hip, "glu_f16", 256)?,
+            norm_rope: gpu.pipe(hip, "norm_rope", 128)?,
+            post_add: gpu.pipe(hip, "post_add", 256)?,
+            scale: gpu.pipe(hip, "scale", 256)?,
+            softcap: gpu.pipe(hip, "softcap", 256)?,
             attn: gpu.pipe(hip, "attention", 128)?,
             combine: gpu.pipe(hip, "attention_combine", 128)?,
-            prefill: gpu
-                .pipe(
-                    hip,
-                    if wide {
-                        "attention_wmma_256"
-                    } else {
-                        "attention_wmma_128"
-                    },
-                    256,
-                )
-                .ok(),
-            decode: gpu.pipe(
-                hip,
-                if wide {
-                    "attention_decode_256"
-                } else {
-                    "attention_decode_128"
-                },
-                128,
-            )?,
+            prefill,
+            decode,
             rms: gpu.zsl(&kernels::RMS_NORM, 256)?,
-            head: gpu.zsl(&kernels::HEAD_NORM_ROPE, 64)?,
             add: gpu.zsl(&kernels::ADD, 256)?,
-            silu: gpu.zsl(&kernels::SILU_MUL, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             argmax: gpu.zsl(&kernels::ARGMAX, 256)?,
             add_rms: gpu.zsl(&kernels::ADD_RMS_NORM, 256)?,
         })
+    }
+
+    /// Prefill attention for head dim `d` and the query rows per block.
+    pub fn prefill(&self, d: u32) -> Option<(PipelineHandle, u32)> {
+        self.prefill
+            .iter()
+            .find(|p| p.0 == d)
+            .map(|&(_, p, rows)| (p, rows))
+    }
+
+    /// Decode attention for head dim `d` serving `group` query heads per
+    /// kv head, and the query heads each block takes.
+    pub fn decode(&self, d: u32, group: u32) -> (PipelineHandle, u32) {
+        let want = match d {
+            512 => 4,
+            256 if group <= 2 => 2,
+            _ => 8,
+        };
+        self.decode
+            .iter()
+            .find(|e| e.0 == d && e.1 == want)
+            .map(|&(_, g, p)| (p, g))
+            .unwrap_or((self.decode[0].2, self.decode[0].1))
     }
 
     fn mm(&self, ty: GgmlType) -> &Matmul {
@@ -471,7 +499,8 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// `y = W (silu(gate) * up)`; one token fuses the activation into the gemv.
+    /// `y = W (act(gate) * up)`; one token fuses silu into the gemv.
+    #[allow(clippy::too_many_arguments)]
     pub fn down(
         &mut self,
         w: Weight,
@@ -479,8 +508,11 @@ impl<'a> Plan<'a> {
         y: BufferHandle,
         rows: u32,
         cols: u32,
+        func: Act,
     ) {
-        if self.n == 1 {
+        let code = Scalar::U32(u32::from(func == Act::GeluTanh));
+        let count = self.n * cols;
+        if self.n == 1 && func == Act::Silu {
             let p = self.k.mm(w.ty).gemv_silu;
             self.launch(
                 p,
@@ -489,24 +521,91 @@ impl<'a> Plan<'a> {
                 [rows.div_ceil(8), 1, 1],
             );
         } else if let Some((gemm, xh)) = self.wide(w.ty) {
-            let count = self.n * cols;
             self.launch(
-                self.k.silu_f16,
+                self.k.glu_f16,
                 &[gate, up, xh],
-                vec![Scalar::U32(count)],
+                vec![Scalar::U32(count), code],
                 flat(count.div_ceil(8)),
             );
             self.gemm(gemm, &[(w, y, rows)], xh, cols);
         } else {
-            let count = self.n * cols;
             self.launch(
-                self.k.silu,
+                self.k.glu,
                 &[gate, up, act],
-                vec![Scalar::U32(count)],
+                vec![Scalar::U32(count), code],
                 flat(count),
             );
             self.matmul(w, act, y, rows, cols);
         }
+    }
+
+    /// Per row and head of `x`: rms norm (times `w`), then neox rope over the
+    /// first `rope` dims, angles divided by `factors`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_rope(
+        &mut self,
+        x: BufferHandle,
+        w: Option<BufferHandle>,
+        factors: Option<BufferHandle>,
+        meta: BufferHandle,
+        [d, heads, rope]: [u32; 3],
+        base: f32,
+        eps: f32,
+    ) {
+        let flags = u32::from(w.is_some()) | u32::from(factors.is_some()) << 1;
+        self.launch(
+            self.k.norm_rope,
+            &[x, w.unwrap_or(x), factors.unwrap_or(x), meta],
+            vec![
+                Scalar::U32(d),
+                Scalar::U32(heads),
+                Scalar::U32(rope),
+                Scalar::F32(base),
+                Scalar::F32(eps),
+                Scalar::U32(flags),
+            ],
+            [self.n * heads, 1, 1],
+        );
+    }
+
+    /// `x = (x + rms(t) * wp) * scale`, then `normed = rms(x) * next`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_add(
+        &mut self,
+        x: BufferHandle,
+        t: BufferHandle,
+        wp: BufferHandle,
+        scale: Option<BufferHandle>,
+        next: Option<(BufferHandle, BufferHandle)>,
+        width: u32,
+        eps: f32,
+    ) {
+        let flags = u32::from(scale.is_some()) | u32::from(next.is_some()) << 1;
+        let (wn, normed) = next.unwrap_or((wp, t));
+        self.launch(
+            self.k.post_add,
+            &[x, t, wp, scale.unwrap_or(wp), wn, normed],
+            vec![Scalar::U32(width), Scalar::F32(eps), Scalar::U32(flags)],
+            [self.n, 1, 1],
+        );
+    }
+
+    pub fn scale(&mut self, x: BufferHandle, s: f32, count: u32) {
+        self.launch(
+            self.k.scale,
+            &[x],
+            vec![Scalar::F32(s), Scalar::U32(count)],
+            flat(count),
+        );
+    }
+
+    pub fn softcap(&mut self, x: BufferHandle, cap: f32, count: u32) {
+        self.launch(
+            self.k.softcap,
+            &[x],
+            vec![Scalar::F32(cap), Scalar::U32(count)],
+            flat(count),
+        );
     }
 
     pub fn embed(&mut self, w: Weight, ids: BufferHandle, out: BufferHandle, hidden: u32) {

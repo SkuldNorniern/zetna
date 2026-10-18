@@ -42,6 +42,7 @@ __device__ __forceinline__ f16 f16_bits(unsigned short b) { return __builtin_bit
 
 #define KV_PAGE 64
 #define KV_ROW(tab, t) ((size_t)(tab)[(t) / KV_PAGE] * KV_PAGE + (t) % KV_PAGE)
+#define KV_SLOT(t, ring) ((ring) ? (t) % (ring) : (t))
 
 struct Pick {
     const unsigned char* w;

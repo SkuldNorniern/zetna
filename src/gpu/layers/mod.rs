@@ -48,6 +48,9 @@ pub(super) enum MixerWeights {
 pub(super) struct Layer {
     pub mixer_norm: BufferHandle,
     pub ffn_norm: BufferHandle,
+    pub post_mixer: Option<BufferHandle>,
+    pub post_ffn: Option<BufferHandle>,
+    pub out_scale: Option<BufferHandle>,
     pub mixer: MixerWeights,
     pub ffn: Ffn,
     gate: Weight,
@@ -56,7 +59,10 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    /// Block `i` of the GGUF; `kv` counts attention layers loaded so far.
+    /// Block `i` of the GGUF; `kv` counts attention layers loaded so far,
+    /// `factors` is the model's rope frequency factors and `ring` the cache
+    /// tokens per sequence of a windowed layer.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         gpu: &mut Gpu,
         g: &GgufFile,
@@ -64,20 +70,30 @@ impl Layer {
         i: usize,
         kv: &mut usize,
         seqs: usize,
+        factors: Option<BufferHandle>,
+        ring: usize,
     ) -> Result<Self, GpuModelError> {
         let name = |n: &str| format!("blk.{i}.{n}");
         let mixer = match &spec.mixer {
             Mixer::Attention(a) => {
                 *kv += 1;
-                MixerWeights::Attention(AttnWeights::load(gpu, g, a, name, *kv - 1)?)
+                MixerWeights::Attention(AttnWeights::load(gpu, g, a, name, *kv - 1, factors, ring)?)
             }
             Mixer::DeltaNet(d) => {
                 MixerWeights::DeltaNet(DeltaWeights::load(gpu, g, d, name, seqs)?)
             }
         };
+        let mut norm = |n: &str| gpu.upload_f32(g, &name(&format!("{n}.weight")));
         Ok(Self {
-            mixer_norm: gpu.upload_f32(g, &name(&format!("{}.weight", spec.norms.mixer)))?,
-            ffn_norm: gpu.upload_f32(g, &name(&format!("{}.weight", spec.norms.ffn)))?,
+            mixer_norm: norm(spec.norms.mixer)?,
+            ffn_norm: norm(spec.norms.ffn)?,
+            post_mixer: spec.norms.post_mixer.map(&mut norm).transpose()?,
+            post_ffn: spec.norms.post_ffn.map(&mut norm).transpose()?,
+            out_scale: if spec.out_scale {
+                Some(norm("layer_output_scale")?)
+            } else {
+                None
+            },
             mixer,
             ffn: spec.ffn.clone(),
             gate: gpu.upload(g, &name("ffn_gate.weight"))?,
@@ -103,14 +119,14 @@ impl Layer {
     /// FFN of the normed rows into `s.tmp`.
     pub fn ffn(&self, p: &mut Plan<'_>, s: &Scratch, hidden: u32) {
         match self.ffn {
-            Ffn::SwiGlu { ffn } => {
+            Ffn::Glu { ffn, act } => {
                 let ffn = ffn as u32;
                 p.matmuls(
                     &[(self.gate, s.gate, ffn), (self.up, s.up, ffn)],
                     s.normed,
                     hidden,
                 );
-                p.down(self.down, [s.gate, s.up, s.act], s.tmp, hidden, ffn);
+                p.down(self.down, [s.gate, s.up, s.act], s.tmp, hidden, ffn, act);
             }
         }
     }

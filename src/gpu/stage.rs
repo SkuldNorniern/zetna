@@ -80,12 +80,16 @@ pub(super) enum Loc {
 
 /// Contiguous layers on one device.
 pub(super) struct Stage {
-    /// Paged keys and values of each attention layer, and its token bytes.
+    /// Keys and values of each attention layer, paged or a per-sequence ring.
     pub kv: Vec<(BufferHandle, BufferHandle)>,
-    kv_rows: Vec<usize>,
+    /// Token bytes of each layer's cache, and whether it is paged.
+    kv_rows: Vec<(usize, bool)>,
     /// Staging for copies whose source and destination share a buffer.
     bounce: Option<BufferHandle>,
     pub table: BufferHandle,
+    /// Fixed pages of each sequence's ring, for windowed layers.
+    pub ring_table: BufferHandle,
+    seqs: usize,
     /// Version of the page table this device holds.
     pub table_at: Cell<u64>,
     snap: Option<BufferHandle>,
@@ -114,13 +118,27 @@ impl Stage {
         last: bool,
     ) -> Result<Self, GpuModelError> {
         let mut gpu = Gpu::new(device);
-        let head_dim = c.attention().map(|a| a.head_dim).max().unwrap_or(128);
-        let k = Kernels::new(&mut gpu, head_dim)?;
+        let k = Kernels::new(&mut gpu)?;
         let mk = MixerKernels::new(&mut gpu, &k)?;
+        let factors = if c.attention().any(|a| a.rope_factors) {
+            Some(gpu.upload_f32(g, "rope_freqs.weight")?)
+        } else {
+            None
+        };
+        let ring = ring_tokens(c);
         let mut layers = Vec::with_capacity(range.len());
         let mut kv = 0;
         for i in range {
-            layers.push(Layer::load(&mut gpu, g, &c.layers[i], i, &mut kv, seqs)?);
+            layers.push(Layer::load(
+                &mut gpu,
+                g,
+                &c.layers[i],
+                i,
+                &mut kv,
+                seqs,
+                factors,
+                ring,
+            )?);
         }
         let embed = if first {
             Some(gpu.upload(g, "token_embd.weight")?)
@@ -148,7 +166,7 @@ impl Stage {
         let mtp = match (last, &c.mtp, g.tensor(&nextn)) {
             (true, Some(spec), Some(_)) => {
                 let name = |n: &str| format!("blk.{blocks}.nextn.{n}.weight");
-                let block = Layer::load(&mut gpu, g, spec, blocks, &mut kv, seqs)?;
+                let block = Layer::load(&mut gpu, g, spec, blocks, &mut kv, seqs, factors, ring)?;
                 let head_norm = match g.tensor(&name("shared_head_norm")) {
                     Some(_) => gpu.upload_f32(g, &name("shared_head_norm"))?,
                     None => gpu.upload_f32(g, "output_norm.weight")?,
@@ -241,11 +259,21 @@ impl Stage {
             0 => None,
             bytes => Some(gpu.buffer(bytes as usize * SNAPSHOTS * seqs)?),
         };
+        let ring_pages = ring / PAGE;
+        let ring_table = gpu.buffer((seqs * ring_pages).max(1) * 4)?;
+        if ring_pages > 0 {
+            let ids: Vec<u8> = (0..(seqs * ring_pages) as u32)
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            gpu.device.write_buffer(ring_table, 0, &ids)?;
+        }
         Ok(Self {
             kv: Vec::new(),
             kv_rows: Vec::new(),
             bounce: None,
             table: gpu.buffer(seqs * maxp * 4)?,
+            ring_table,
+            seqs,
             table_at: Cell::new(0),
             snap,
             snap_bytes,
@@ -271,7 +299,16 @@ impl Stage {
     pub fn page_bytes(&self) -> u64 {
         self.attention_layers()
             .filter_map(Layer::attention)
+            .filter(|a| a.ring.is_none())
             .map(|a| (2 * PAGE * a.kv_row()) as u64)
+            .sum()
+    }
+
+    /// Bytes the windowed layers' rings take on this device.
+    pub fn ring_bytes(&self) -> u64 {
+        self.attention_layers()
+            .filter_map(Layer::attention)
+            .filter_map(|a| a.ring.map(|r| (2 * self.seqs * r * a.kv_row()) as u64))
             .sum()
     }
 
@@ -327,10 +364,10 @@ impl Stage {
     }
 
     pub fn alloc_kv(&mut self, pages: usize) -> Result<(), GpuError> {
-        let rows: Vec<usize> = self
+        let rows: Vec<(usize, Option<usize>)> = self
             .attention_layers()
             .filter_map(Layer::attention)
-            .map(|a| a.kv_row())
+            .map(|a| (a.kv_row(), a.ring))
             .collect();
         let state = self
             .layers
@@ -340,14 +377,21 @@ impl Stage {
             .max()
             .unwrap_or(0);
         let hb = self.mtp.as_ref().map_or(0, |m| m.hb as usize);
-        let page = rows.iter().map(|r| PAGE * r).max().unwrap_or(0);
+        let page = rows.iter().map(|r| PAGE * r.0).max().unwrap_or(0);
         self.bounce = Some(self.gpu.buffer(page.max(state).max(hb).max(4))?);
-        for &row in &rows {
-            let keys = self.gpu.buffer(pages * PAGE * row)?;
-            let values = self.gpu.buffer(pages * PAGE * row)?;
+        for &(row, ring) in &rows {
+            let tokens = match ring {
+                Some(r) => self.seqs * r,
+                None => pages * PAGE,
+            };
+            let keys = self.gpu.buffer(tokens * row)?;
+            let values = self.gpu.buffer(tokens * row)?;
             self.kv.push((keys, values));
         }
-        self.kv_rows = rows;
+        self.kv_rows = rows
+            .iter()
+            .map(|&(row, ring)| (row, ring.is_none()))
+            .collect();
         Ok(())
     }
 
@@ -386,7 +430,10 @@ impl Stage {
     pub fn copy_pages(&self, p: &mut Plan<'_>, pages: &[(u32, u32)]) {
         let Some(b) = self.bounce else { return };
         for &(from, to) in pages {
-            for (&(keys, values), &row) in self.kv.iter().zip(&self.kv_rows) {
+            for (&(keys, values), &(row, paged)) in self.kv.iter().zip(&self.kv_rows) {
+                if !paged {
+                    continue;
+                }
                 let bytes = (PAGE * row) as u64;
                 for buf in [keys, values] {
                     p.copy_to(buf, u64::from(from) * bytes, b, 0, bytes);
@@ -402,6 +449,9 @@ impl Stage {
         let eps = c.norm_eps;
         if let Some(embed) = self.embed {
             p.embed(embed, s.ids, s.x, h);
+            if c.embed_scale != 1.0 {
+                p.scale(s.x, c.embed_scale, n * h);
+            }
         }
         p.rms(s.x, self.layers[0].mixer_norm, s.normed, h, n, eps);
         for (li, l) in self.layers.iter().enumerate() {
@@ -409,17 +459,33 @@ impl Stage {
                 MixerWeights::Attention(a) => self.attention(p, a, h, eps, shape, s.meta),
                 MixerWeights::DeltaNet(d) => self.delta_net(p, d, h, eps, shape),
             }
-            p.add_rms(s.x, s.tmp, l.ffn_norm, s.normed, h, eps);
+            match l.post_mixer {
+                Some(wp) => p.post_add(s.x, s.tmp, wp, None, Some((l.ffn_norm, s.normed)), h, eps),
+                None => p.add_rms(s.x, s.tmp, l.ffn_norm, s.normed, h, eps),
+            }
             l.ffn(p, s, h);
-            match self.layers.get(li + 1) {
-                Some(next) => p.add_rms(s.x, s.tmp, next.mixer_norm, s.normed, h, eps),
-                None => p.add(s.x, s.tmp, n * h),
+            let next = self.layers.get(li + 1).map(|next| next.mixer_norm);
+            match (l.post_ffn, next) {
+                (Some(wp), next) => p.post_add(
+                    s.x,
+                    s.tmp,
+                    wp,
+                    l.out_scale,
+                    next.map(|w| (w, s.normed)),
+                    h,
+                    eps,
+                ),
+                (None, Some(next)) => p.add_rms(s.x, s.tmp, next, s.normed, h, eps),
+                (None, None) => p.add(s.x, s.tmp, n * h),
             }
         }
         if let (Some(head), true) = (&self.head, shape.head) {
             let vocab = c.vocab as u32;
             p.rms(s.x, head.out_norm, s.normed, h, n, eps);
             p.matmul(head.output, s.normed, s.logits, vocab, h);
+            if let Some(cap) = c.softcap {
+                p.softcap(s.logits, cap, n * vocab);
+            }
             p.argmax(s.logits, s.best, s.best_at, vocab, n);
         }
         if let (Some(head), Some(m), true, Some((seq, _))) =
@@ -444,4 +510,13 @@ impl Stage {
             );
         }
     }
+}
+
+/// Cache tokens per sequence of a windowed layer: the window plus one chunk,
+/// so a chunk's writes never overwrite keys its own queries still read.
+pub(super) fn ring_tokens(c: &ArchSpec) -> usize {
+    c.attention()
+        .filter_map(|a| a.window)
+        .max()
+        .map_or(0, |w| (w + CHUNK).next_multiple_of(PAGE))
 }

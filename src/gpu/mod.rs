@@ -119,6 +119,7 @@ mod tests {
     use super::*;
     use crate::gguf::GgufFile;
     use crate::quant::dequantize;
+    use crate::tokenizer::Tokenizer;
     use crate::reference::{CpuModel, HybridCpuModel, log_softmax};
 
     #[test]
@@ -178,7 +179,7 @@ mod tests {
         };
         let device = devices[0].clone();
         let mut gpu = Gpu::new(device);
-        let k = Kernels::new(&mut gpu, 128).unwrap();
+        let k = Kernels::new(&mut gpu).unwrap();
         let g = GgufFile::open(&path).unwrap();
         for (ty, name) in QUANTS {
             let t = g
@@ -258,6 +259,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gemma4_greedy_matches_llama_cpp() {
+        let Some((path, devices)) =
+            test_setup("lmstudio-community/gemma-4-31B-it-GGUF/gemma-4-31B-it-Q4_K_M.gguf")
+        else {
+            return;
+        };
+        let g = GgufFile::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let src =
+            fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/gguf/mod.rs"))
+                .unwrap();
+        let text: String = src.chars().take(6000).collect();
+        let ids = tok.encode(
+            &format!("{text}\n\nIn one sentence, this Rust module"),
+            false,
+        );
+        let want = [
+            4728, 496, 18544, 531, 1932, 532, 11299, 667, 26943, 236811, 568, 67478, 236772, 46603,
+            93275, 36353, 236768, 5734, 236764, 61872, 28436, 532, 18441, 1938,
+        ];
+        let mut m = Engine::load(&devices, &g, 4096, 1, None).unwrap();
+        let (last, head) = ids.split_last().unwrap();
+        m.prefill(0, head).unwrap();
+        let mut next = *last;
+        let mut got = Vec::new();
+        for _ in 0..want.len() {
+            next = m.decode(&[(0, next)], false).unwrap().next[0];
+            got.push(next);
+        }
+        assert_eq!(got, want);
     }
 
     #[test]

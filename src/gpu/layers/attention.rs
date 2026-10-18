@@ -12,12 +12,15 @@ pub(in crate::gpu) struct AttnWeights {
     pub spec: Attention,
     q: Weight,
     k: Weight,
-    v: Weight,
+    v: Option<Weight>,
     o: Weight,
     q_norm: BufferHandle,
     k_norm: BufferHandle,
-    /// Index of this layer's paged keys and values in `Stage::kv`.
+    factors: Option<BufferHandle>,
+    /// Index of this layer's keys and values in `Stage::kv`.
     pub kv: usize,
+    /// Ring of this many cached tokens per sequence for windowed layers.
+    pub ring: Option<usize>,
 }
 
 impl AttnWeights {
@@ -27,16 +30,24 @@ impl AttnWeights {
         spec: &Attention,
         name: impl Fn(&str) -> String,
         kv: usize,
+        factors: Option<BufferHandle>,
+        ring: usize,
     ) -> Result<Self, GpuModelError> {
         Ok(Self {
             spec: spec.clone(),
             q: gpu.upload(g, &name("attn_q.weight"))?,
             k: gpu.upload(g, &name("attn_k.weight"))?,
-            v: gpu.upload(g, &name("attn_v.weight"))?,
+            v: if spec.v_from_k {
+                None
+            } else {
+                Some(gpu.upload(g, &name("attn_v.weight"))?)
+            },
             o: gpu.upload(g, &name("attn_output.weight"))?,
             q_norm: gpu.upload_f32(g, &name("attn_q_norm.weight"))?,
             k_norm: gpu.upload_f32(g, &name("attn_k_norm.weight"))?,
+            factors: factors.filter(|_| spec.rope_factors),
             kv,
+            ring: spec.window.map(|_| ring),
         })
     }
 
@@ -61,9 +72,14 @@ impl Stage {
         let d = c.head_dim as u32;
         let (heads, kv_heads) = (c.heads as u32, c.kv_heads as u32);
         let (qd, kvd) = (heads * d, kv_heads * d);
+        let rope = c.rope_dims as u32;
         if c.gate {
             p.matmuls(
-                &[(a.q, s.qg, 2 * qd), (a.k, s.k, kvd), (a.v, s.v, kvd)],
+                &[
+                    (a.q, s.qg, 2 * qd),
+                    (a.k, s.k, kvd),
+                    (a.v.unwrap_or(a.k), s.v, kvd),
+                ],
                 s.normed,
                 hidden,
             );
@@ -74,38 +90,39 @@ impl Stage {
                     Scalar::U32(d),
                     Scalar::U32(heads),
                     Scalar::U32(kv_heads),
-                    Scalar::U32(c.rope_dims as u32),
+                    Scalar::U32(rope),
                     Scalar::F32(c.rope_base),
                     Scalar::F32(eps),
                 ],
                 [n * (heads + kv_heads), 1, 1],
             );
         } else {
-            p.matmuls(
-                &[(a.q, s.q, qd), (a.k, s.k, kvd), (a.v, s.v, kvd)],
-                s.normed,
-                hidden,
-            );
-            p.launch(
-                p.k.head,
-                &[s.q, a.q_norm, s.k, a.k_norm, meta],
-                vec![
-                    Scalar::U32(d),
-                    Scalar::U32(heads),
-                    Scalar::U32(kv_heads),
-                    Scalar::F32(c.rope_base),
-                    Scalar::F32(eps),
-                ],
-                [n * (heads + kv_heads), 1, 1],
-            );
+            let mut mats = vec![(a.q, s.q, qd), (a.k, s.k, kvd)];
+            mats.extend(a.v.map(|v| (v, s.v, kvd)));
+            p.matmuls(&mats, s.normed, hidden);
+            if a.v.is_none() {
+                p.copy_to(s.k, 0, s.v, 0, u64::from(n * kvd) * 4);
+            }
+            let (base, f) = (c.rope_base, a.factors);
+            p.norm_rope(s.q, Some(a.q_norm), f, meta, [d, heads, rope], base, eps);
+            p.norm_rope(s.k, Some(a.k_norm), f, meta, [d, kv_heads, rope], base, eps);
+            if c.v_norm {
+                p.norm_rope(s.v, None, None, meta, [d, kv_heads, 0], 0.0, eps);
+            }
         }
+        let (table, maxp) = match a.ring {
+            Some(r) => (self.ring_table, (r / super::super::engine::PAGE) as u32),
+            None => (self.table, shape.maxp),
+        };
+        let ring = a.ring.unwrap_or(0) as u32;
         p.launch(
             p.k.store_kv,
-            &[s.k, s.v, keys, values, meta, self.table],
+            &[s.k, s.v, keys, values, meta, table],
             vec![
                 Scalar::U32(n * kvd),
                 Scalar::U32(kvd),
-                Scalar::U32(shape.maxp),
+                Scalar::U32(maxp),
+                Scalar::U32(ring),
             ],
             flat(n * kvd),
         );
@@ -118,11 +135,11 @@ impl Stage {
             s.attn,
             s.part,
             meta,
-            self.table,
+            table,
             AttnShape {
                 pos,
-                toff: seq * shape.maxp,
-                maxp: shape.maxp,
+                toff: seq * maxp,
+                maxp,
                 batch: shape.prefill.is_none(),
                 heads,
                 kv_heads,
@@ -131,6 +148,8 @@ impl Stage {
                 kv_stride: kvd,
                 scale: c.scale,
                 len: shape.len,
+                window: c.window.unwrap_or(0) as u32,
+                ring,
             },
         );
         if c.gate {
@@ -161,6 +180,10 @@ pub(in crate::gpu) struct AttnShape {
     pub len: u32,
     /// Each row is its own sequence at the position `meta` gives.
     pub batch: bool,
+    /// Keys a query sees, 0 for all before it.
+    pub window: u32,
+    /// Cache slots per sequence when the cache is a ring, else 0.
+    pub ring: u32,
 }
 
 /// Causal attention of the chunk's queries over the f16 cache.
@@ -177,21 +200,30 @@ pub(in crate::gpu) fn attention(
     a: AttnShape,
 ) {
     let (k, n) = (p.k, p.n);
+    let tail = [Scalar::U32(a.window), Scalar::U32(a.ring)];
     if n == 1 || a.batch {
-        let split = a.len.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
-        let splits = a.len.div_ceil(split);
+        let span = if a.window > 0 {
+            a.len.min(a.window)
+        } else {
+            a.len
+        };
+        let split = span.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
+        let splits = span.div_ceil(split);
+        let (pipe, g) = k.decode(a.d, a.group);
+        let mut scalars = vec![
+            Scalar::U32(a.maxp),
+            Scalar::U32(a.heads),
+            Scalar::U32(a.group),
+            Scalar::U32(a.kv_stride),
+            Scalar::U32(split),
+            Scalar::F32(a.scale),
+        ];
+        scalars.extend(tail);
         p.launch(
-            k.decode,
+            pipe,
             &[q, keys, values, out, part, meta, table],
-            vec![
-                Scalar::U32(a.maxp),
-                Scalar::U32(a.heads),
-                Scalar::U32(a.group),
-                Scalar::U32(a.kv_stride),
-                Scalar::U32(split),
-                Scalar::F32(a.scale),
-            ],
-            [a.kv_heads, n, splits],
+            scalars,
+            [a.kv_heads * a.group.div_ceil(g), n, splits],
         );
         if splits > 1 {
             p.launch(
@@ -201,35 +233,39 @@ pub(in crate::gpu) fn attention(
                 [a.heads, n, 1],
             );
         }
-    } else if let Some(prefill) = k.prefill {
+    } else if let Some((prefill, rows)) = k.prefill(a.d) {
+        let mut scalars = vec![
+            Scalar::U32(a.toff),
+            Scalar::U32(a.pos),
+            Scalar::U32(n),
+            Scalar::U32(a.heads),
+            Scalar::U32(a.group),
+            Scalar::U32(a.kv_stride),
+            Scalar::F32(a.scale),
+        ];
+        scalars.extend(tail);
         p.launch(
             prefill,
             &[q, keys, values, out, table],
-            vec![
-                Scalar::U32(a.toff),
-                Scalar::U32(a.pos),
-                Scalar::U32(n),
-                Scalar::U32(a.heads),
-                Scalar::U32(a.group),
-                Scalar::U32(a.kv_stride),
-                Scalar::F32(a.scale),
-            ],
-            [a.heads, n.div_ceil(64), 1],
+            scalars,
+            [a.heads, n.div_ceil(rows), 1],
         );
     } else {
+        let mut scalars = vec![
+            Scalar::U32(a.toff),
+            Scalar::U32(a.pos),
+            Scalar::U32(a.d),
+            Scalar::U32(a.heads),
+            Scalar::U32(a.group),
+            Scalar::U32(a.kv_stride),
+            Scalar::U32(a.len),
+            Scalar::F32(a.scale),
+        ];
+        scalars.extend(tail);
         p.launch(
             k.attn,
             &[q, keys, values, out, part, table],
-            vec![
-                Scalar::U32(a.toff),
-                Scalar::U32(a.pos),
-                Scalar::U32(a.d),
-                Scalar::U32(a.heads),
-                Scalar::U32(a.group),
-                Scalar::U32(a.kv_stride),
-                Scalar::U32(a.len),
-                Scalar::F32(a.scale),
-            ],
+            scalars,
             [a.heads, n, 1],
         );
     }

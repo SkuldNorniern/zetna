@@ -1,4 +1,4 @@
-use super::{ArchSpec, Attention, DeltaNet, Ffn, LayerSpec, Meta, Mixer, Norms};
+use super::{Act, ArchSpec, Attention, DeltaNet, Ffn, LayerSpec, Meta, Mixer, Norms};
 use crate::gguf::GgufFile;
 use crate::model::ModelError;
 
@@ -13,7 +13,11 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         head_dim,
         rope_dims: m.int("rope.dimension_count")?,
         rope_base: m.float("rope.freq_base")?,
+        rope_factors: false,
         gate: true,
+        v_norm: false,
+        v_from_k: false,
+        window: None,
         scale: 1.0 / (head_dim as f32).sqrt(),
     });
     let v_heads = m.int("ssm.time_step_rank")?;
@@ -26,13 +30,12 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
     });
     let layer = |mixer: &Mixer| LayerSpec {
         mixer: mixer.clone(),
-        ffn: Ffn::SwiGlu {
+        ffn: Ffn::Glu {
             ffn: m.int("feed_forward_length").unwrap_or(0),
+            act: Act::Silu,
         },
-        norms: Norms {
-            mixer: "attn_norm",
-            ffn: "post_attention_norm",
-        },
+        norms: Norms::pre("attn_norm", "post_attention_norm"),
+        out_scale: false,
     };
     let nextn = m.int("nextn_predict_layers").unwrap_or(0);
     let blocks = m.int("block_count")? - nextn;
@@ -52,6 +55,8 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         vocab: m.vocab()?,
         context: m.int("context_length")?,
         norm_eps: m.float("attention.layer_norm_rms_epsilon")?,
+        embed_scale: 1.0,
+        softcap: None,
         layers,
         mtp: (nextn > 0).then(|| layer(&attention)),
     })

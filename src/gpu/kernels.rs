@@ -5,6 +5,7 @@ pub(super) const HIP: &str = concat!(
     include_str!("../../kernels/hip/quant.hip"),
     include_str!("../../kernels/hip/attention.hip"),
     include_str!("../../kernels/hip/deltanet.hip"),
+    include_str!("../../kernels/hip/ops.hip"),
 );
 
 pub(super) const RMS_NORM: ZslShader = zsl!(
@@ -32,59 +33,6 @@ pub(super) const RMS_NORM: ZslShader = zsl!(
     }
 );
 
-pub(super) const HEAD_NORM_ROPE: ZslShader = zsl!(
-    push P { d: u32, heads: u32, kv_heads: u32, base: f32, eps: f32 }
-    @workgroup_size(64)
-    kernel head_norm_rope(x: device mut buffer<f32>, w: device buffer<f32>, xk: device mut buffer<f32>, wk: device buffer<f32>, meta: device buffer<u32>, p: P) {
-        shared t: array<f32, 512>
-        shared nw: array<f32, 512>
-        let lx = local_id().x
-        let all = p.heads + p.kv_heads
-        let row = group_id().x / all
-        let slot = group_id().x - row * all
-        let q_off = (row * p.heads + slot) * p.d
-        let k_off = (row * p.kv_heads + slot - p.heads) * p.d
-        let s: f32 = 0.0
-        for j in 0..(p.d + 63) / 64 {
-            let i = lx + j * 64
-            if i < p.d {
-                let v: f32 = 0.0
-                if slot < p.heads {
-                    v = x[q_off + i]
-                    nw[i] = w[i]
-                } else {
-                    v = xk[k_off + i]
-                    nw[i] = wk[i]
-                }
-                t[i] = v
-                s = s + v * v
-            }
-        }
-        let total = workgroup_reduce_add(s)
-        barrier()
-        let inv = 1.0 / sqrt(total / f32(p.d) + p.eps)
-        let half = p.d / 2
-        let theta0 = f32(meta[row * 2])
-        for j in 0..(half + 63) / 64 {
-            let i = lx + j * 64
-            if i < half {
-                let a = t[i] * inv * nw[i]
-                let b = t[i + half] * inv * nw[i + half]
-                let theta = theta0 * pow(p.base, -2.0 * f32(i) / f32(p.d))
-                let c = cos(theta)
-                let sn = sin(theta)
-                if slot < p.heads {
-                    x[q_off + i] = a * c - b * sn
-                    x[q_off + i + half] = a * sn + b * c
-                } else {
-                    xk[k_off + i] = a * c - b * sn
-                    xk[k_off + i + half] = a * sn + b * c
-                }
-            }
-        }
-    }
-);
-
 pub(super) const ADD: ZslShader = zsl!(
     push P { n: u32 }
     @workgroup_size(256)
@@ -96,26 +44,17 @@ pub(super) const ADD: ZslShader = zsl!(
     }
 );
 
-pub(super) const SILU_MUL: ZslShader = zsl!(
-    push P { n: u32 }
-    @workgroup_size(256)
-    kernel silu_mul(gate: device buffer<f32>, up: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
-        let i = id.x
-        if i < p.n {
-            let g = gate[i]
-            out[i] = g / (1.0 + exp(0.0 - g)) * up[i]
-        }
-    }
-);
-
 pub(super) const STORE_KV: ZslShader = zsl!(
-    push P { count: u32, width: u32, maxp: u32 }
+    push P { count: u32, width: u32, maxp: u32, ring: u32 }
     @workgroup_size(256)
     kernel store_kv(k: device buffer<f32>, v: device buffer<f32>, kc: device mut buffer<f16>, vc: device mut buffer<f16>, meta: device buffer<u32>, table: device buffer<u32>, p: P, id: global_id) {
         let i = id.x
         if i < p.count {
             let row = i / p.width
             let pos = meta[row * 2]
+            if p.ring > 0 {
+                pos = pos - (pos / p.ring) * p.ring
+            }
             let page = table[meta[row * 2 + 1] * p.maxp + pos / 64]
             let at = (page * 64 + pos - (pos / 64) * 64) * p.width + i - row * p.width
             kc[at] = k[i]

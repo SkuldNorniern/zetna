@@ -7,7 +7,7 @@ use zengpu_hal::{GpuDevice, Submission};
 use super::GpuModelError;
 use super::layers::Layer;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
-use super::stage::{Loc, Shape, Stage};
+use super::stage::{Loc, Shape, Stage, ring_tokens};
 use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::dequantize;
@@ -36,6 +36,9 @@ pub struct Engine {
     table_version: u64,
     /// Some layer carries recurrent state, so rewinds land on snapshots.
     recurrent: bool,
+    /// Furthest back a rewind can go while windowed layers' rings still
+    /// hold the keys it needs.
+    reach: Option<usize>,
     /// Host copy of the token embeddings, for MTP rows on the last device.
     embed: Option<HostEmbed>,
     /// `(seq, step)` states to restore before the next pass.
@@ -183,7 +186,10 @@ impl Engine {
             .filter_map(|st| {
                 let per_page = st.page_bytes();
                 let b = st.gpu.device.memory_budget()?;
-                let free = b.budget.saturating_sub(b.usage).saturating_sub(HEADROOM);
+                let free = b
+                    .budget
+                    .saturating_sub(b.usage)
+                    .saturating_sub(HEADROOM + st.ring_bytes());
                 (per_page > 0).then(|| (free / per_page) as usize)
             })
             .min()
@@ -213,6 +219,11 @@ impl Engine {
             st.alloc_kv(pages)?;
         }
         let recurrent = c.recurrent();
+        let reach = c
+            .attention()
+            .filter_map(|a| a.window)
+            .min()
+            .map(|w| ring_tokens(&c) - w);
         let mut model = Self {
             spec: c,
             stages,
@@ -227,6 +238,7 @@ impl Engine {
             table_version: 0,
             embed,
             recurrent,
+            reach,
             restore: Vec::new(),
             seqs: (0..seqs)
                 .map(|_| Seq {
@@ -317,8 +329,14 @@ impl Engine {
     /// Position `seq` would resume from if rewound to keep `keep` tokens.
     pub fn resume_point(&self, seq: usize, keep: usize) -> usize {
         let s = &self.seqs[seq];
-        if keep >= s.pos || !self.recurrent {
-            return s.pos.min(keep);
+        if keep >= s.pos {
+            return s.pos;
+        }
+        if self.reach.is_some_and(|r| s.pos - keep > r) {
+            return 0;
+        }
+        if !self.recurrent {
+            return keep;
         }
         s.snaps
             .iter()
@@ -333,6 +351,9 @@ impl Engine {
     /// can start from: a recurrent-state snapshot position.
     pub fn share_point(&self, donor: usize, limit: usize) -> Option<usize> {
         let d = &self.seqs[donor];
+        if self.reach.is_some() {
+            return None;
+        }
         if !self.recurrent {
             return Some(limit.min(d.pos)).filter(|&p| p > 0);
         }
@@ -387,6 +408,10 @@ impl Engine {
         if keep >= self.seqs[seq].pos {
             self.shrink(seq);
             return Ok(self.seqs[seq].pos);
+        }
+        if self.reach.is_some_and(|r| self.seqs[seq].pos - keep > r) {
+            self.reset(seq)?;
+            return Ok(0);
         }
         if !self.recurrent {
             let s = &mut self.seqs[seq];

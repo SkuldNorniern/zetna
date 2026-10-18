@@ -2,14 +2,15 @@ extern "C" __global__ __launch_bounds__(128) void attention(
     const float* q, const f16* keys, const f16* values, float* out, float* part,
     const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int d,
     unsigned int heads, unsigned int group, unsigned int kv_stride, unsigned int split,
-    float scale) {
+    float scale, unsigned int window, unsigned int ring) {
     __shared__ float qs[512];
     __shared__ float sc[128];
     __shared__ float red[128];
     unsigned int h = blockIdx.x, r = blockIdx.y, z = blockIdx.z, tid = threadIdx.x;
     unsigned int len = pos0 + r + 1;
-    unsigned int begin = z * split;
-    unsigned int end = min(len, begin + split);
+    unsigned int lo = window && len > window ? len - window : 0;
+    unsigned int begin = max(lo, z * split);
+    unsigned int end = min(len, z * split + split);
     unsigned int kv = (h / group) * d;
     const unsigned int* tab = table + toff;
     const float* qh = q + ((size_t)r * heads + h) * d;
@@ -21,7 +22,7 @@ extern "C" __global__ __launch_bounds__(128) void attention(
         unsigned int t = c + tid;
         float s = -ZINF;
         if (t < end) {
-            const f16* k = keys + KV_ROW(tab, t) * kv_stride + kv;
+            const f16* k = keys + KV_ROW(tab, KV_SLOT(t, ring)) * kv_stride + kv;
             s = 0.f;
             for (unsigned int i = 0; i < d; ++i) s += qs[i] * (float)k[i];
             s *= scale;
@@ -29,7 +30,7 @@ extern "C" __global__ __launch_bounds__(128) void attention(
         float mn = fmaxf(m, block_reduce(s, red, true));
         float p = t < end ? __expf(s - mn) : 0.f;
         sc[tid] = p;
-        float corr = __expf(m - mn);
+        float corr = m == -ZINF ? 0.f : __expf(m - mn);
         l = l * corr + block_reduce(p, red, false);
         unsigned int span = min(128u, end - c);
         for (int j = 0; j < 4; ++j) {
@@ -37,7 +38,7 @@ extern "C" __global__ __launch_bounds__(128) void attention(
             if (i >= d) break;
             float a = acc[j] * corr;
             for (unsigned int u = 0; u < span; ++u)
-                a += sc[u] * (float)values[KV_ROW(tab, c + u) * kv_stride + kv + i];
+                a += sc[u] * (float)values[KV_ROW(tab, KV_SLOT(c + u, ring)) * kv_stride + kv + i];
             acc[j] = a;
         }
         m = mn;
@@ -91,43 +92,51 @@ extern "C" __global__ __launch_bounds__(128) void attention_combine(
     }
 }
 
-template <int D>
+/// One block per (kv head, run of up to G of its query heads, split).
+template <int D, int G>
 __device__ void attention_decode(
     const float* q, const f16* keys, const f16* values, float* out, float* part,
     const unsigned int* meta, const unsigned int* table, unsigned int maxp, unsigned int heads,
-    unsigned int group, unsigned int kv_stride, unsigned int split, float scale) {
+    unsigned int group, unsigned int kv_stride, unsigned int split, float scale,
+    unsigned int window, unsigned int ring) {
     constexpr int V = D / 32;
-    constexpr int GMAX = 8;
-    __shared__ float merge[4][GMAX][D + 2];
-    unsigned int kvh = blockIdx.x, r = blockIdx.y, z = blockIdx.z, tid = threadIdx.x;
+    __shared__ float merge[4][G][D + 2];
+    unsigned int runs = (group + G - 1) / G;
+    unsigned int kvh = blockIdx.x / runs, g0 = blockIdx.x % runs * G;
+    unsigned int r = blockIdx.y, z = blockIdx.z, tid = threadIdx.x;
     unsigned int lane = tid & 31, wave = tid >> 5;
     unsigned int len = meta[2 * r] + 1;
-    unsigned int begin = z * split, end = min(len, begin + split);
+    unsigned int lo = window && len > window ? len - window : 0;
+    unsigned int begin = lo + z * split, end = min(len, begin + split);
+    unsigned int count = min((unsigned int)G, group - g0);
     const unsigned int* tab = table + meta[2 * r + 1] * maxp;
     q += (size_t)r * heads * D;
     out += (size_t)r * heads * D;
     part += (size_t)r * heads * gridDim.z * (D + 2);
     unsigned int kv = kvh * D + lane * V;
-    float qv[GMAX][V], acc[GMAX][V], m[GMAX], l[GMAX];
-    for (int g = 0; g < GMAX; ++g) {
+    unsigned int h0 = kvh * group + g0;
+    float qv[G][V], acc[G][V], m[G], l[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
         m[g] = -ZINF;
         l[g] = 0.f;
         for (int i = 0; i < V; ++i) {
             acc[g][i] = 0.f;
-            qv[g][i] = g < (int)group ? q[(size_t)(kvh * group + g) * D + lane * V + i] * scale : 0.f;
+            qv[g][i] = g < (int)count ? q[(size_t)(h0 + g) * D + lane * V + i] * scale : 0.f;
         }
     }
     for (unsigned int t = begin + wave; t < end; t += 4) {
         float k[V], v[V];
-        size_t row = KV_ROW(tab, t) * kv_stride + kv;
+        size_t row = KV_ROW(tab, KV_SLOT(t, ring)) * kv_stride + kv;
         const f16* kr = keys + row;
         const f16* vr = values + row;
         for (int i = 0; i < V; ++i) {
             k[i] = (float)kr[i];
             v[i] = (float)vr[i];
         }
-        for (int g = 0; g < GMAX; ++g) {
-            if (g >= (int)group) break;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (g >= (int)count) continue;
             float s = 0.f;
             for (int i = 0; i < V; ++i) s += qv[g][i] * k[i];
             for (int off = 16; off > 0; off >>= 1) s += SHFL_XOR(s, off, 32);
@@ -139,8 +148,9 @@ __device__ void attention_decode(
             m[g] = mn;
         }
     }
-    for (int g = 0; g < GMAX; ++g) {
-        if (g >= (int)group) break;
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (g >= (int)count) continue;
         if (lane == 0) {
             merge[wave][g][0] = m[g];
             merge[wave][g][1] = l[g];
@@ -148,7 +158,7 @@ __device__ void attention_decode(
         for (int i = 0; i < V; ++i) merge[wave][g][2 + lane * V + i] = acc[g][i];
     }
     __syncthreads();
-    for (unsigned int g = wave; g < group; g += 4) {
+    for (unsigned int g = wave; g < count; g += 4) {
         float mm = -ZINF;
         for (int w = 0; w < 4; ++w) mm = fmaxf(mm, merge[w][g][0]);
         float ll = 0.f, sc[4];
@@ -156,7 +166,7 @@ __device__ void attention_decode(
             sc[w] = merge[w][g][0] == -ZINF ? 0.f : __expf(merge[w][g][0] - mm);
             ll += merge[w][g][1] * sc[w];
         }
-        unsigned int h = kvh * group + g;
+        unsigned int h = h0 + g;
         float* dst = gridDim.z == 1 ? nullptr : part + ((size_t)h * gridDim.z + z) * (D + 2);
         if (dst && lane == 0) {
             dst[0] = mm;
@@ -173,19 +183,19 @@ __device__ void attention_decode(
     }
 }
 
-extern "C" __global__ __launch_bounds__(128) void attention_decode_128(
-    const float* q, const f16* keys, const f16* values, float* out, float* part,
-    const unsigned int* meta, const unsigned int* table, unsigned int maxp, unsigned int heads,
-    unsigned int group, unsigned int kv_stride, unsigned int split, float scale) {
-    attention_decode<128>(q, keys, values, out, part, meta, table, maxp, heads, group, kv_stride, split, scale);
-}
-
-extern "C" __global__ __launch_bounds__(128) void attention_decode_256(
-    const float* q, const f16* keys, const f16* values, float* out, float* part,
-    const unsigned int* meta, const unsigned int* table, unsigned int maxp, unsigned int heads,
-    unsigned int group, unsigned int kv_stride, unsigned int split, float scale) {
-    attention_decode<256>(q, keys, values, out, part, meta, table, maxp, heads, group, kv_stride, split, scale);
-}
+#define DECODE(D, G)                                                                              \
+    extern "C" __global__ __launch_bounds__(128) void attention_decode_##D##_##G(                 \
+        const float* q, const f16* keys, const f16* values, float* out, float* part,              \
+        const unsigned int* meta, const unsigned int* table, unsigned int maxp,                   \
+        unsigned int heads, unsigned int group, unsigned int kv_stride, unsigned int split,       \
+        float scale, unsigned int window, unsigned int ring) {                                    \
+        attention_decode<D, G>(q, keys, values, out, part, meta, table, maxp, heads, group,       \
+                               kv_stride, split, scale, window, ring);                            \
+    }
+DECODE(128, 8)
+DECODE(256, 8)
+DECODE(256, 2)
+DECODE(512, 4)
 
 #if ZETNA_WMMA
 template <int OFF>
@@ -194,19 +204,23 @@ __device__ __forceinline__ float xor16(float v) {
         float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 | OFF, 0xf, 0xf, false));
 }
 
-template <int D>
+/// Causal prefill attention: 8 waves, each S of them splitting one 16-row
+/// query tile's head dim, over key tiles of KT.
+template <int D, int S, int KT>
 __device__ void attention_wmma(
     const float* q, const f16* keys, const f16* values, float* out,
     const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,
-    unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
-    constexpr int W = 8, F = D / 32, T = W * 32, PER = 32 * D / 8 / T, R = W / 2 * 16;
-    __shared__ f16 ks[32][D + 8];
-    __shared__ f16 vt[D][40];
-    __shared__ f16 ps[W][16][40];
-    __shared__ float sx[W][2][8][32];
+    unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,
+    unsigned int window, unsigned int ring) {
+    constexpr int W = 8, F = D / (16 * S), T = W * 32, PER = KT * D / 8 / T, R = W / S * 16;
+    constexpr int NK = KT / 16;
+    __shared__ f16 ks[KT][D + 8];
+    __shared__ f16 vt[D][KT + 8];
+    __shared__ f16 ps[W][16][KT + 8];
+    __shared__ float sx[W][NK][8][32];
     unsigned int h = blockIdx.x, q0 = blockIdx.y * R, tid = threadIdx.x;
-    unsigned int lane = tid & 31, wave = tid >> 5, dh = wave & 1;
-    unsigned int qrow0 = q0 + (wave >> 1) * 16, d0 = dh * (D / 2);
+    unsigned int lane = tid & 31, wave = tid >> 5, dh = wave % S, rg = wave / S;
+    unsigned int qrow0 = q0 + rg * 16, d0 = dh * (D / S);
     unsigned int kv = (h / group) * D;
     const unsigned int* tab = table + toff;
     h8 qa[F];
@@ -232,30 +246,33 @@ __device__ void attention_wmma(
     }
     unsigned int kend = pos0 + min(q0 + R, n);
     unsigned int wend = pos0 + min(qrow0 + 16, n);
+    unsigned int first = pos0 + q0, wfirst = pos0 + qrow0;
+    unsigned int cstart = window && first + 1 > window ? (first + 1 - window) / KT * KT : 0;
+    unsigned int wlo = window && wfirst + 1 > window ? wfirst + 1 - window : 0;
     h8 rk[PER], rv[PER];
     auto load = [&](unsigned int c) {
         for (int p = 0; p < PER; ++p) {
             unsigned int e = tid + p * T, t = e / (D / 8), j = (e % (D / 8)) * 8;
-            rk[p] = *(const h8*)&keys[KV_ROW(tab, min(c + t, kend - 1)) * kv_stride + kv + j];
-            unsigned int tv = e % 32, jv = e / 32 * 8;
-            rv[p] = *(const h8*)&values[KV_ROW(tab, min(c + tv, kend - 1)) * kv_stride + kv + jv];
+            rk[p] = *(const h8*)&keys[KV_ROW(tab, KV_SLOT(min(c + t, kend - 1), ring)) * kv_stride + kv + j];
+            unsigned int tv = e % KT, jv = e / KT * 8;
+            rv[p] = *(const h8*)&values[KV_ROW(tab, KV_SLOT(min(c + tv, kend - 1), ring)) * kv_stride + kv + jv];
         }
     };
-    load(0);
-    for (unsigned int c = 0; c < kend; c += 32) {
+    load(cstart);
+    for (unsigned int c = cstart; c < kend; c += KT) {
         __syncthreads();
         for (int p = 0; p < PER; ++p) {
             unsigned int e = tid + p * T, t = e / (D / 8), j = (e % (D / 8)) * 8;
             *(h8*)&ks[t][j] = rk[p];
-            unsigned int tv = e % 32, jv = e / 32 * 8;
+            unsigned int tv = e % KT, jv = e / KT * 8;
             for (int x = 0; x < 8; ++x) vt[jv + x][tv] = rv[p][x];
         }
         __syncthreads();
-        if (c + 32 < kend) load(c + 32);
-        bool live = c < wend;
-        f8 s[2];
+        if (c + KT < kend) load(c + KT);
+        bool live = c < wend && c + KT > wlo;
+        f8 s[NK];
         if (live)
-            for (int nf = 0; nf < 2; ++nf) {
+            for (int nf = 0; nf < NK; ++nf) {
                 f8 acc = {};
                 for (int f = 0; f < F; ++f) {
                     h8 b = *(const h8*)&ks[nf * 16 + (lane & 15)][d0 + f * 16 + (lane >> 4) * 8];
@@ -266,42 +283,50 @@ __device__ void attention_wmma(
             }
         __syncthreads();
         if (!live) continue;
-        for (int nf = 0; nf < 2; ++nf)
-            for (int e = 0; e < 8; ++e) s[nf][e] += sx[wave ^ 1][nf][e][lane];
-        bool diag = c + 32 > pos0 + qrow0;
+        for (int x = 1; x < S; ++x) {
+            unsigned int other = rg * S + (dh + x) % S;
+            for (int nf = 0; nf < NK; ++nf)
+                for (int e = 0; e < 8; ++e) s[nf][e] += sx[other][nf][e][lane];
+        }
+        bool mask = c + KT > wfirst || window;
         float corr[8];
         for (int e = 0; e < 8; ++e) {
             unsigned int rr = (lane >> 4) * 8 + e;
-            unsigned int qpos = pos0 + qrow0 + rr;
+            unsigned int qpos = wfirst + rr;
             float rmax = -ZINF;
-            for (int nf = 0; nf < 2; ++nf) {
+            for (int nf = 0; nf < NK; ++nf) {
                 unsigned int t = c + nf * 16 + (lane & 15);
-                if (diag && (t > qpos || t >= kend)) s[nf][e] = -ZINF;
+                if (mask && (t > qpos || t >= kend || (window && qpos - t >= window))) s[nf][e] = -ZINF;
                 rmax = fmaxf(rmax, s[nf][e]);
             }
-            rmax = fmaxf(rmax, xor16<8>(rmax)); rmax = fmaxf(rmax, xor16<4>(rmax)); rmax = fmaxf(rmax, xor16<2>(rmax)); rmax = fmaxf(rmax, xor16<1>(rmax));
+            rmax = fmaxf(rmax, xor16<8>(rmax));
+            rmax = fmaxf(rmax, xor16<4>(rmax));
+            rmax = fmaxf(rmax, xor16<2>(rmax));
+            rmax = fmaxf(rmax, xor16<1>(rmax));
             float mn = fmaxf(mrow[e], rmax);
-            float cr = __expf(mrow[e] - mn);
+            float cr = mn == -ZINF ? 1.f : __expf(mrow[e] - mn);
             float psum = 0.f;
-            for (int nf = 0; nf < 2; ++nf) {
-                float p = __expf(s[nf][e] - mn);
+            for (int nf = 0; nf < NK; ++nf) {
+                float p = mn == -ZINF ? 0.f : __expf(s[nf][e] - mn);
                 ps[wave][rr][nf * 16 + (lane & 15)] = (f16)p;
                 psum += p;
             }
-            psum += xor16<8>(psum); psum += xor16<4>(psum); psum += xor16<2>(psum); psum += xor16<1>(psum);
+            psum += xor16<8>(psum);
+            psum += xor16<4>(psum);
+            psum += xor16<2>(psum);
+            psum += xor16<1>(psum);
             lrow[e] = lrow[e] * cr + psum;
             mrow[e] = mn;
             corr[e] = cr;
         }
         for (int f = 0; f < F; ++f)
             for (int e = 0; e < 8; ++e) o[f][e] *= corr[e];
-        h8 pa0 = *(const h8*)&ps[wave][lane & 15][(lane >> 4) * 8];
-        h8 pa1 = *(const h8*)&ps[wave][lane & 15][16 + (lane >> 4) * 8];
-        for (int f = 0; f < F; ++f) {
-            h8 v0 = *(const h8*)&vt[d0 + f * 16 + (lane & 15)][(lane >> 4) * 8];
-            h8 v1 = *(const h8*)&vt[d0 + f * 16 + (lane & 15)][16 + (lane >> 4) * 8];
-            o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa0, v0, o[f]);
-            o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa1, v1, o[f]);
+        for (int kk = 0; kk < NK; ++kk) {
+            h8 pa = *(const h8*)&ps[wave][lane & 15][kk * 16 + (lane >> 4) * 8];
+            for (int f = 0; f < F; ++f) {
+                h8 v = *(const h8*)&vt[d0 + f * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8];
+                o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa, v, o[f]);
+            }
         }
     }
     for (int e = 0; e < 8; ++e) {
@@ -312,17 +337,17 @@ __device__ void attention_wmma(
             out[((size_t)r * heads + h) * D + d0 + f * 16 + (lane & 15)] = o[f][e] * inv;
     }
 }
-extern "C" __global__ __launch_bounds__(256) void attention_wmma_128(
-    const float* q, const f16* keys, const f16* values, float* out,
-    const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,
-    unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
-    attention_wmma<128>(q, keys, values, out, table, toff, pos0, n, heads, group, kv_stride, scale);
-}
 
-extern "C" __global__ __launch_bounds__(256) void attention_wmma_256(
-    const float* q, const f16* keys, const f16* values, float* out,
-    const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,
-    unsigned int heads, unsigned int group, unsigned int kv_stride, float scale) {
-    attention_wmma<256>(q, keys, values, out, table, toff, pos0, n, heads, group, kv_stride, scale);
-}
+#define PREFILL(D, S, KT)                                                                         \
+    extern "C" __global__ __launch_bounds__(256) void attention_wmma_##D(                         \
+        const float* q, const f16* keys, const f16* values, float* out,                           \
+        const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,          \
+        unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,              \
+        unsigned int window, unsigned int ring) {                                                 \
+        attention_wmma<D, S, KT>(q, keys, values, out, table, toff, pos0, n, heads, group,        \
+                                 kv_stride, scale, window, ring);                                 \
+    }
+PREFILL(128, 2, 32)
+PREFILL(256, 2, 32)
+PREFILL(512, 4, 16)
 #endif
