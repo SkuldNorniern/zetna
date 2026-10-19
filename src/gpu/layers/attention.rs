@@ -126,7 +126,6 @@ impl Stage {
             ],
             flat(n * kvd),
         );
-        let (seq, pos) = shape.prefill.unwrap_or((0, 0));
         attention(
             p,
             s.q,
@@ -137,10 +136,9 @@ impl Stage {
             meta,
             table,
             AttnShape {
-                pos,
-                toff: seq * maxp,
+                decode: shape.decode,
+                prefill: shape.prefill.map(|(seq, pos)| (seq * maxp, pos)),
                 maxp,
-                batch: shape.prefill.is_none(),
                 heads,
                 kv_heads,
                 d,
@@ -166,9 +164,12 @@ impl Stage {
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct AttnShape {
-    pub pos: u32,
-    /// Start of the prefill sequence's row in the page table.
-    pub toff: u32,
+    /// Leading rows that each continue their own sequence at the position
+    /// `meta` gives.
+    pub decode: u32,
+    /// Page table offset and start position of the rows after them, which
+    /// all continue one sequence.
+    pub prefill: Option<(u32, u32)>,
     /// Page table row length.
     pub maxp: u32,
     pub heads: u32,
@@ -177,9 +178,8 @@ pub(in crate::gpu) struct AttnShape {
     pub group: u32,
     pub kv_stride: u32,
     pub scale: f32,
+    /// Longest decode row's sequence length.
     pub len: u32,
-    /// Each row is its own sequence at the position `meta` gives.
-    pub batch: bool,
     /// Keys a query sees, 0 for all before it.
     pub window: u32,
     /// Cache slots per sequence when the cache is a ring, else 0.
@@ -199,9 +199,9 @@ pub(in crate::gpu) fn attention(
     table: BufferHandle,
     a: AttnShape,
 ) {
-    let (k, n) = (p.k, p.n);
+    let k = p.k;
     let tail = [Scalar::U32(a.window), Scalar::U32(a.ring)];
-    if n == 1 || a.batch {
+    if a.decode > 0 {
         let span = if a.window > 0 {
             a.len.min(a.window)
         } else {
@@ -223,20 +223,26 @@ pub(in crate::gpu) fn attention(
             pipe,
             &[q, keys, values, out, part, meta, table],
             scalars,
-            [a.kv_heads * a.group.div_ceil(g), n, splits],
+            [a.kv_heads * a.group.div_ceil(g), a.decode, splits],
         );
         if splits > 1 {
             p.launch(
                 k.combine,
                 &[part, out],
                 vec![Scalar::U32(a.d), Scalar::U32(a.heads), Scalar::U32(splits)],
-                [a.heads, n, 1],
+                [a.heads, a.decode, 1],
             );
         }
-    } else if let Some((prefill, rows)) = k.prefill(a.d) {
+    }
+    let n = p.n - a.decode;
+    let Some((toff, pos)) = a.prefill.filter(|_| n > 0) else {
+        return;
+    };
+    let first = Scalar::U32(a.decode);
+    if let Some((prefill, rows)) = k.prefill(a.d) {
         let mut scalars = vec![
-            Scalar::U32(a.toff),
-            Scalar::U32(a.pos),
+            Scalar::U32(toff),
+            Scalar::U32(pos),
             Scalar::U32(n),
             Scalar::U32(a.heads),
             Scalar::U32(a.group),
@@ -244,6 +250,7 @@ pub(in crate::gpu) fn attention(
             Scalar::F32(a.scale),
         ];
         scalars.extend(tail);
+        scalars.push(first);
         p.launch(
             prefill,
             &[q, keys, values, out, table],
@@ -252,16 +259,17 @@ pub(in crate::gpu) fn attention(
         );
     } else {
         let mut scalars = vec![
-            Scalar::U32(a.toff),
-            Scalar::U32(a.pos),
+            Scalar::U32(toff),
+            Scalar::U32(pos),
             Scalar::U32(a.d),
             Scalar::U32(a.heads),
             Scalar::U32(a.group),
             Scalar::U32(a.kv_stride),
-            Scalar::U32(a.len),
+            Scalar::U32(u32::MAX),
             Scalar::F32(a.scale),
         ];
         scalars.extend(tail);
+        scalars.push(first);
         p.launch(
             k.attn,
             &[q, keys, values, out, part, table],

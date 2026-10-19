@@ -121,6 +121,17 @@ struct Step {
     chunk: Chunk,
     runs: Vec<(usize, usize, usize)>,
     rows: Vec<(usize, u32)>,
+    /// Fill tokens the pass feeds after its decode rows.
+    took: usize,
+}
+
+/// Prompt tokens of a sequence still prefilling, fed after a pass's
+/// decode rows to fill it up to `budget` rows.
+#[derive(Clone, Copy)]
+pub struct Fill<'a> {
+    pub seq: usize,
+    pub tokens: &'a [u32],
+    pub budget: usize,
 }
 
 /// First block of each stage, splitting block weight bytes evenly.
@@ -491,6 +502,42 @@ impl Engine {
         self.seqs[seq].marks = marks;
     }
 
+    /// End of the slice of `tokens`, fed to `seq` from `start`, that begins
+    /// at `at`: at most `size` long and cut at the next mark or periodic
+    /// snapshot point; also picks and records the snapshot slot it fills.
+    fn cut(
+        &mut self,
+        seq: usize,
+        start: usize,
+        tokens: &[u32],
+        at: usize,
+        size: usize,
+    ) -> (usize, Option<usize>) {
+        let s = &self.seqs[seq];
+        let mut end = (at + size).min(tokens.len());
+        let every = (start + at) / SNAP_EVERY * SNAP_EVERY + SNAP_EVERY - start;
+        if let Some(m) = s
+            .marks
+            .iter()
+            .filter_map(|m| m.checked_sub(start))
+            .chain([every])
+            .filter(|&m| m > at && m < end)
+            .min()
+        {
+            end = m;
+        }
+        let cut = end == tokens.len() || (start + end).is_multiple_of(SNAP_EVERY);
+        let snap = (self.recurrent && (cut || s.marks.contains(&(start + end)))).then(|| {
+            (0..SNAPSHOTS)
+                .min_by_key(|&i| s.snaps[i].map(|p| (s.marks.contains(&p), p)))
+                .unwrap_or(0)
+        });
+        if let Some(slot) = snap {
+            self.seqs[seq].snaps[slot] = Some(start + end);
+        }
+        (end, snap)
+    }
+
     /// Feed `tokens` to `seq` without computing logits.
     pub fn prefill(&mut self, seq: usize, tokens: &[u32]) -> Result<(), GpuModelError> {
         let start = self.seqs[seq].pos;
@@ -498,30 +545,12 @@ impl Engine {
             return Err(GpuModelError::ContextFull(self.ctx));
         }
         self.grow(seq, start + tokens.len())?;
-        let marks = self.seqs[seq].marks.clone();
         let mut chunks = Vec::new();
         let size = tokens.len().div_ceil(4).clamp(256, CHUNK);
         let mut at = 0;
         while at < tokens.len() {
-            let mut end = (at + size).min(tokens.len());
-            let every = (start + at) / SNAP_EVERY * SNAP_EVERY + SNAP_EVERY - start;
-            if let Some(m) = marks
-                .iter()
-                .filter_map(|m| m.checked_sub(start))
-                .chain([every])
-                .filter(|&m| m > at && m < end)
-                .min()
-            {
-                end = m;
-            }
+            let (end, snap) = self.cut(seq, start, tokens, at, size);
             let pos0 = (start + at) as u32;
-            let snaps = &self.seqs[seq].snaps;
-            let cut = end == tokens.len() || (start + end).is_multiple_of(SNAP_EVERY);
-            let snap = (self.recurrent && (cut || marks.contains(&(start + end)))).then(|| {
-                (0..SNAPSHOTS)
-                    .min_by_key(|&i| snaps[i].map(|p| (marks.contains(&p), p)))
-                    .unwrap_or(0)
-            });
             let ids = tokens[at..end].to_vec();
             let embeds = match &self.embed {
                 Some(e) => Some(e.rows(&ids)?),
@@ -533,8 +562,9 @@ impl Engine {
                     .collect(),
                 groups: vec![0, (end - at) as u32],
                 shape: Shape {
+                    decode: 0,
                     prefill: Some((seq as u32, pos0)),
-                    len: (start + end) as u32,
+                    len: 1,
                     head: false,
                     maxp: self.maxp as u32,
                     groups: 1,
@@ -554,9 +584,6 @@ impl Engine {
                     Vec::new()
                 },
             });
-            if let Some(slot) = snap {
-                self.seqs[seq].snaps[slot] = Some(start + end);
-            }
             at = end;
         }
         self.run(chunks)?;
@@ -574,32 +601,54 @@ impl Engine {
         rows: &[(usize, u32)],
         logits: bool,
     ) -> Result<Decoded, GpuModelError> {
-        let step = self.prepare(rows)?;
-        let n = rows.len();
+        Ok(self.step(rows, None, logits)?.0)
+    }
+
+    /// `decode` that also feeds the first tokens of `fill` to its sequence,
+    /// at most `budget` rows in all; returns how many fill tokens went in.
+    pub fn step(
+        &mut self,
+        rows: &[(usize, u32)],
+        fill: Option<Fill<'_>>,
+        logits: bool,
+    ) -> Result<(Decoded, usize), GpuModelError> {
+        let step = self.prepare(rows, fill)?;
         self.run(vec![step.chunk.clone()])?;
         self.complete(&step);
-        self.outputs(n, logits)
+        Ok((self.outputs(rows.len(), logits)?, step.took))
     }
 
     /// Decode two disjoint groups of one-row sequences in turn, so the
-    /// second device runs one group while the first runs the other.
-    /// `next` takes a group's output and returns its next rows, empty to
-    /// stop that group; a group also stops when the KV pool runs out.
+    /// second device runs one group while the first runs the other, each
+    /// pass also feeding `fill` until it runs out. `next` takes a group's
+    /// output and returns its next rows, empty to stop that group; a group
+    /// also stops when the KV pool runs out, and both once `fill` is done.
+    /// Returns how many fill tokens went in.
     pub fn pipeline(
         &mut self,
         mut groups: [Vec<(usize, u32)>; 2],
+        fill: Option<Fill<'_>>,
         logits: bool,
         mut next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<(usize, u32)>,
-    ) -> Result<(), GpuModelError> {
+    ) -> Result<usize, GpuModelError> {
+        let mut took = 0;
+        let open = |took: usize| fill.is_none_or(|f| took < f.tokens.len());
+        let rest = |took: usize| {
+            fill.filter(|f| took < f.tokens.len()).map(|f| Fill {
+                tokens: &f.tokens[took..],
+                ..f
+            })
+        };
         if self.stages.len() != 2 {
             let mut g = 0;
-            while groups.iter().any(|r| !r.is_empty()) {
+            while groups.iter().any(|r| !r.is_empty()) && open(took) {
                 if !groups[g].is_empty() {
                     let rows = mem::take(&mut groups[g]);
-                    let out = match self.decode(&rows, logits) {
-                        Err(GpuModelError::KvFull) => return Ok(()),
+                    let (out, t) = match self.step(&rows, rest(took), logits) {
+                        Err(GpuModelError::KvFull) => return Ok(took),
                         r => r?,
                     };
+                    took += t;
                     groups[g] = next(g, &rows, out);
                     if self.has_draft() && !groups[g].is_empty() {
                         self.draft(&groups[g], false)?;
@@ -607,18 +656,25 @@ impl Engine {
                 }
                 g = 1 - g;
             }
-            return Ok(());
+            return Ok(took);
         }
         let h = self.spec.hidden;
+        let mut alive = groups.clone().map(|g| !g.is_empty());
+        let active = |groups: &[Vec<(usize, u32)>; 2], alive: [bool; 2], g: usize, took: usize| {
+            open(took) && (!groups[g].is_empty() || (rest(took).is_some() && alive.contains(&true)))
+        };
         let mut on0: Option<(usize, Step, Submission)> = None;
         let g = usize::from(groups[0].is_empty());
-        if !groups[g].is_empty() {
-            on0 = self.begin(&groups[g])?.map(|(st, sub)| (g, st, sub));
+        if active(&groups, alive, g, took) {
+            on0 = self
+                .begin(&groups[g], rest(took))?
+                .map(|(st, sub)| (g, st, sub));
+            took += on0.as_ref().map_or(0, |o| o.1.took);
             groups[g].clear();
         }
         while let Some((g, step, sub)) = on0.take() {
             sub.wait(Duration::MAX)?;
-            let n = step.rows.len();
+            let n = step.chunk.ids.len();
             let first = &self.stages[0];
             let x = first
                 .gpu
@@ -626,32 +682,40 @@ impl Engine {
                 .read_buffer(first.s.x, 0, (n * h * 4) as u64)?;
             let sub1 = self.submit_stage(1, &step.chunk, Some(&x))?;
             let other = 1 - g;
-            if !groups[other].is_empty() {
+            if active(&groups, alive, other, took) {
                 on0 = self
-                    .begin(&groups[other])?
+                    .begin(&groups[other], rest(took))?
                     .map(|(st, sub)| (other, st, sub));
+                took += on0.as_ref().map_or(0, |o| o.1.took);
                 groups[other].clear();
             }
             sub1.wait(Duration::MAX)?;
             self.complete(&step);
-            let out = self.outputs(n, logits)?;
-            groups[g] = next(g, &step.rows, out);
-            if self.has_draft() && !groups[g].is_empty() {
-                self.draft(&groups[g], false)?;
+            if !step.rows.is_empty() {
+                let out = self.outputs(step.rows.len(), logits)?;
+                groups[g] = next(g, &step.rows, out);
+                alive[g] = !groups[g].is_empty();
+                if self.has_draft() && alive[g] {
+                    self.draft(&groups[g], false)?;
+                }
             }
-            if on0.is_none() && !groups[g].is_empty() {
-                on0 = self.begin(&groups[g])?.map(|(st, sub)| (g, st, sub));
+            if on0.is_none() && active(&groups, alive, g, took) {
+                on0 = self
+                    .begin(&groups[g], rest(took))?
+                    .map(|(st, sub)| (g, st, sub));
+                took += on0.as_ref().map_or(0, |o| o.1.took);
                 groups[g].clear();
             }
         }
-        Ok(())
+        Ok(took)
     }
 
     fn begin(
         &mut self,
         rows: &[(usize, u32)],
+        fill: Option<Fill<'_>>,
     ) -> Result<Option<(Step, Submission)>, GpuModelError> {
-        let step = match self.prepare(rows) {
+        let step = match self.prepare(rows, fill) {
             Err(GpuModelError::KvFull) => return Ok(None),
             r => r?,
         };
@@ -667,8 +731,14 @@ impl Engine {
         mine
     }
 
-    fn prepare(&mut self, rows: &[(usize, u32)]) -> Result<Step, GpuModelError> {
-        assert!(!rows.is_empty() && rows.len() <= MAX_ROWS);
+    fn prepare(
+        &mut self,
+        rows: &[(usize, u32)],
+        fill: Option<Fill<'_>>,
+    ) -> Result<Step, GpuModelError> {
+        let size = fill.map_or(0, |f| f.budget.min(CHUNK).saturating_sub(rows.len()));
+        let fill = fill.filter(|f| size > 0 && !f.tokens.is_empty());
+        assert!(rows.len() <= MAX_ROWS);
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         for (i, &(s, _)) in rows.iter().enumerate() {
             match runs.last_mut() {
@@ -683,7 +753,7 @@ impl Engine {
             self.grow(s, self.seqs[s].pos + m)?;
         }
         let mut meta = Vec::with_capacity(rows.len() * 2);
-        let mut groups = Vec::with_capacity(runs.len() * 2);
+        let mut groups = Vec::with_capacity(runs.len() * 2 + 2);
         for &(s, first, m) in &runs {
             let pos = self.seqs[s].pos;
             for k in 0..m {
@@ -692,29 +762,66 @@ impl Engine {
             groups.extend([first as u32, m as u32]);
         }
         let len = runs.iter().map(|&(s, _, m)| self.seqs[s].pos + m).max();
+        let mut ids: Vec<u32> = rows.iter().map(|&(_, t)| t).collect();
+        let mut seqs: Vec<usize> = runs.iter().map(|r| r.0).collect();
+        let (mut prefill, mut snap, mut embeds, mut took) = (None, None, None, 0);
+        let room = |e: &Self, seq: usize| {
+            let s = &e.seqs[seq];
+            ((s.pages.len() + e.pool.len()).saturating_sub(1) * PAGE).saturating_sub(s.pos)
+        };
+        if let Some(f) = fill.filter(|f| room(self, f.seq) > 0) {
+            let start = self.seqs[f.seq].pos;
+            let size = size.min(room(self, f.seq));
+            let (end, slot) = self.cut(f.seq, start, f.tokens, 0, size);
+            if start + end > self.ctx {
+                return Err(GpuModelError::ContextFull(self.ctx));
+            }
+            self.grow(f.seq, start + end)?;
+            groups.extend([rows.len() as u32, end as u32]);
+            for p in start..start + end {
+                meta.extend([p as u32, f.seq as u32]);
+            }
+            ids.extend_from_slice(&f.tokens[..end]);
+            embeds = match &self.embed {
+                Some(e) => Some(e.rows(&f.tokens[..end])?),
+                None => None,
+            };
+            prefill = Some((f.seq as u32, start as u32));
+            snap = slot.map(|slot| (f.seq, slot));
+            seqs.push(f.seq);
+            took = end;
+            let s = &mut self.seqs[f.seq];
+            s.pos += end;
+            s.mtp_next = s.pos;
+            s.last = None;
+        }
+        if ids.is_empty() {
+            return Err(GpuModelError::KvFull);
+        }
         self.upload_table()?;
-        let seqs: Vec<usize> = runs.iter().map(|r| r.0).collect();
         let restore = self.take_restore(&seqs);
         Ok(Step {
             chunk: Chunk {
-                ids: rows.iter().map(|&(_, t)| t).collect(),
+                ids,
                 meta,
-                groups,
-                embeds: None,
+                groups: groups.clone(),
                 shape: Shape {
-                    prefill: None,
+                    decode: rows.len() as u32,
+                    prefill,
                     len: len.unwrap_or(1) as u32,
-                    head: true,
+                    head: !rows.is_empty(),
                     maxp: self.maxp as u32,
-                    groups: runs.len() as u32,
-                    mtp: false,
+                    groups: (groups.len() / 2) as u32,
+                    mtp: embeds.is_some(),
                 },
-                snap: None,
+                embeds,
+                snap,
                 restore,
                 copies: mem::take(&mut self.cow),
             },
             runs,
             rows: rows.to_vec(),
+            took,
         })
     }
 
@@ -876,6 +983,7 @@ impl Engine {
             &mut plan,
             cfg,
             Shape {
+                decode: n as u32,
                 prefill: None,
                 len,
                 head,

@@ -127,7 +127,8 @@ const PIPELINE_MIN: usize = 3;
 const DRAFT_MAX: usize = 2;
 
 /// Prompt tokens prefilled between decode steps while other replies stream.
-const PREFILL_SLICE: usize = 1024;
+/// Rows of a decode pass a prefilling prompt fills up to.
+const FILL: usize = 128;
 const PREFILL_IDLE: usize = 16384;
 
 struct Live {
@@ -330,21 +331,16 @@ fn worker(
             }
         }
         let ready = |session: &Session, l: &Live| session.pending(l.seq) == 0;
-        if let Some(i) = live.iter().position(|l| !ready(&session, l)) {
-            let budget = if live.iter().any(|l| ready(&session, l)) {
-                PREFILL_SLICE
-            } else {
-                PREFILL_IDLE
-            };
+        if !live.iter().any(|l| ready(&session, l))
+            && let Some(i) = live.iter().position(|l| !ready(&session, l))
+        {
             let seq = live[i].seq;
-            let need = session.pages_needed(seq, budget.min(session.pending(seq)));
+            let need = session.pages_needed(seq, PREFILL_IDLE.min(session.pending(seq)));
             let busy: Vec<bool> = (0..session.seqs())
                 .map(|s| live.iter().any(|l| l.seq == s))
                 .collect();
-            let room = session.evict(need, &busy);
-            if (room || !live.iter().any(|l| ready(&session, l)))
-                && let Err(e) = session.prefill(seq, budget)
-            {
+            session.evict(need, &busy);
+            if let Err(e) = session.prefill(seq, PREFILL_IDLE) {
                 live.swap_remove(i).fail(&e);
             }
         }
@@ -358,8 +354,14 @@ fn worker(
         if decoding.is_empty() {
             continue;
         }
-        if decoding.len() >= PIPELINE_MIN
-            && live.is_empty()
+        let busy: Vec<bool> = (0..session.seqs())
+            .map(|s| live.iter().chain(&decoding).any(|l| l.seq == s))
+            .collect();
+        let fill = live.first().map(|l| l.seq).filter(|&seq| {
+            session.evict(session.pages_needed(seq, session.pending(seq)), &busy)
+                || session.evict(session.pages_needed(seq, FILL), &busy)
+        });
+        if (decoding.len() >= PIPELINE_MIN || fill.is_some())
             && queue.is_empty()
             && session.model.can_pipeline()
         {
@@ -376,7 +378,7 @@ fn worker(
             });
             let want = halves.iter().flatten().any(|l| l.reply.wants_logits());
             let mut arrived = Vec::new();
-            let r = session.pipeline(groups, want, |g, out| {
+            let r = session.pipeline(groups, fill.map(|s| (s, FILL)), want, |g, out| {
                 while let Ok(job) = jobs.try_recv() {
                     arrived.push(job);
                 }
@@ -422,9 +424,6 @@ fn worker(
             }
             continue;
         }
-        let busy: Vec<bool> = (0..session.seqs())
-            .map(|s| live.iter().chain(&decoding).any(|l| l.seq == s))
-            .collect();
         loop {
             let need: usize = decoding
                 .iter()
@@ -453,7 +452,7 @@ fn worker(
             })
             .collect();
         let want = decoding.iter().any(|l| l.reply.wants_logits());
-        let out = match session.step(&rows, want) {
+        let out = match session.step(&rows, fill.map(|s| (s, FILL)), want) {
             Ok(out) => out,
             Err(e) => {
                 for l in decoding {

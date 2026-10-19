@@ -19,7 +19,7 @@ use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
-pub use engine::{CHUNK, Decoded, Engine, PAGE};
+pub use engine::{CHUNK, Decoded, Engine, Fill, PAGE};
 pub use plan::{MAX_BATCH, MAX_ROWS};
 
 #[derive(Debug)]

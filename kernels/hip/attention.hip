@@ -2,11 +2,13 @@ extern "C" __global__ __launch_bounds__(128) void attention(
     const float* q, const f16* keys, const f16* values, float* out, float* part,
     const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int d,
     unsigned int heads, unsigned int group, unsigned int kv_stride, unsigned int split,
-    float scale, unsigned int window, unsigned int ring) {
+    float scale, unsigned int window, unsigned int ring, unsigned int first) {
     __shared__ float qs[512];
     __shared__ float sc[128];
     __shared__ float red[128];
     unsigned int h = blockIdx.x, r = blockIdx.y, z = blockIdx.z, tid = threadIdx.x;
+    q += (size_t)first * heads * d;
+    out += (size_t)first * heads * d;
     unsigned int len = pos0 + r + 1;
     unsigned int lo = window && len > window ? len - window : 0;
     unsigned int begin = max(lo, z * split);
@@ -343,9 +345,10 @@ __device__ void attention_wmma(
         const float* q, const f16* keys, const f16* values, float* out,                           \
         const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,          \
         unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,              \
-        unsigned int window, unsigned int ring) {                                                 \
-        attention_wmma<D, S, KT>(q, keys, values, out, table, toff, pos0, n, heads, group,        \
-                                 kv_stride, scale, window, ring);                                 \
+        unsigned int window, unsigned int ring, unsigned int first) {                             \
+        size_t at = (size_t)first * heads * D;                                                    \
+        attention_wmma<D, S, KT>(q + at, keys, values, out + at, table, toff, pos0, n, heads,     \
+                                 group, kv_stride, scale, window, ring);                          \
     }
 PREFILL(128, 2, 32)
 PREFILL(256, 2, 32)

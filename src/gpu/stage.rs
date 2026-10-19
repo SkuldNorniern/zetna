@@ -62,9 +62,15 @@ pub(super) struct Mtp {
 
 #[derive(Clone, Copy)]
 pub(super) struct Shape {
-    /// Sequence and start position when every row continues one sequence.
+    /// Leading rows that each continue their own sequence at the position
+    /// `meta` gives.
+    pub decode: u32,
+    /// Sequence and start position of the rows after them, which all
+    /// continue that one sequence.
     pub prefill: Option<(u32, u32)>,
+    /// Longest decode row's sequence length.
     pub len: u32,
+    /// Logits and picks of the decode rows.
     pub head: bool,
     pub maxp: u32,
     pub groups: u32,
@@ -181,7 +187,7 @@ impl Stage {
                     e: gpu.buffer(rows(c.hidden))?,
                     hin: gpu.buffer(rows(c.hidden))?,
                     cat: gpu.buffer(rows(2 * c.hidden))?,
-                    meta: gpu.buffer(MAX_ROWS * 2 * 4)?,
+                    meta: gpu.buffer(rows(2))?,
                     hb: (c.hidden * 4) as u64,
                 })
             }
@@ -235,7 +241,7 @@ impl Stage {
             act: gpu.buffer(rows(ffn))?,
             ids: gpu.buffer(rows(1))?,
             meta: gpu.buffer(rows(2))?,
-            groups: gpu.buffer(MAX_ROWS * 2 * 4)?,
+            groups: gpu.buffer((MAX_ROWS + 1) * 2 * 4)?,
             part: gpu.buffer(MAX_ROWS * heads_part.max(1) * MAX_SPLITS as usize * 4)?,
             best: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
             best_at: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
@@ -479,35 +485,49 @@ impl Stage {
                 (None, None) => p.add(s.x, s.tmp, n * h),
             }
         }
-        if let (Some(head), true) = (&self.head, shape.head) {
+        let nd = shape.decode;
+        if let (Some(head), true, true) = (&self.head, shape.head, nd > 0) {
             let vocab = c.vocab as u32;
-            p.rms(s.x, head.out_norm, s.normed, h, n, eps);
+            p.n = nd;
+            p.rms(s.x, head.out_norm, s.normed, h, nd, eps);
             p.matmul(head.output, s.normed, s.logits, vocab, h);
             if let Some(cap) = c.softcap {
-                p.softcap(s.logits, cap, n * vocab);
+                p.softcap(s.logits, cap, nd * vocab);
             }
-            p.argmax(s.logits, s.best, s.best_at, vocab, n);
+            p.argmax(s.logits, s.best, s.best_at, vocab, nd);
+            p.n = n;
         }
-        if let (Some(head), Some(m), true, Some((seq, _))) =
-            (&self.head, &self.mtp, shape.mtp, shape.prefill)
+        if let (Some(head), Some(m), true, Some((seq, _)), true) =
+            (&self.head, &self.mtp, shape.mtp, shape.prefill, n > nd)
         {
             let hb = u64::from(h) * 4;
             let seq = u64::from(seq);
+            let (at, rows) = (u64::from(nd) * hb, n - nd);
             p.rms(s.x, head.out_norm, s.normed, h, n, eps);
             p.copy_to(m.h, seq * hb, m.hin, 0, hb);
-            if n > 1 {
-                p.copy_to(s.normed, 0, m.hin, hb, u64::from(n - 1) * hb);
+            if rows > 1 {
+                p.copy_to(s.normed, at, m.hin, hb, u64::from(rows - 1) * hb);
             }
             p.copy_to(s.normed, u64::from(n - 1) * hb, m.h, seq * hb, hb);
+            let meta = match nd {
+                0 => s.meta,
+                _ => {
+                    p.copy_to(s.meta, u64::from(nd) * 8, m.meta, 0, u64::from(rows) * 8);
+                    m.meta
+                }
+            };
+            p.n = rows;
             self.mtp_block(
                 p,
                 c,
                 Shape {
+                    decode: 0,
                     head: false,
                     ..shape
                 },
-                s.meta,
+                meta,
             );
+            p.n = n;
         }
     }
 }

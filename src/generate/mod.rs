@@ -1,10 +1,11 @@
+use std::mem;
 use std::str;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use llguidance::Matcher;
 
 use crate::chat::ChatFormat;
-use crate::gpu::{Decoded, Engine, GpuModelError};
+use crate::gpu::{Decoded, Engine, Fill, GpuModelError};
 use crate::tokenizer::{TokenKind, Tokenizer};
 
 pub type Model = Engine;
@@ -565,41 +566,88 @@ impl Session {
         r
     }
 
-    /// Feed one token per `(seq, token)` row and return the model's picks.
-    pub fn step(&mut self, rows: &[(usize, u32)], logits: bool) -> Result<Decoded, GpuModelError> {
-        let r = self.model.decode(rows, logits);
+    /// Feed one token per `(seq, token)` row and return the model's picks;
+    /// `fill` names a sequence whose queued prompt tokens fill the pass up
+    /// to its row budget.
+    pub fn step(
+        &mut self,
+        rows: &[(usize, u32)],
+        fill: Option<(usize, usize)>,
+        logits: bool,
+    ) -> Result<Decoded, GpuModelError> {
+        let todo = fill.map(|(seq, budget)| (seq, budget, mem::take(&mut self.todo[seq])));
+        let r = self.model.step(
+            rows,
+            todo.as_ref().map(|(seq, budget, t)| Fill {
+                seq: *seq,
+                tokens: t,
+                budget: *budget,
+            }),
+            logits,
+        );
+        let took = r.as_ref().map_or(0, |r| r.1);
+        if let Some((seq, _, t)) = todo {
+            self.todo[seq] = t;
+            self.fed(seq, took);
+        }
+        self.settle(rows.iter().map(|r| r.0).chain(fill.map(|f| f.0)), r.is_ok());
         for &(seq, t) in rows {
             if r.is_ok() {
                 self.caches[seq].push(t);
-            } else {
-                self.forget(seq);
             }
         }
-        r
+        r.map(|r| r.0)
     }
 
-    /// Decode two groups of one-row sequences overlapped across devices
-    /// until `next` stops both; see `HybridGpuModel::pipeline`.
-    pub fn pipeline(
-        &mut self,
-        groups: [Vec<(usize, u32)>; 2],
-        logits: bool,
-        mut next: impl FnMut(usize, Decoded) -> Vec<(usize, u32)>,
-    ) -> Result<(), GpuModelError> {
-        let caches = &mut self.caches;
-        let seqs: Vec<usize> = groups.iter().flatten().map(|r| r.0).collect();
-        let r = self.model.pipeline(groups, logits, |g, rows, out| {
-            for &(seq, t) in rows {
-                caches[seq].push(t);
-            }
-            next(g, out)
-        });
-        if r.is_err() {
+    /// Move the first `took` queued prompt tokens of `seq` into its cache.
+    fn fed(&mut self, seq: usize, took: usize) {
+        let part: Vec<u32> = self.todo[seq].drain(..took).collect();
+        self.caches[seq].extend_from_slice(&part);
+    }
+
+    /// Forget every sequence of a failed pass.
+    fn settle(&mut self, seqs: impl Iterator<Item = usize>, ok: bool) {
+        if !ok {
             for seq in seqs {
                 self.forget(seq);
             }
         }
-        r
+    }
+
+    /// Decode two groups of one-row sequences overlapped across devices
+    /// until `next` stops both, filling passes from `fill`'s queued prompt;
+    /// see `Engine::pipeline`.
+    pub fn pipeline(
+        &mut self,
+        groups: [Vec<(usize, u32)>; 2],
+        fill: Option<(usize, usize)>,
+        logits: bool,
+        mut next: impl FnMut(usize, Decoded) -> Vec<(usize, u32)>,
+    ) -> Result<(), GpuModelError> {
+        let todo = fill.map(|(seq, budget)| (seq, budget, mem::take(&mut self.todo[seq])));
+        let caches = &mut self.caches;
+        let seqs: Vec<usize> = groups.iter().flatten().map(|r| r.0).collect();
+        let r = self.model.pipeline(
+            groups,
+            todo.as_ref().map(|(seq, budget, t)| Fill {
+                seq: *seq,
+                tokens: t,
+                budget: *budget,
+            }),
+            logits,
+            |g, rows, out| {
+                for &(seq, t) in rows {
+                    caches[seq].push(t);
+                }
+                next(g, out)
+            },
+        );
+        if let Some((seq, _, t)) = todo {
+            self.todo[seq] = t;
+            self.fed(seq, *r.as_ref().unwrap_or(&0));
+        }
+        self.settle(seqs.into_iter().chain(fill.map(|f| f.0)), r.is_ok());
+        r.map(|_| ())
     }
 
     /// Keep `kept` of the `fed` tokens `seq` took in its last step.
@@ -676,7 +724,7 @@ impl Session {
             }
             let mut rows = vec![(seq, input)];
             rows.extend(draft.map(|d| (seq, d)));
-            let out = self.step(&rows, reply.wants_logits())?;
+            let out = self.step(&rows, None, reply.wants_logits())?;
             let (kept, next) = reply.verify(tok, &out, 0, draft, &mut emit);
             self.commit(seq, rows.len(), kept);
             match next {
@@ -806,7 +854,10 @@ mod tests {
         let devices = &devices[..1];
         let prompts = [
             tok.encode("The capital of France is", true),
-            tok.encode("fn main() {\n    let numbers = vec![3, 1, 2];\n", true),
+            tok.encode(
+                &"fn main() {\n    let numbers = vec![3, 1, 2];\n".repeat(4),
+                true,
+            ),
             tok.encode("Water boils at", true),
         ];
         let p = Params {
@@ -830,12 +881,15 @@ mod tests {
         let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
         for (seq, q) in prompts.iter().enumerate() {
             s.admit(&tok, seq, q).unwrap();
-            s.prefill(seq, usize::MAX).unwrap();
+            if seq != 1 {
+                s.prefill(seq, usize::MAX).unwrap();
+            }
         }
-        let mut live = vec![0, 1, 2];
+        let mut live = vec![0, 2];
         while !live.is_empty() {
             let rows: Vec<(usize, u32)> = live.iter().map(|&q| (q, input[q])).collect();
-            let out = s.step(&rows, false).unwrap();
+            let fill = (s.pending(1) > 0).then_some((1, 20));
+            let out = s.step(&rows, fill, false).unwrap();
             live.retain(|&q| {
                 let i = rows.iter().position(|r| r.0 == q).unwrap();
                 match replies[q].accept(&tok, out.next[i], &mut |_| true) {
@@ -846,6 +900,9 @@ mod tests {
                     }
                 }
             });
+            if fill.is_some() && s.pending(1) == 0 {
+                live.push(1);
+            }
         }
         for (r, w) in replies.iter().zip(&want) {
             assert_eq!(&r.text, w);
@@ -858,26 +915,35 @@ mod tests {
         let mut replies: Vec<Reply> = (0..3).map(|_| Reply::new(&tok, p.clone(), None)).collect();
         for (seq, q) in prompts.iter().enumerate() {
             s.admit(&tok, seq, q).unwrap();
-            s.prefill(seq, usize::MAX).unwrap();
-        }
-        let last = |q: usize| prompts[q][prompts[q].len() - 1];
-        let mut cur = [vec![0, 2], vec![1]];
-        let groups = [vec![(0, last(0)), (2, last(2))], vec![(1, last(1))]];
-        s.pipeline(groups, false, |g, out| {
-            let mut rows = Vec::new();
-            let seqs = mem::take(&mut cur[g]);
-            for (i, q) in seqs.into_iter().enumerate() {
-                if replies[q]
-                    .accept(&tok, out.next[i], &mut |_| true)
-                    .is_none()
-                {
-                    rows.push((q, out.next[i]));
-                    cur[g].push(q);
-                }
+            if seq != 1 {
+                s.prefill(seq, usize::MAX).unwrap();
             }
-            rows
-        })
-        .unwrap();
+        }
+        let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
+        let mut cur = [vec![0], vec![2]];
+        for fill in [Some((1, 20)), None] {
+            let groups = cur
+                .clone()
+                .map(|g| g.iter().map(|&q| (q, input[q])).collect::<Vec<_>>());
+            s.pipeline(groups, fill, false, |g, out| {
+                let mut rows = Vec::new();
+                let seqs = mem::take(&mut cur[g]);
+                for (i, q) in seqs.into_iter().enumerate() {
+                    if replies[q]
+                        .accept(&tok, out.next[i], &mut |_| true)
+                        .is_none()
+                    {
+                        input[q] = out.next[i];
+                        rows.push((q, out.next[i]));
+                        cur[g].push(q);
+                    }
+                }
+                rows
+            })
+            .unwrap();
+            assert_eq!(s.pending(1), 0);
+            cur[1].push(1);
+        }
         for (r, w) in replies.iter().zip(&want) {
             assert_eq!(&r.text, w);
         }
