@@ -125,6 +125,15 @@ struct Step {
     took: usize,
 }
 
+/// What a pipelined sequence does after a pass: how many of the tokens it
+/// fed to keep, and its next token, `None` to stop.
+#[derive(Clone, Copy)]
+pub struct Pick {
+    pub seq: usize,
+    pub kept: usize,
+    pub next: Option<u32>,
+}
+
 /// Prompt tokens of a sequence still prefilling, fed after a pass's
 /// decode rows to fill it up to `budget` rows.
 #[derive(Clone, Copy)]
@@ -618,18 +627,20 @@ impl Engine {
         Ok((self.outputs(rows.len(), logits)?, step.took))
     }
 
-    /// Decode two disjoint groups of one-row sequences in turn, so the
-    /// second device runs one group while the first runs the other, each
-    /// pass also feeding `fill` until it runs out. `next` takes a group's
-    /// output and returns its next rows, empty to stop that group; a group
-    /// also stops when the KV pool runs out, and both once `fill` is done.
-    /// Returns how many fill tokens went in.
+    /// Decode two disjoint groups of sequences in turn, so the second device
+    /// runs one group while the first runs the other, each pass also feeding
+    /// `fill` until it runs out. `next` takes a group's rows and output and
+    /// returns a `Pick` per sequence; the group goes on with every sequence
+    /// that has a next token, plus its draft when `draft`. A group also stops
+    /// when the KV pool runs out, and both once `fill` is done. Returns how
+    /// many fill tokens went in.
     pub fn pipeline(
         &mut self,
         mut groups: [Vec<(usize, u32)>; 2],
         fill: Option<Fill<'_>>,
         logits: bool,
-        mut next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<(usize, u32)>,
+        draft: bool,
+        mut next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<Pick>,
     ) -> Result<usize, GpuModelError> {
         let mut took = 0;
         let open = |took: usize| fill.is_none_or(|f| took < f.tokens.len());
@@ -649,10 +660,8 @@ impl Engine {
                         r => r?,
                     };
                     took += t;
-                    groups[g] = next(g, &rows, out);
-                    if self.has_draft() && !groups[g].is_empty() {
-                        self.draft(&groups[g], false)?;
-                    }
+                    let picks = next(g, &rows, out);
+                    groups[g] = self.follow(&picks, draft)?;
                 }
                 g = 1 - g;
             }
@@ -693,11 +702,9 @@ impl Engine {
             self.complete(&step);
             if !step.rows.is_empty() {
                 let out = self.outputs(step.rows.len(), logits)?;
-                groups[g] = next(g, &step.rows, out);
+                let picks = next(g, &step.rows, out);
+                groups[g] = self.follow(&picks, draft)?;
                 alive[g] = !groups[g].is_empty();
-                if self.has_draft() && alive[g] {
-                    self.draft(&groups[g], false)?;
-                }
             }
             if on0.is_none() && active(&groups, alive, g, took) {
                 on0 = self
@@ -708,6 +715,28 @@ impl Engine {
             }
         }
         Ok(took)
+    }
+
+    /// Commit each pick, then the rows its group goes on with: every next
+    /// token and, when `draft`, the token the MTP head drafts after it.
+    fn follow(&mut self, picks: &[Pick], draft: bool) -> Result<Vec<(usize, u32)>, GpuModelError> {
+        for p in picks {
+            self.commit(p.seq, p.kept);
+        }
+        let rows: Vec<(usize, u32)> = picks
+            .iter()
+            .filter_map(|p| p.next.map(|t| (p.seq, t)))
+            .collect();
+        if !self.has_draft() || rows.is_empty() {
+            return Ok(rows);
+        }
+        let drafts = self.draft(&rows, draft)?;
+        Ok(rows
+            .iter()
+            .zip(drafts)
+            .flat_map(|(&(seq, t), d)| [Some((seq, t)), d.map(|d| (seq, d))])
+            .flatten()
+            .collect())
     }
 
     fn begin(

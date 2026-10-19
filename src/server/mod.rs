@@ -14,6 +14,7 @@ use std::{str, thread};
 
 use crate::chat::{self, ChatFormat, ChatTemplate, RenderOptions};
 use crate::generate::{Constraint, Finish, Model, Outcome, Params, Reply, Session};
+use crate::gpu::Pick;
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
@@ -366,23 +367,32 @@ fn worker(
             && session.model.can_pipeline()
         {
             let mut halves: [Vec<Live>; 2] = [Vec::new(), Vec::new()];
-            for (i, mut l) in decoding.into_iter().enumerate() {
-                l.draft = None;
+            for (i, l) in decoding.into_iter().enumerate() {
                 halves[i % 2].push(l);
             }
             let groups = [0, 1].map(|g| {
                 halves[g]
                     .iter()
-                    .map(|l| (l.seq, l.input))
+                    .flat_map(|l| {
+                        [(l.seq, l.input)]
+                            .into_iter()
+                            .chain(l.draft.map(|d| (l.seq, d)))
+                    })
                     .collect::<Vec<_>>()
             });
             let want = halves.iter().flatten().any(|l| l.reply.wants_logits());
             let mut arrived = Vec::new();
-            let r = session.pipeline(groups, fill.map(|s| (s, FILL)), want, |g, out| {
+            let r = session.pipeline(groups, fill.map(|s| (s, FILL)), want, |g, rows, out| {
                 while let Ok(job) = jobs.try_recv() {
                     arrived.push(job);
                 }
-                for (i, mut l) in mem::take(&mut halves[g]).into_iter().enumerate() {
+                let mut picks = Vec::new();
+                let mut first = 0;
+                for mut l in mem::take(&mut halves[g]) {
+                    let fed = rows[first..].iter().take_while(|r| r.0 == l.seq).count();
+                    let draft = (fed > 1).then(|| rows[first + 1].1);
+                    let at = first;
+                    first += fed;
                     if l.job.cancel.load(Ordering::Relaxed) {
                         l.done(Finish::Cancelled);
                         continue;
@@ -396,7 +406,15 @@ fn worker(
                         }
                         ok
                     };
-                    match l.reply.verify(&tok, &out, i, None, &mut emit).1 {
+                    let (kept, next) = l.reply.verify(&tok, &out, at, draft, &mut emit);
+                    let go = next.as_ref().ok().copied().filter(|_| arrived.is_empty());
+                    picks.push(Pick {
+                        seq: l.seq,
+                        kept,
+                        next: go,
+                    });
+                    l.draft = None;
+                    match next {
                         Ok(t) => {
                             l.input = t;
                             halves[g].push(l);
@@ -404,11 +422,7 @@ fn worker(
                         Err(f) => l.done(f),
                     }
                 }
-                if arrived.is_empty() {
-                    halves[g].iter().map(|l| (l.seq, l.input)).collect()
-                } else {
-                    Vec::new()
-                }
+                picks
             });
             let [a, b] = halves;
             match r {

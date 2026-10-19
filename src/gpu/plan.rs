@@ -22,6 +22,8 @@ pub const MAX_ROWS: usize = 16;
 /// Multi-row gemv kernels: most rows each takes, and weight rows per wave
 /// (`ROWS*_W` in quant.hip).
 const ROWS: [(u32, u32); 4] = [(2, 1), (4, 4), (8, 4), (16, 2)];
+/// Most rows each int8-dot gemv takes; each block covers 16 weight rows.
+const Q8_ROWS: [u32; 5] = [1, 2, 4, 8, 16];
 
 pub(super) const QUANTS: [(GgmlType, &str); 6] = [
     (GgmlType::Q8_0, "q8_0"),
@@ -215,6 +217,8 @@ pub(super) struct Matmul {
     gemv_rows: [PipelineHandle; 4],
     gemv_wmma: Option<PipelineHandle>,
     gemv_silu: PipelineHandle,
+    /// Int8-dot gemv per row class of `Q8_ROWS`, for types that have it.
+    gemv_q8: Option<[PipelineHandle; 5]>,
     gemm: PipelineHandle,
     embed: PipelineHandle,
     gemm_q: Option<PipelineHandle>,
@@ -224,6 +228,7 @@ pub(super) struct Kernels {
     pub hip: ShaderHandle,
     mm: HashMap<GgmlType, Matmul>,
     to_f16: PipelineHandle,
+    quantize_q8: PipelineHandle,
     glu: PipelineHandle,
     glu_f16: PipelineHandle,
     norm_rope: PipelineHandle,
@@ -266,6 +271,11 @@ impl Kernels {
                         gpu.pipe(hip, &format!("gemv_rows16_{name}"), 256)?,
                     ],
                     gemv_silu: gpu.pipe(hip, &format!("gemv_silu_{name}"), 256)?,
+                    gemv_q8: Q8_ROWS
+                        .map(|r| gpu.pipe(hip, &format!("gemv_q8_{r}_{name}"), 256).ok())
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|v| v.try_into().ok()),
                     gemm,
                     embed: gpu.pipe(hip, &format!("embed_{name}"), 256)?,
                     gemm_q: gpu.pipe(hip, &format!("gemm_q_{name}"), 256).ok(),
@@ -291,6 +301,7 @@ impl Kernels {
             hip,
             mm,
             to_f16: gpu.pipe(hip, "to_f16", 256)?,
+            quantize_q8: gpu.pipe(hip, "quantize_q8", 256)?,
             glu: gpu.pipe(hip, "glu", 256)?,
             glu_f16: gpu.pipe(hip, "glu_f16", 256)?,
             norm_rope: gpu.pipe(hip, "norm_rope", 128)?,
@@ -437,6 +448,7 @@ impl<'a> Plan<'a> {
             return;
         }
         let at = |i: usize| mats.get(i).copied().unwrap_or((mats[0].0, mats[0].1, 0));
+        let q8 = m.gemv_q8.zip(self.half).filter(|_| n <= Q8_ROWS[4]);
         let (w, y, r): (Vec<_>, Vec<_>, Vec<_>) =
             (0..3)
                 .map(at)
@@ -450,6 +462,7 @@ impl<'a> Plan<'a> {
         let class = ROWS.iter().position(|&(cap, _)| n <= cap).unwrap_or(3);
         let wmma = m.gemv_wmma.filter(|_| rows_gemv && n > ROWS[2].0);
         let per = match n {
+            _ if q8.is_some() => 16,
             _ if wmma.is_some() => 64,
             1 => 8,
             _ if rows_gemv => 8 * ROWS[class].1,
@@ -461,6 +474,25 @@ impl<'a> Plan<'a> {
             scalars.push(Scalar::U32(n));
         }
         scalars.push(Scalar::U32(cols));
+        if let Some((pipes, xq)) = q8 {
+            self.launch(
+                self.k.quantize_q8,
+                &[x, xq],
+                vec![Scalar::U32(n), Scalar::U32(cols)],
+                flat(n * cols),
+            );
+            if n == 1 {
+                scalars.insert(3, Scalar::U32(n));
+            }
+            let class = Q8_ROWS.iter().position(|&cap| n <= cap).unwrap_or(4);
+            self.launch(
+                pipes[class],
+                &[w[0], w[1], w[2], xq, y[0], y[1], y[2]],
+                scalars,
+                [blocks, 1, 1],
+            );
+            return;
+        }
         let (pipe, groups) = match n {
             _ if let Some(p) = wmma => (p, 1),
             1 => (m.gemv, 1),
@@ -512,7 +544,7 @@ impl<'a> Plan<'a> {
     ) {
         let code = Scalar::U32(u32::from(func == Act::GeluTanh));
         let count = self.n * cols;
-        if self.n == 1 && func == Act::Silu {
+        if self.n == 1 && func == Act::Silu && self.k.mm(w.ty).gemv_q8.is_none() {
             let p = self.k.mm(w.ty).gemv_silu;
             self.launch(
                 p,

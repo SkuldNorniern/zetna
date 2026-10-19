@@ -19,7 +19,7 @@ use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
-pub use engine::{CHUNK, Decoded, Engine, Fill, PAGE};
+pub use engine::{CHUNK, Decoded, Engine, Fill, PAGE, Pick};
 pub use plan::{MAX_BATCH, MAX_ROWS};
 
 #[derive(Debug)]
@@ -246,13 +246,13 @@ mod tests {
                     .map(|(a, b)| a * b)
                     .sum();
                 assert!(
-                    (got[r] - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    (got[r] - want).abs() <= 2e-2 * want.abs().max(1.0),
                     "{name} row {r}: {} vs {want}",
                     got[r]
                 );
                 let few = got3[2 * rows + r];
                 assert!(
-                    (few - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    (few - want).abs() <= 2e-2 * want.abs().max(1.0),
                     "{name} rows gemv row {r}: {few} vs {want}"
                 );
                 let mid = got12[11 * rows + r];

@@ -146,6 +146,177 @@ __device__ void gemv_rows(const unsigned char* w0, const unsigned char* w1, cons
     }
 }
 
+__device__ __forceinline__ int dot4(int a, int b, int c) {
+#if defined(__CUDACC__)
+    return __dp4a(a, b, c);
+#elif defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+    for (int i = 0; i < 4; ++i) c += (int)(signed char)(a >> 8 * i) * (int)(signed char)(b >> 8 * i);
+    return c;
+#endif
+}
+
+/// `x` rows as int8 blocks of 32 at `xq`, then each block's (scale, scale * sum) after
+/// the `n * cols` bytes.
+extern "C" __global__ __launch_bounds__(256) void quantize_q8(const float* x, signed char* xq, unsigned int n,
+                                                              unsigned int cols) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * cols) return;
+    float v = x[i], a = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, SHFL_XOR(a, off, 32));
+    float d = a / 127.f;
+    int q = d > 0.f ? __float2int_rn(v / d) : 0;
+    xq[i] = (signed char)q;
+    int s = q;
+    for (int off = 16; off > 0; off >>= 1) s += SHFL_XOR(s, off, 32);
+    if ((threadIdx.x & 31) == 0) ((float2*)(xq + (size_t)n * cols))[i / 32] = make_float2(d, d * (float)s);
+}
+
+template <int T> struct Q8Unit;
+template <> struct Q8Unit<Q8_0> {
+    static constexpr int ELEMS = 32;
+    int q[8];
+    float d;
+    __device__ void load(const unsigned char* row, unsigned int u) {
+        const unsigned short* b = (const unsigned short*)(row + (size_t)u * 34);
+        d = (float)f16_bits(b[0]);
+        for (int k = 0; k < 8; ++k) q[k] = (int)(b[1 + 2 * k] | ((unsigned int)b[2 + 2 * k] << 16));
+    }
+    __device__ float dot(unsigned int u, const signed char* xq, const float2* xd) const {
+        const int4* xs = (const int4*)(xq + (size_t)u * 32);
+        int4 x0 = xs[0], x1 = xs[1];
+        int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        int s = 0;
+        for (int k = 0; k < 8; ++k) s = dot4(q[k], xv[k], s);
+        return d * xd[u].x * (float)s;
+    }
+};
+/// Q4_K unit: a superblock quarter, sub-blocks 2q (low nibbles) and 2q + 1 (high).
+template <> struct Q8Unit<Q4_K> {
+    static constexpr int ELEMS = 64;
+    int lo[8], hi[8];
+    float a0, a1, b0, b1;
+    __device__ void load(const unsigned char* row, unsigned int u) {
+        const unsigned char* blk = row + (size_t)(u / 4) * 144;
+        unsigned int q = u % 4;
+        int4 h = *(const int4*)blk;
+        int4 a = *(const int4*)(blk + 16 + 32 * q);
+        int4 b = *(const int4*)(blk + 32 + 32 * q);
+        int w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        for (int k = 0; k < 8; ++k) {
+            lo[k] = w[k] & 0x0F0F0F0F;
+            hi[k] = (w[k] >> 4) & 0x0F0F0F0F;
+        }
+        auto at = [&](unsigned int k) {
+            int v = k < 4 ? h.y : k < 8 ? h.z : h.w;
+            return (v >> 8 * (k % 4)) & 0xFF;
+        };
+        auto scale = [&](unsigned int j, float& sc, float& m) {
+            if (j < 4) {
+                sc = at(j) & 63;
+                m = at(j + 4) & 63;
+            } else {
+                sc = (at(j + 4) & 0xF) | ((at(j - 4) >> 6) << 4);
+                m = (at(j + 4) >> 4) | ((at(j) >> 6) << 4);
+            }
+        };
+        float sc0, m0, sc1, m1;
+        scale(2 * q, sc0, m0);
+        scale(2 * q + 1, sc1, m1);
+        unsigned int hd = (unsigned int)h.x;
+        float d = (float)f16_bits(hd & 0xFFFF), dmin = (float)f16_bits(hd >> 16);
+        a0 = d * sc0; a1 = d * sc1; b0 = dmin * m0; b1 = dmin * m1;
+    }
+    __device__ float dot(unsigned int u, const signed char* xq, const float2* xd) const {
+        const int4* xs = (const int4*)(xq + (size_t)u * 64);
+        int4 x0 = xs[0], x1 = xs[1], x2 = xs[2], x3 = xs[3];
+        float4 dd = *(const float4*)(xd + (size_t)u * 2);
+        int xl[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        int xh[8] = {x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+        int s0 = 0, s1 = 0;
+        for (int k = 0; k < 8; ++k) {
+            s0 = dot4(lo[k], xl[k], s0);
+            s1 = dot4(hi[k], xh[k], s1);
+        }
+        return a0 * dd.x * (float)s0 + a1 * dd.z * (float)s1 - (b0 * dd.y + b1 * dd.w);
+    }
+};
+/// Q6_K unit: 16 elements of each of a superblock half's 4 sub-blocks.
+template <> struct Q8Unit<Q6_K> {
+    static constexpr int ELEMS = 64;
+    int A[4], B[4], H[4], S;
+    float d;
+    __device__ static int at(const unsigned char* p) {
+        const unsigned short* s = (const unsigned short*)p;
+        return (int)(s[0] | ((unsigned int)s[1] << 16));
+    }
+    __device__ void load(const unsigned char* row, unsigned int u) {
+        const unsigned char* blk = row + (size_t)(u / 4) * 210;
+        unsigned int h = (u % 4) / 2, l0 = (u % 2) * 16;
+        const unsigned char* ql = blk + h * 64 + l0;
+        const unsigned char* qh = blk + 128 + h * 32 + l0;
+        for (int k = 0; k < 4; ++k) {
+            A[k] = at(ql + 4 * k);
+            B[k] = at(ql + 32 + 4 * k);
+            H[k] = at(qh + 4 * k);
+        }
+        const unsigned char* sc = blk + 192 + h * 8 + (u % 2);
+        S = sc[0] | (sc[2] << 8) | (sc[4] << 16) | (sc[6] << 24);
+        d = (float)f16_bits(*(const unsigned short*)(blk + 208));
+    }
+    __device__ float dot(unsigned int u, const signed char* xq, const float2* xd) const {
+        unsigned int b = u / 4, h = (u % 4) / 2, l0 = (u % 2) * 16;
+        float r = 0.f;
+        for (int p = 0; p < 4; ++p) {
+            unsigned int j = 4 * h + p;
+            int4 x = *(const int4*)(xq + (size_t)b * 256 + j * 32 + l0);
+            int xv[4] = {x.x, x.y, x.z, x.w};
+            int s = 0;
+            for (int k = 0; k < 4; ++k) {
+                int lo = p & 1 ? B[k] : A[k];
+                lo = p & 2 ? (lo >> 4) & 0x0F0F0F0F : lo & 0x0F0F0F0F;
+                int hi = ((H[k] >> (2 * p)) << 4) & 0x30303030;
+                int q = (((lo | hi) | 0x80808080) - 0x20202020) ^ 0x80808080;
+                s = dot4(q, xv[k], s);
+            }
+            r += (float)(signed char)(S >> 8 * p) * xd[b * 8 + j].x * (float)s;
+        }
+        return d * r;
+    }
+};
+
+/// `gemv_rows` over int8 `xq` from `quantize_q8`, by int8 dot products.
+template <int T, int R, int W>
+__device__ void gemv_q8(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                        const signed char* xq, float* y0, float* y1, float* y2, unsigned int r0,
+                        unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8 * W);
+    unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
+    unsigned int row0 = m.block * 8 * W + g * W;
+    if (row0 >= m.rows) return;
+    const float2* xd = (const float2*)(xq + (size_t)n * cols);
+    unsigned int units = cols / Q8Unit<T>::ELEMS;
+    float acc[W][R] = {};
+    for (unsigned int u = lane; u < units; u += 32) {
+        Q8Unit<T> wv[W];
+        for (int w = 0; w < W; ++w) wv[w].load(row_ptr<T>(m.w, min(row0 + w, m.rows - 1), cols), u);
+        for (int i = 0; i < R; ++i) {
+            if (i >= (int)n) break;
+            for (int w = 0; w < W; ++w)
+                acc[w][i] += wv[w].dot(u, xq + (size_t)i * cols, xd + (size_t)i * cols / 32);
+        }
+    }
+    for (int i = 0; i < R; ++i) {
+        if (i >= (int)n) break;
+        for (int w = 0; w < W; ++w) {
+            float t = acc[w][i];
+            for (int off = 16; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
+            if (lane == 0 && row0 + w < m.rows) m.y[(size_t)i * m.rows + row0 + w] = t;
+        }
+    }
+}
+
 #if ZETNA_WMMA
 template <int T>
 __device__ void gemv_wmma(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
@@ -623,3 +794,16 @@ MATMUL(q4_k, Q4_K)
 MATMUL(q5_k, Q5_K)
 MATMUL(q6_k, Q6_K)
 MATMUL(iq4_xs, IQ4_XS)
+#define Q8_W 2
+#define GEMV_Q8(NAME, T, R)                                                                       \
+    extern "C" __global__ __launch_bounds__(256) void gemv_q8_##R##_##NAME(                       \
+        const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,               \
+        const signed char* xq, float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1, \
+        unsigned int r2, unsigned int n, unsigned int cols) {                                     \
+        gemv_q8<T, R, Q8_W>(w0, w1, w2, xq, y0, y1, y2, r0, r1, r2, n, cols);                     \
+    }
+#define Q8_ENTRY(NAME, T)                                                                         \
+    GEMV_Q8(NAME, T, 1) GEMV_Q8(NAME, T, 2) GEMV_Q8(NAME, T, 4) GEMV_Q8(NAME, T, 8) GEMV_Q8(NAME, T, 16)
+Q8_ENTRY(q8_0, Q8_0)
+Q8_ENTRY(q4_k, Q4_K)
+Q8_ENTRY(q6_k, Q6_K)

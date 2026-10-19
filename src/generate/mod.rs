@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use llguidance::Matcher;
 
 use crate::chat::ChatFormat;
-use crate::gpu::{Decoded, Engine, Fill, GpuModelError};
+use crate::gpu::{Decoded, Engine, Fill, GpuModelError, Pick};
 use crate::tokenizer::{TokenKind, Tokenizer};
 
 pub type Model = Engine;
@@ -614,15 +614,15 @@ impl Session {
         }
     }
 
-    /// Decode two groups of one-row sequences overlapped across devices
-    /// until `next` stops both, filling passes from `fill`'s queued prompt;
-    /// see `Engine::pipeline`.
+    /// Decode two groups of sequences overlapped across devices until `next`
+    /// stops both, filling passes from `fill`'s queued prompt and drafting
+    /// when speculating; see `Engine::pipeline`.
     pub fn pipeline(
         &mut self,
         groups: [Vec<(usize, u32)>; 2],
         fill: Option<(usize, usize)>,
         logits: bool,
-        mut next: impl FnMut(usize, Decoded) -> Vec<(usize, u32)>,
+        mut next: impl FnMut(usize, &[(usize, u32)], Decoded) -> Vec<Pick>,
     ) -> Result<(), GpuModelError> {
         let todo = fill.map(|(seq, budget)| (seq, budget, mem::take(&mut self.todo[seq])));
         let caches = &mut self.caches;
@@ -635,11 +635,14 @@ impl Session {
                 budget: *budget,
             }),
             logits,
+            self.speculate,
             |g, rows, out| {
-                for &(seq, t) in rows {
-                    caches[seq].push(t);
+                let picks = next(g, rows, out);
+                for p in &picks {
+                    let fed: Vec<u32> = rows.iter().filter(|r| r.0 == p.seq).map(|r| r.1).collect();
+                    caches[p.seq].extend_from_slice(&fed[..p.kept.min(fed.len())]);
                 }
-                next(g, out)
+                picks
             },
         );
         if let Some((seq, _, t)) = todo {
@@ -839,6 +842,34 @@ mod tests {
             assert!(spec.cached_tokens > 0);
             assert!(plain.text.starts_with(&spec.text), "{max_tokens}");
         }
+        if !s.model.can_pipeline() {
+            return;
+        }
+        let mut replies: Vec<Reply> = (0..2).map(|_| Reply::new(&tok, p.clone(), None)).collect();
+        for seq in 0..2 {
+            s.admit(&tok, seq, &prompt).unwrap();
+            s.prefill(seq, usize::MAX).unwrap();
+        }
+        let last = prompt[prompt.len() - 1];
+        s.pipeline(
+            [vec![(0, last)], vec![(1, last)]],
+            None,
+            false,
+            |g, rows, out| {
+                let draft = rows.get(1).map(|r| r.1);
+                let (kept, next) = replies[g].verify(&tok, &out, 0, draft, &mut |_| true);
+                vec![Pick {
+                    seq: g,
+                    kept,
+                    next: next.ok(),
+                }]
+            },
+        )
+        .unwrap();
+        for r in &replies {
+            assert_eq!(r.count, plain.completion_tokens);
+            assert!(plain.text.starts_with(&r.text));
+        }
     }
 
     #[test]
@@ -925,20 +956,24 @@ mod tests {
             let groups = cur
                 .clone()
                 .map(|g| g.iter().map(|&q| (q, input[q])).collect::<Vec<_>>());
-            s.pipeline(groups, fill, false, |g, out| {
-                let mut rows = Vec::new();
+            s.pipeline(groups, fill, false, |g, _, out| {
+                let mut picks = Vec::new();
                 let seqs = mem::take(&mut cur[g]);
                 for (i, q) in seqs.into_iter().enumerate() {
-                    if replies[q]
+                    let done = replies[q]
                         .accept(&tok, out.next[i], &mut |_| true)
-                        .is_none()
-                    {
+                        .is_some();
+                    if !done {
                         input[q] = out.next[i];
-                        rows.push((q, out.next[i]));
                         cur[g].push(q);
                     }
+                    picks.push(Pick {
+                        seq: q,
+                        kept: 1,
+                        next: (!done).then_some(out.next[i]),
+                    });
                 }
-                rows
+                picks
             })
             .unwrap();
             assert_eq!(s.pending(1), 0);
