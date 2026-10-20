@@ -3,12 +3,13 @@ use std::time::Instant;
 use zetna::chat::ChatTemplate;
 use zetna::generate::Model;
 use zetna::gguf::{GgufFile, Value};
-use zetna::gpu::HeadGpu;
+use zetna::gpu::{HeadGpu, KvFormat};
 use zetna::server::{Defaults, serve};
 use zetna::tokenizer::Tokenizer;
 
 use super::CliError;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     path: &str,
     addr: &str,
@@ -17,24 +18,30 @@ pub fn run(
     kv: Option<usize>,
     draft: usize,
     head: HeadGpu,
+    format: KvFormat,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let template = ChatTemplate::from_gguf(&g).map_err(CliError::Chat)?;
     let devices = super::gpus::open()?;
     let t = Instant::now();
-    let model = Model::load(&devices, &g, ctx, parallel, kv, head).map_err(|e| {
+    let model = Model::load_format(&devices, &g, ctx, parallel, kv, head, format).map_err(|e| {
         eprintln!(
             "zetna: {parallel} x {ctx} token sequences did not load, lower --ctx or --parallel"
         );
         CliError::Model(e)
     })?;
     eprintln!(
-        "zetna: loaded {path} on {} gpu(s) in {:.1}s, {} sequences of up to {ctx} tokens, kv pool {} tokens",
+        "zetna: loaded {path} on {} gpu(s) in {:.1}s, {} sequences of up to {ctx} tokens, kv pool {} tokens ({}, {} bytes per token)",
         devices.len(),
         t.elapsed().as_secs_f64(),
         model.seqs(),
-        model.kv_tokens()
+        model.kv_tokens(),
+        match format {
+            KvFormat::F16 => "kv f16",
+            KvFormat::Q8 => "kv int8",
+        },
+        model.kv_bytes_per_token()
     );
     let num = |k: &str| g.get(k).and_then(Value::as_f64);
     let defaults = Defaults {

@@ -43,6 +43,14 @@ pub const CHUNK: usize = 512;
 /// Tokens per KV cache page.
 pub const PAGE: usize = 64;
 
+/// Element format of the full-attention KV cache: f16, or int8 values with
+/// one f16 scale per kv head of each token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    F16,
+    Q8,
+}
+
 /// Sequences of one model sharing a paged KV pool, run over its layers
 /// split across devices.
 pub struct Engine {
@@ -237,6 +245,19 @@ impl Engine {
         kv: Option<usize>,
         place: HeadGpu,
     ) -> Result<Self, GpuModelError> {
+        Self::load_format(devices, g, ctx, seqs, kv, place, KvFormat::F16)
+    }
+
+    /// Like `load`, with the KV cache in `format`.
+    pub fn load_format(
+        devices: &[Arc<dyn GpuDevice>],
+        g: &GgufFile,
+        ctx: usize,
+        seqs: usize,
+        kv: Option<usize>,
+        place: HeadGpu,
+        format: KvFormat,
+    ) -> Result<Self, GpuModelError> {
         let c = ArchSpec::from_gguf(g)?;
         let seqs = seqs.clamp(1, MAX_BATCH);
         let maxp = ctx.div_ceil(PAGE);
@@ -299,6 +320,7 @@ impl Engine {
                 si == 0,
                 last,
                 rows,
+                format,
             )?);
         }
         let fit = stages
@@ -389,6 +411,15 @@ impl Engine {
     /// Tokens the shared KV pool holds.
     pub fn kv_tokens(&self) -> usize {
         self.pages * PAGE
+    }
+
+    /// Bytes of KV cache one token takes across all paged layers.
+    pub fn kv_bytes_per_token(&self) -> usize {
+        self.stages
+            .iter()
+            .map(|st| st.page_bytes() as usize)
+            .sum::<usize>()
+            / PAGE
     }
 
     pub fn free_pages(&self) -> usize {

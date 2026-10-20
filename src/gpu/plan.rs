@@ -270,9 +270,13 @@ pub(super) struct Kernels {
     prefill: Vec<(u32, PipelineHandle, u32)>,
     /// Decode attention per head dim and query heads per block.
     decode: Vec<(u32, u32, PipelineHandle)>,
+    /// `prefill` and `decode` over kv8 rows.
+    prefill8: Vec<(u32, PipelineHandle, u32)>,
+    decode8: Vec<(u32, u32, PipelineHandle)>,
     pub rms: PipelineHandle,
     pub add: PipelineHandle,
     pub store_kv: PipelineHandle,
+    pub store_kv8: PipelineHandle,
     pub argmax: PipelineHandle,
     pub add_rms: PipelineHandle,
 }
@@ -311,19 +315,26 @@ impl Kernels {
                 },
             );
         }
-        let prefill = [(128, 64), (256, 64), (512, 32)]
-            .into_iter()
-            .filter_map(|(d, rows)| {
-                let p = gpu.pipe(hip, &format!("attention_wmma_{d}"), 256).ok()?;
-                Some((d, p, rows))
-            })
-            .collect();
-        let mut decode = Vec::new();
+        let (mut prefill, mut prefill8) = (Vec::new(), Vec::new());
+        for (d, rows) in [(128, 64), (256, 64), (512, 32)] {
+            if let Ok(p) = gpu.pipe(hip, &format!("attention_wmma_{d}"), 256) {
+                prefill.push((d, p, rows));
+            }
+            if let Ok(p) = gpu.pipe(hip, &format!("attention_wmma8_{d}"), 256) {
+                prefill8.push((d, p, rows));
+            }
+        }
+        let (mut decode, mut decode8) = (Vec::new(), Vec::new());
         for (d, g) in [(128, 8), (256, 8), (256, 2), (512, 4)] {
             decode.push((
                 d,
                 g,
                 gpu.pipe(hip, &format!("attention_decode_{d}_{g}"), 128)?,
+            ));
+            decode8.push((
+                d,
+                g,
+                gpu.pipe(hip, &format!("attention_decode8_{d}_{g}"), 128)?,
             ));
         }
         Ok(Self {
@@ -341,17 +352,21 @@ impl Kernels {
             combine: gpu.pipe(hip, "attention_combine", 128)?,
             prefill,
             decode,
+            prefill8,
+            decode8,
             rms: gpu.zsl(&kernels::RMS_NORM, 256)?,
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
+            store_kv8: gpu.pipe(hip, "store_kv8", 256)?,
             argmax: gpu.zsl(&kernels::ARGMAX, 256)?,
             add_rms: gpu.zsl(&kernels::ADD_RMS_NORM, 256)?,
         })
     }
 
     /// Prefill attention for head dim `d` and the query rows per block.
-    pub fn prefill(&self, d: u32) -> Option<(PipelineHandle, u32)> {
-        self.prefill
+    pub fn prefill(&self, d: u32, q8: bool) -> Option<(PipelineHandle, u32)> {
+        let table = if q8 { &self.prefill8 } else { &self.prefill };
+        table
             .iter()
             .find(|p| p.0 == d)
             .map(|&(_, p, rows)| (p, rows))
@@ -359,17 +374,18 @@ impl Kernels {
 
     /// Decode attention for head dim `d` serving `group` query heads per
     /// kv head, and the query heads each block takes.
-    pub fn decode(&self, d: u32, group: u32) -> (PipelineHandle, u32) {
+    pub fn decode(&self, d: u32, group: u32, q8: bool) -> (PipelineHandle, u32) {
         let want = match d {
             512 => 4,
             256 if group <= 2 => 2,
             _ => 8,
         };
-        self.decode
+        let table = if q8 { &self.decode8 } else { &self.decode };
+        table
             .iter()
             .find(|e| e.0 == d && e.1 == want)
             .map(|&(_, g, p)| (p, g))
-            .unwrap_or((self.decode[0].2, self.decode[0].1))
+            .unwrap_or((table[0].2, table[0].1))
     }
 
     fn mm(&self, ty: GgmlType) -> &Matmul {

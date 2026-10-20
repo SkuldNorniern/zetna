@@ -5,7 +5,7 @@ use std::sync::Arc;
 use zengpu_hal::{BufferHandle, GpuDevice, GpuError, Scalar};
 
 use super::GpuModelError;
-use super::engine::{CHUNK, PAGE, SNAPSHOTS};
+use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};
 use super::layers::attention::MAX_SPLITS;
 use super::layers::{Layer, MixerKernels, MixerWeights};
 use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_ROWS, Plan, Weight};
@@ -135,9 +135,16 @@ impl Stage {
         first: bool,
         last: bool,
         rows: Range<usize>,
+        format: KvFormat,
     ) -> Result<Self, GpuModelError> {
         let mut gpu = Gpu::new(device);
         let k = Kernels::new(&mut gpu)?;
+        if let Some(a) = c
+            .attention()
+            .find(|a| format == KvFormat::Q8 && k.prefill(a.head_dim as u32, true).is_none())
+        {
+            return Err(GpuModelError::Kv8Prefill(a.head_dim));
+        }
         let mk = MixerKernels::new(&mut gpu, &k)?;
         let factors = if c.attention().any(|a| a.rope_factors) {
             Some(gpu.upload_f32(g, "rope_freqs.weight")?)
@@ -157,6 +164,7 @@ impl Stage {
                 seqs,
                 factors,
                 ring,
+                format,
             )?);
         }
         let embed = if first {
@@ -196,7 +204,9 @@ impl Stage {
         let mtp = match (last, &c.mtp, g.tensor(&nextn)) {
             (true, Some(spec), Some(_)) => {
                 let name = |n: &str| format!("blk.{blocks}.nextn.{n}.weight");
-                let block = Layer::load(&mut gpu, g, spec, blocks, &mut kv, seqs, factors, ring)?;
+                let block = Layer::load(
+                    &mut gpu, g, spec, blocks, &mut kv, seqs, factors, ring, format,
+                )?;
                 let head_norm = match g.tensor(&name("shared_head_norm")) {
                     Some(_) => gpu.upload_f32(g, &name("shared_head_norm"))?,
                     None => gpu.upload_f32(g, "output_norm.weight")?,

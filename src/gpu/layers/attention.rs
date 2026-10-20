@@ -1,6 +1,7 @@
 use zengpu_hal::{BufferHandle, Scalar};
 
 use super::super::GpuModelError;
+use super::super::engine::KvFormat;
 use super::super::plan::{Gpu, Plan, Weight, flat};
 use super::super::stage::{Shape, Stage};
 use crate::arch::Attention;
@@ -21,9 +22,11 @@ pub(in crate::gpu) struct AttnWeights {
     pub kv: usize,
     /// Ring of this many cached tokens per sequence for windowed layers.
     pub ring: Option<usize>,
+    pub format: KvFormat,
 }
 
 impl AttnWeights {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         gpu: &mut Gpu,
         g: &GgufFile,
@@ -32,6 +35,7 @@ impl AttnWeights {
         kv: usize,
         factors: Option<BufferHandle>,
         ring: usize,
+        format: KvFormat,
     ) -> Result<Self, GpuModelError> {
         Ok(Self {
             spec: spec.clone(),
@@ -48,12 +52,17 @@ impl AttnWeights {
             factors: factors.filter(|_| spec.rope_factors),
             kv,
             ring: spec.window.map(|_| ring),
+            format,
         })
     }
 
     /// Bytes of one cached token's keys or values.
     pub fn kv_row(&self) -> usize {
-        self.spec.kv_heads * self.spec.head_dim * 2
+        let width = self.spec.kv_heads * self.spec.head_dim;
+        match self.format {
+            KvFormat::F16 => width * 2,
+            KvFormat::Q8 => width + 2 * (width / 32),
+        }
     }
 }
 
@@ -115,17 +124,31 @@ impl Stage {
             None => (self.table, shape.maxp),
         };
         let ring = a.ring.unwrap_or(0) as u32;
-        p.launch(
-            p.k.store_kv,
-            &[s.k, s.v, keys, values, meta, table],
-            vec![
-                Scalar::U32(n * kvd),
-                Scalar::U32(kvd),
-                Scalar::U32(maxp),
-                Scalar::U32(ring),
-            ],
-            flat(n * kvd),
-        );
+        match a.format {
+            KvFormat::F16 => p.launch(
+                p.k.store_kv,
+                &[s.k, s.v, keys, values, meta, table],
+                vec![
+                    Scalar::U32(n * kvd),
+                    Scalar::U32(kvd),
+                    Scalar::U32(maxp),
+                    Scalar::U32(ring),
+                ],
+                flat(n * kvd),
+            ),
+            KvFormat::Q8 => p.launch(
+                p.k.store_kv8,
+                &[s.k, s.v, keys, values, meta, table],
+                vec![
+                    Scalar::U32(n * kvd / 32),
+                    Scalar::U32(kvd),
+                    Scalar::U32(maxp),
+                    Scalar::U32(ring),
+                    Scalar::U32(32),
+                ],
+                flat(n * kvd / 32),
+            ),
+        }
         attention(
             p,
             s.q,
@@ -148,6 +171,7 @@ impl Stage {
                 len: shape.len,
                 window: c.window.unwrap_or(0) as u32,
                 ring,
+                q8: a.format == KvFormat::Q8,
             },
         );
         if c.gate {
@@ -184,6 +208,8 @@ pub(in crate::gpu) struct AttnShape {
     pub window: u32,
     /// Cache slots per sequence when the cache is a ring, else 0.
     pub ring: u32,
+    /// The cache is kv8 rows, see `KvFormat::Q8`.
+    pub q8: bool,
 }
 
 /// Causal attention of the chunk's queries over the f16 cache.
@@ -209,7 +235,7 @@ pub(in crate::gpu) fn attention(
         };
         let split = span.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
         let splits = span.div_ceil(split);
-        let (pipe, g) = k.decode(a.d, a.group);
+        let (pipe, g) = k.decode(a.d, a.group, a.q8);
         let mut scalars = vec![
             Scalar::U32(a.maxp),
             Scalar::U32(a.heads),
@@ -239,7 +265,7 @@ pub(in crate::gpu) fn attention(
         return;
     };
     let first = Scalar::U32(a.decode);
-    if let Some((prefill, rows)) = k.prefill(a.d) {
+    if let Some((prefill, rows)) = k.prefill(a.d, a.q8) {
         let mut scalars = vec![
             Scalar::U32(toff),
             Scalar::U32(pos),

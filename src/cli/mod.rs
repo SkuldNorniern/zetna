@@ -15,7 +15,7 @@ use zetna::chat::ChatError;
 use zetna::generate::DRAFT_DEPTH;
 use zetna::gguf::GgufError;
 #[cfg(feature = "gpu")]
-use zetna::gpu::{GpuModelError, HeadGpu};
+use zetna::gpu::{GpuModelError, HeadGpu, KvFormat};
 #[cfg(feature = "gpu")]
 use zetna::server::ServerError;
 #[cfg(feature = "gpu")]
@@ -28,10 +28,12 @@ const USAGE: &str = "usage:
   zetna run <file.gguf> <prompt> greedy generate on gpu
           [--tokens N]          tokens to generate (default 128)
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or split, default auto
+          [--kv-bits 16|8]      kv cache element format (default 16)
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
           [--kv N]                      kv cache tokens shared by all sequences, default all free vram
+          [--kv-bits 16|8]              kv cache element format: 8 is int8 with f16 scales per head, about 2x tokens
           [--draft N]                   tokens the mtp head drafts per pass for one or two
                                         replies, 0 to 3, default 3
           [--no-draft]                  same as --draft 0
@@ -148,6 +150,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut positional = Vec::new();
             let mut tokens = 128;
             let mut head = HeadGpu::Auto;
+            let mut format = KvFormat::F16;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 match arg.as_str() {
@@ -163,6 +166,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                             .ok_or(CliError::MissingArgument("--head-gpu value"))?;
                         head = parse_head_gpu(v)?;
                     }
+                    "--kv-bits" => {
+                        let v = it
+                            .next()
+                            .ok_or(CliError::MissingArgument("--kv-bits value"))?;
+                        format = kv_format(v)?;
+                    }
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -172,13 +181,14 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let [path, prompt] = positional[..] else {
                 return Err(CliError::MissingArgument("GGUF file path and prompt"));
             };
-            run::run(path, prompt, tokens, head)
+            run::run(path, prompt, tokens, head, format)
         }
         #[cfg(feature = "gpu")]
         "serve" => {
             let (mut host, mut port, mut ctx) = ("127.0.0.1".to_string(), 1235u16, 32768usize);
             let mut parallel = 4usize;
             let mut kv = None;
+            let mut format = KvFormat::F16;
             let mut draft = DRAFT_DEPTH;
             let mut head = HeadGpu::Auto;
             let mut path = None;
@@ -214,6 +224,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         let v = value("--parallel value")?;
                         parallel = v.parse().map_err(|_| CliError::BadNumber(v))?;
                     }
+                    "--kv-bits" => format = kv_format(&value("--kv-bits value")?)?,
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -229,6 +240,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 kv,
                 draft,
                 head,
+                format,
             )
         }
         "help" | "--help" | "-h" => {
@@ -236,6 +248,15 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         other => Err(CliError::UnknownCommand(other.to_string())),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn kv_format(bits: &str) -> Result<KvFormat, CliError> {
+    match bits {
+        "16" => Ok(KvFormat::F16),
+        "8" => Ok(KvFormat::Q8),
+        other => Err(CliError::BadNumber(other.to_string())),
     }
 }
 

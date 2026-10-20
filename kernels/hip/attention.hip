@@ -94,8 +94,28 @@ extern "C" __global__ __launch_bounds__(128) void attention_combine(
     }
 }
 
+/// kv8 rows hold `kvd` int8 values followed by one f16 scale per 32 values.
+/// Reads `V` values at `at` of the row at byte `base`, dequantized with the
+/// scale of their 32-value group.
+template <int V>
+__device__ __forceinline__ void kv8_load(const f16* cache, size_t base, unsigned int kvd,
+                                         unsigned int at, float* out) {
+    const signed char* b = (const signed char*)cache + base;
+    float s = (float)*(const f16*)(b + kvd + 2 * (at / 32));
+    for (int i = 0; i < V; ++i) out[i] = (float)b[at + i] * s;
+}
+
+__device__ __forceinline__ h8 kv8_h8(const f16* cache, size_t base, unsigned int kvd,
+                                     unsigned int at) {
+    const signed char* b = (const signed char*)cache + base;
+    float s = (float)*(const f16*)(b + kvd + 2 * (at / 32));
+    h8 r;
+    for (int i = 0; i < 8; ++i) r[i] = (f16)((float)b[at + i] * s);
+    return r;
+}
+
 /// One block per (kv head, run of up to G of its query heads, split).
-template <int D, int G>
+template <int D, int G, bool Q8>
 __device__ void attention_decode(
     const float* q, const f16* keys, const f16* values, float* out, float* part,
     const unsigned int* meta, const unsigned int* table, unsigned int maxp, unsigned int heads,
@@ -116,6 +136,7 @@ __device__ void attention_decode(
     out += (size_t)r * heads * D;
     part += (size_t)r * heads * gridDim.z * (D + 2);
     unsigned int kv = kvh * D + lane * V;
+    size_t rb = kv_stride + kv_stride / 16;
     unsigned int h0 = kvh * group + g0;
     float qv[G][V], acc[G][V], m[G], l[G];
 #pragma unroll
@@ -129,12 +150,17 @@ __device__ void attention_decode(
     }
     for (unsigned int t = begin + wave; t < end; t += 4) {
         float k[V], v[V];
-        size_t row = KV_ROW(tab, KV_SLOT(t, ring)) * kv_stride + kv;
-        const f16* kr = keys + row;
-        const f16* vr = values + row;
-        for (int i = 0; i < V; ++i) {
-            k[i] = (float)kr[i];
-            v[i] = (float)vr[i];
+        size_t slot = KV_ROW(tab, KV_SLOT(t, ring));
+        if constexpr (Q8) {
+            kv8_load<V>(keys, slot * rb, kv_stride, kv, k);
+            kv8_load<V>(values, slot * rb, kv_stride, kv, v);
+        } else {
+            const f16* kr = keys + slot * kv_stride + kv;
+            const f16* vr = values + slot * kv_stride + kv;
+            for (int i = 0; i < V; ++i) {
+                k[i] = (float)kr[i];
+                v[i] = (float)vr[i];
+            }
         }
 #pragma unroll
         for (int g = 0; g < G; ++g) {
@@ -185,19 +211,23 @@ __device__ void attention_decode(
     }
 }
 
-#define DECODE(D, G)                                                                              \
-    extern "C" __global__ __launch_bounds__(128) void attention_decode_##D##_##G(                 \
+#define DECODE(NAME, D, G, Q8)                                                                    \
+    extern "C" __global__ __launch_bounds__(128) void NAME(                                       \
         const float* q, const f16* keys, const f16* values, float* out, float* part,              \
         const unsigned int* meta, const unsigned int* table, unsigned int maxp,                   \
         unsigned int heads, unsigned int group, unsigned int kv_stride, unsigned int split,       \
         float scale, unsigned int window, unsigned int ring) {                                    \
-        attention_decode<D, G>(q, keys, values, out, part, meta, table, maxp, heads, group,       \
-                               kv_stride, split, scale, window, ring);                            \
+        attention_decode<D, G, Q8>(q, keys, values, out, part, meta, table, maxp, heads, group,   \
+                                   kv_stride, split, scale, window, ring);                        \
     }
-DECODE(128, 8)
-DECODE(256, 8)
-DECODE(256, 2)
-DECODE(512, 4)
+DECODE(attention_decode_128_8, 128, 8, false)
+DECODE(attention_decode_256_8, 256, 8, false)
+DECODE(attention_decode_256_2, 256, 2, false)
+DECODE(attention_decode_512_4, 512, 4, false)
+DECODE(attention_decode8_128_8, 128, 8, true)
+DECODE(attention_decode8_256_8, 256, 8, true)
+DECODE(attention_decode8_256_2, 256, 2, true)
+DECODE(attention_decode8_512_4, 512, 4, true)
 
 #if ZETNA_WMMA
 template <int OFF>
@@ -208,7 +238,7 @@ __device__ __forceinline__ float xor16(float v) {
 
 /// Causal prefill attention: 8 waves, each S of them splitting one 16-row
 /// query tile's head dim, over key tiles of KT.
-template <int D, int S, int KT>
+template <int D, int S, int KT, bool Q8>
 __device__ void attention_wmma(
     const float* q, const f16* keys, const f16* values, float* out,
     const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,
@@ -223,7 +253,8 @@ __device__ void attention_wmma(
     unsigned int h = blockIdx.x, q0 = blockIdx.y * R, tid = threadIdx.x;
     unsigned int lane = tid & 31, wave = tid >> 5, dh = wave % S, rg = wave / S;
     unsigned int qrow0 = q0 + rg * 16, d0 = dh * (D / S);
-    unsigned int kv = (h / group) * D;
+    unsigned int kvh = h / group, kv = kvh * D;
+    size_t rb = kv_stride + kv_stride / 16;
     const unsigned int* tab = table + toff;
     h8 qa[F];
     {
@@ -255,9 +286,16 @@ __device__ void attention_wmma(
     auto load = [&](unsigned int c) {
         for (int p = 0; p < PER; ++p) {
             unsigned int e = tid + p * T, t = e / (D / 8), j = (e % (D / 8)) * 8;
-            rk[p] = *(const h8*)&keys[KV_ROW(tab, KV_SLOT(min(c + t, kend - 1), ring)) * kv_stride + kv + j];
+            size_t kslot = KV_ROW(tab, KV_SLOT(min(c + t, kend - 1), ring));
             unsigned int tv = e % KT, jv = e / KT * 8;
-            rv[p] = *(const h8*)&values[KV_ROW(tab, KV_SLOT(min(c + tv, kend - 1), ring)) * kv_stride + kv + jv];
+            size_t vslot = KV_ROW(tab, KV_SLOT(min(c + tv, kend - 1), ring));
+            if constexpr (Q8) {
+                rk[p] = kv8_h8(keys, kslot * rb, kv_stride, kv + j);
+                rv[p] = kv8_h8(values, vslot * rb, kv_stride, kv + jv);
+            } else {
+                rk[p] = *(const h8*)&keys[kslot * kv_stride + kv + j];
+                rv[p] = *(const h8*)&values[vslot * kv_stride + kv + jv];
+            }
         }
     };
     load(cstart);
@@ -340,17 +378,52 @@ __device__ void attention_wmma(
     }
 }
 
-#define PREFILL(D, S, KT)                                                                         \
-    extern "C" __global__ __launch_bounds__(256) void attention_wmma_##D(                         \
+#define PREFILL(NAME, D, S, KT, Q8)                                                               \
+    extern "C" __global__ __launch_bounds__(256) void NAME(                                       \
         const float* q, const f16* keys, const f16* values, float* out,                           \
         const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,          \
         unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,              \
         unsigned int window, unsigned int ring, unsigned int first) {                             \
         size_t at = (size_t)first * heads * D;                                                    \
-        attention_wmma<D, S, KT>(q + at, keys, values, out + at, table, toff, pos0, n, heads,     \
-                                 group, kv_stride, scale, window, ring);                          \
+        attention_wmma<D, S, KT, Q8>(q + at, keys, values, out + at, table, toff, pos0, n, heads, \
+                                     group, kv_stride, scale, window, ring);                      \
     }
-PREFILL(128, 2, 32)
-PREFILL(256, 2, 32)
-PREFILL(512, 4, 16)
+PREFILL(attention_wmma_128, 128, 2, 32, false)
+PREFILL(attention_wmma_256, 256, 2, 32, false)
+PREFILL(attention_wmma_512, 512, 4, 16, false)
+PREFILL(attention_wmma8_128, 128, 2, 32, true)
+PREFILL(attention_wmma8_256, 256, 2, 32, true)
+PREFILL(attention_wmma8_512, 512, 4, 16, true)
 #endif
+
+/// One thread per (token, 32-value group): int8 quantization with one f16
+/// scale per group, written to the kv8 row layout of `attention_decode`.
+__device__ void quant8(const float* src, signed char* dst, f16* scale, unsigned int d) {
+    float amax = 0.f;
+    for (unsigned int i = 0; i < d; ++i) amax = fmaxf(amax, fabsf(src[i]));
+    f16 s = (f16)(fmaxf(amax, 1e-3f) / 127.f);
+    float sf = (float)s;
+    for (unsigned int i = 0; i < d; ++i) {
+        float q = rintf(src[i] / sf);
+        dst[i] = (signed char)fminf(fmaxf(q, -127.f), 127.f);
+    }
+    *scale = s;
+}
+
+extern "C" __global__ __launch_bounds__(256) void store_kv8(
+    const float* k, const float* v, f16* kc, f16* vc, const unsigned int* meta,
+    const unsigned int* table, unsigned int count, unsigned int kvd, unsigned int maxp,
+    unsigned int ring, unsigned int d) {
+    unsigned int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= count) return;
+    unsigned int groups = kvd / d, row = i / groups, hd = i % groups;
+    unsigned int pos = meta[row * 2];
+    if (ring) pos %= ring;
+    size_t page = table[meta[row * 2 + 1] * maxp + pos / KV_PAGE];
+    size_t rb = kvd + 2 * groups;
+    size_t base = (page * KV_PAGE + pos % KV_PAGE) * rb;
+    signed char* kb = (signed char*)kc + base;
+    signed char* vb = (signed char*)vc + base;
+    quant8(k + (size_t)row * kvd + hd * d, kb + hd * d, (f16*)(kb + kvd + 2 * hd), d);
+    quant8(v + (size_t)row * kvd + hd * d, vb + hd * d, (f16*)(vb + kvd + 2 * hd), d);
+}

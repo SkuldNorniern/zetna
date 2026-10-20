@@ -6,6 +6,7 @@ pub(super) mod deltanet;
 use zengpu_hal::{BufferHandle, GpuError, PipelineHandle};
 
 use super::GpuModelError;
+use super::engine::KvFormat;
 use super::kernels;
 use super::plan::{Gpu, Kernels, Plan, Weight};
 use super::stage::Scratch;
@@ -60,8 +61,8 @@ pub(super) struct Layer {
 
 impl Layer {
     /// Block `i` of the GGUF; `kv` counts attention layers loaded so far,
-    /// `factors` is the model's rope frequency factors and `ring` the cache
-    /// tokens per sequence of a windowed layer.
+    /// `factors` is the model's rope frequency factors, `ring` the cache
+    /// tokens per sequence of a windowed layer and `format` the KV cache's.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         gpu: &mut Gpu,
@@ -72,12 +73,22 @@ impl Layer {
         seqs: usize,
         factors: Option<BufferHandle>,
         ring: usize,
+        format: KvFormat,
     ) -> Result<Self, GpuModelError> {
         let name = |n: &str| format!("blk.{i}.{n}");
         let mixer = match &spec.mixer {
             Mixer::Attention(a) => {
                 *kv += 1;
-                MixerWeights::Attention(AttnWeights::load(gpu, g, a, name, *kv - 1, factors, ring)?)
+                MixerWeights::Attention(AttnWeights::load(
+                    gpu,
+                    g,
+                    a,
+                    name,
+                    *kv - 1,
+                    factors,
+                    ring,
+                    format,
+                )?)
             }
             Mixer::DeltaNet(d) => {
                 MixerWeights::DeltaNet(DeltaWeights::load(gpu, g, d, name, seqs)?)
