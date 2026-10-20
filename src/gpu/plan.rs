@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +76,16 @@ impl Gpu {
     }
 
     pub fn upload(&mut self, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
+        self.upload_rows(g, name, None)
+    }
+
+    /// Upload only rows `rows` of matrix `name`, or all of it.
+    pub fn upload_rows(
+        &mut self,
+        g: &GgufFile,
+        name: &str,
+        rows: Option<Range<usize>>,
+    ) -> Result<Weight, GpuModelError> {
         let t = g.tensor(name).ok_or_else(|| ModelError::Tensor {
             name: name.to_string(),
             expected: Vec::new(),
@@ -87,6 +98,10 @@ impl Gpu {
         }
         let mut raw = vec![0u8; t.size as usize];
         g.read_tensor(t, &mut raw)?;
+        if let Some(r) = rows {
+            let row = raw.len() / t.dims.get(1).copied().unwrap_or(1).max(1) as usize;
+            raw = raw[r.start * row..r.end * row].to_vec();
+        }
         raw.resize(raw.len().next_multiple_of(4), 0);
         let buf = self.buffer(raw.len())?;
         self.device.write_buffer(buf, 0, &raw)?;
@@ -151,6 +166,20 @@ impl Gpu {
         at: BufferHandle,
         rows: usize,
     ) -> Result<Vec<u32>, GpuError> {
+        Ok(self
+            .argmax_best(best, at, rows)?
+            .into_iter()
+            .map(|b| b.1)
+            .collect())
+    }
+
+    /// Largest logit of each row and its index, the lowest index on ties.
+    pub fn argmax_best(
+        &self,
+        best: BufferHandle,
+        at: BufferHandle,
+        rows: usize,
+    ) -> Result<Vec<(f32, u32)>, GpuError> {
         let g = ARGMAX_GROUPS as usize;
         let n = (g * rows * 4) as u64;
         let best = self.device.read_buffer(best, 0, n)?;
@@ -162,7 +191,7 @@ impl Gpu {
                 let pick = (r * g..(r + 1) * g)
                     .max_by(|&a, &b| value(a).total_cmp(&value(b)).then(b.cmp(&a)))
                     .unwrap_or(r * g);
-                u32::from_le_bytes(word(&at, pick))
+                (value(pick), u32::from_le_bytes(word(&at, pick)))
             })
             .collect())
     }

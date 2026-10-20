@@ -39,14 +39,26 @@ pub(super) struct Scratch {
     pub logits: BufferHandle,
 }
 
+/// Output head rows a stage holds; the vocabulary may be split across
+/// the first and last stages.
 pub(super) struct Head {
-    out_norm: BufferHandle,
-    output: Weight,
+    /// Final norm, on the last stage.
+    out_norm: Option<BufferHandle>,
+    /// Rows `first..first + rows` of the output matrix.
+    output: Option<Weight>,
+    pub first: u32,
+    pub rows: u32,
+    /// Normed final hidden rows: the last stage copies them here, others
+    /// get them written in for their own head rows.
+    pub hop: BufferHandle,
 }
 
 /// Multi-token-prediction block drafting the token after next.
 pub(super) struct Mtp {
     block: Layer,
+    /// Whole output matrix it drafts from, a copy when the head is split
+    /// or on another device.
+    draft: Weight,
     eh_proj: Weight,
     enorm: BufferHandle,
     hnorm: BufferHandle,
@@ -103,7 +115,7 @@ pub(super) struct Stage {
     pub half: Option<BufferHandle>,
     pub layers: Vec<Layer>,
     embed: Option<Weight>,
-    head: Option<Head>,
+    pub head: Option<Head>,
     pub mtp: Option<Mtp>,
     pub s: Scratch,
     pub mk: MixerKernels,
@@ -122,6 +134,7 @@ impl Stage {
         range: Range<usize>,
         first: bool,
         last: bool,
+        rows: Range<usize>,
     ) -> Result<Self, GpuModelError> {
         let mut gpu = Gpu::new(device);
         let k = Kernels::new(&mut gpu)?;
@@ -151,21 +164,32 @@ impl Stage {
         } else {
             None
         };
-        let head = if last {
-            let output = match g.tensor("output.weight") {
-                Some(_) => gpu.upload(g, "output.weight")?,
-                None => match embed {
-                    Some(e) => e,
-                    None => gpu.upload(g, "token_embd.weight")?,
-                },
-            };
+        let out_name = match g.tensor("output.weight") {
+            Some(_) => "output.weight",
+            None => "token_embd.weight",
+        };
+        let output = match (rows.is_empty(), embed) {
+            (true, _) => None,
+            (false, Some(e)) if out_name == "token_embd.weight" && rows.len() == c.vocab => Some(e),
+            (false, _) => Some(gpu.upload_rows(g, out_name, Some(rows.clone()))?),
+        };
+        let head = if last || output.is_some() {
             Some(Head {
-                out_norm: gpu.upload_f32(g, "output_norm.weight")?,
+                out_norm: match last {
+                    true => Some(gpu.upload_f32(g, "output_norm.weight")?),
+                    false => None,
+                },
                 output,
+                first: rows.start as u32,
+                rows: rows.len() as u32,
+                hop: gpu.buffer(MAX_ROWS * c.hidden * 4)?,
             })
         } else {
             None
         };
+        let whole = head
+            .as_ref()
+            .and_then(|h| h.output.filter(|_| h.rows as usize == c.vocab));
         let rows = |n: usize| n.max(1) * 4 * CHUNK;
         let blocks = c.layers.len();
         let nextn = format!("blk.{blocks}.nextn.eh_proj.weight");
@@ -177,8 +201,13 @@ impl Stage {
                     Some(_) => gpu.upload_f32(g, &name("shared_head_norm"))?,
                     None => gpu.upload_f32(g, "output_norm.weight")?,
                 };
+                let draft = match whole {
+                    Some(w) => w,
+                    None => gpu.upload(g, out_name)?,
+                };
                 Some(Mtp {
                     block,
+                    draft,
                     eh_proj: gpu.upload(g, &name("eh_proj"))?,
                     enorm: gpu.upload_f32(g, &name("enorm"))?,
                     hnorm: gpu.upload_f32(g, &name("hnorm"))?,
@@ -361,10 +390,10 @@ impl Stage {
         p.add_rms(s.x, s.tmp, m.block.ffn_norm, s.normed, h, eps);
         m.block.ffn(p, s, h);
         p.add(s.x, s.tmp, n * h);
-        if let (Some(head), true) = (&self.head, shape.head) {
-            let vocab = c.vocab as u32;
+        if shape.head {
             p.rms(s.x, m.head_norm, s.normed, h, n, eps);
-            p.matmul(head.output, s.normed, s.logits, vocab, h);
+            let vocab = c.vocab as u32;
+            p.matmul(m.draft, s.normed, s.logits, vocab, h);
             p.argmax(s.logits, s.best, s.best_at, vocab, n);
         }
     }
@@ -486,24 +515,27 @@ impl Stage {
             }
         }
         let nd = shape.decode;
-        if let (Some(head), true, true) = (&self.head, shape.head, nd > 0) {
-            let vocab = c.vocab as u32;
+        let norm = self
+            .head
+            .as_ref()
+            .and_then(|hd| hd.out_norm.map(|w| (w, hd.hop)));
+        if let (Some((w, hop)), true, true) = (norm, shape.head, nd > 0) {
             p.n = nd;
-            p.rms(s.x, head.out_norm, s.normed, h, nd, eps);
-            p.matmul(head.output, s.normed, s.logits, vocab, h);
-            if let Some(cap) = c.softcap {
-                p.softcap(s.logits, cap, nd * vocab);
+            p.rms(s.x, w, s.normed, h, nd, eps);
+            if self.whole_head(c) {
+                self.head_plan(p, c, nd, s.normed);
+            } else {
+                p.copy_to(s.normed, 0, hop, 0, u64::from(nd * h) * 4);
             }
-            p.argmax(s.logits, s.best, s.best_at, vocab, nd);
             p.n = n;
         }
-        if let (Some(head), Some(m), true, Some((seq, _)), true) =
-            (&self.head, &self.mtp, shape.mtp, shape.prefill, n > nd)
+        if let (Some((out_norm, _)), Some(m), true, Some((seq, _)), true) =
+            (norm, &self.mtp, shape.mtp, shape.prefill, n > nd)
         {
             let hb = u64::from(h) * 4;
             let seq = u64::from(seq);
             let (at, rows) = (u64::from(nd) * hb, n - nd);
-            p.rms(s.x, head.out_norm, s.normed, h, n, eps);
+            p.rms(s.x, out_norm, s.normed, h, n, eps);
             p.copy_to(m.h, seq * hb, m.hin, 0, hb);
             if rows > 1 {
                 p.copy_to(s.normed, at, m.hin, hb, u64::from(rows - 1) * hb);
@@ -529,6 +561,35 @@ impl Stage {
             );
             p.n = n;
         }
+    }
+}
+
+impl Stage {
+    /// Whether this stage holds every output row, so its pass ends with
+    /// the head instead of handing the normed rows on.
+    pub fn whole_head(&self, c: &ArchSpec) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|h| h.rows as usize == c.vocab)
+    }
+
+    /// Logits and argmax of the `nd` normed hidden rows in `input` over
+    /// this stage's output rows.
+    pub fn head_plan(&self, p: &mut Plan<'_>, c: &ArchSpec, nd: u32, input: BufferHandle) {
+        let Some((w, rows)) = self
+            .head
+            .as_ref()
+            .and_then(|hd| hd.output.map(|w| (w, hd.rows)))
+        else {
+            return;
+        };
+        let s = &self.s;
+        p.n = nd;
+        p.matmul(w, input, s.logits, rows, c.hidden as u32);
+        if let Some(cap) = c.softcap {
+            p.softcap(s.logits, cap, nd * rows);
+        }
+        p.argmax(s.logits, s.best, s.best_at, rows, nd);
     }
 }
 

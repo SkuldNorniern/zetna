@@ -754,7 +754,7 @@ mod tests {
     use std::{fs, mem};
 
     use crate::gguf::GgufFile;
-    use crate::gpu::{Split, test_setup};
+    use crate::gpu::{HeadGpu, test_setup};
 
     use super::*;
 
@@ -786,7 +786,7 @@ mod tests {
             };
             let cancel = AtomicBool::new(false);
             let mut warm =
-                Session::new(Model::load(devices, &g, 4096, 2, None, Split::Weights).unwrap());
+                Session::new(Model::load(devices, &g, 4096, 2, None, HeadGpu::Auto).unwrap());
             let other = warm.seqs() - 1;
             warm.generate_on(0, &tok, &a, &p, None, &cancel, |_| true)
                 .unwrap();
@@ -800,7 +800,7 @@ mod tests {
             );
             drop(warm);
             let mut cold =
-                Session::new(Model::load(devices, &g, 4096, 1, None, Split::Weights).unwrap());
+                Session::new(Model::load(devices, &g, 4096, 1, None, HeadGpu::Auto).unwrap());
             let fresh = cold
                 .generate(&tok, &b, &p, None, &cancel, |_| true)
                 .unwrap();
@@ -827,7 +827,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let mut s =
-            Session::new(Model::load(&devices, &g, 2048, 2, Some(8192), Split::Weights).unwrap());
+            Session::new(Model::load(&devices, &g, 2048, 2, Some(8192), HeadGpu::Auto).unwrap());
         assert!(s.speculate);
         s.speculate = false;
         let plain = s
@@ -900,7 +900,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let mut alone =
-            Session::new(Model::load(devices, &g, 1024, 1, None, Split::Weights).unwrap());
+            Session::new(Model::load(devices, &g, 1024, 1, None, HeadGpu::Auto).unwrap());
         let want: Vec<String> = prompts
             .iter()
             .map(|q| {
@@ -911,7 +911,7 @@ mod tests {
             })
             .collect();
         drop(alone);
-        let mut s = Session::new(Model::load(devices, &g, 1024, 3, None, Split::Weights).unwrap());
+        let mut s = Session::new(Model::load(devices, &g, 1024, 3, None, HeadGpu::Auto).unwrap());
         let mut replies: Vec<Reply> = (0..3).map(|_| Reply::new(&tok, p.clone(), None)).collect();
         let mut input: Vec<u32> = prompts.iter().map(|q| q[q.len() - 1]).collect();
         for (seq, q) in prompts.iter().enumerate() {
@@ -945,7 +945,7 @@ mod tests {
         if all.len() < 2 {
             return;
         }
-        let mut s = Session::new(Model::load(&all, &g, 1024, 3, None, Split::Weights).unwrap());
+        let mut s = Session::new(Model::load(&all, &g, 1024, 3, None, HeadGpu::Split).unwrap());
         assert!(s.model.can_pipeline());
         let mut replies: Vec<Reply> = (0..3).map(|_| Reply::new(&tok, p.clone(), None)).collect();
         for (seq, q) in prompts.iter().enumerate() {

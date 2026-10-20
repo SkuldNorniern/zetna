@@ -1,6 +1,6 @@
-use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{mem, ptr};
 
 use zengpu_hal::{GpuDevice, Submission};
 
@@ -12,21 +12,29 @@ use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::dequantize;
 
-/// What the layer split across devices balances.
+/// Where the output head sits when the layers span several devices; the
+/// layer split balances the bytes each device streams per decode pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Split {
-    /// Block weight bytes only.
+pub enum HeadGpu {
+    /// `Last`, which decodes fastest across two devices.
     #[default]
-    Weights,
-    /// Also the output head and MTP block, which sit on the last device.
-    WeightsHead,
+    Auto,
+    /// Whole head on the first device.
+    First,
+    /// Whole head on the last device, with the MTP block.
+    Last,
+    /// Vocabulary rows split between the first and last device, so the
+    /// layers split evenly and both halves of the head run at once.
+    Split,
 }
 
-impl Split {
+impl HeadGpu {
     pub fn as_str(self) -> &'static str {
         match self {
-            Split::Weights => "weights",
-            Split::WeightsHead => "weights+head",
+            HeadGpu::Auto => "auto",
+            HeadGpu::First => "0",
+            HeadGpu::Last => "1",
+            HeadGpu::Split => "split",
         }
     }
 }
@@ -190,6 +198,14 @@ fn split_points(bytes: &[u64], extra: &[u64]) -> Vec<usize> {
     starts
 }
 
+/// Head rows on the last stage so that both ends stream the same bytes per
+/// decode pass, given their other loads; a multiple of 64.
+fn head_cut(first: u64, last: u64, head: u64, vocab: usize) -> usize {
+    let row = (head / vocab.max(1) as u64).max(1);
+    let even = (first + head).saturating_sub(last) / (2 * row);
+    (even as usize / 64 * 64).min(vocab)
+}
+
 /// Bytes each stage streams per pass, with `tail` bytes on the last one.
 fn stage_loads(bytes: &[u64], starts: &[usize], tail: u64) -> Vec<u64> {
     (0..starts.len())
@@ -214,7 +230,7 @@ impl Engine {
         ctx: usize,
         seqs: usize,
         kv: Option<usize>,
-        split: Split,
+        place: HeadGpu,
     ) -> Result<Self, GpuModelError> {
         let c = ArchSpec::from_gguf(g)?;
         let seqs = seqs.clamp(1, MAX_BATCH);
@@ -227,20 +243,47 @@ impl Engine {
             .tensor("output.weight")
             .or(g.tensor("token_embd.weight"))
             .map_or(0, |t| t.size);
-        let tail_bytes = head_bytes + tensor_bytes(g, &format!("blk.{blocks}."));
+        let mtp_bytes = tensor_bytes(g, &format!("blk.{blocks}."));
         let count = devices.len().max(1);
+        let place = match place {
+            _ if count == 1 => HeadGpu::Last,
+            HeadGpu::Auto => HeadGpu::Last,
+            p => p,
+        };
         let mut extra = vec![0u64; count];
-        if split == Split::WeightsHead {
-            extra[count - 1] = tail_bytes;
+        match place {
+            HeadGpu::First => {
+                extra[0] = head_bytes;
+                extra[count - 1] += mtp_bytes;
+            }
+            HeadGpu::Last => extra[count - 1] = head_bytes + mtp_bytes,
+            _ => {}
         }
         let starts = split_points(&layer_bytes, &extra);
-        let loads = stage_loads(&layer_bytes, &starts, tail_bytes);
+        let mut loads = stage_loads(&layer_bytes, &starts, mtp_bytes);
+        let cut = match place {
+            HeadGpu::First => 0,
+            HeadGpu::Split => head_cut(loads[0], loads[count - 1], head_bytes, c.vocab),
+            _ => c.vocab,
+        };
+        let row = head_bytes / c.vocab.max(1) as u64;
+        loads[count - 1] += cut as u64 * row;
+        loads[0] += (c.vocab - cut) as u64 * row;
         let mib: Vec<u64> = loads.iter().map(|b| b >> 20).collect();
-        eprintln!("zetna: split {}, stage MiB {mib:?}", split.as_str());
+        eprintln!(
+            "zetna: head gpu {}, {cut} of {} head rows on the last gpu, stage MiB {mib:?}",
+            place.as_str(),
+            c.vocab
+        );
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
             let end = starts.get(si + 1).copied().unwrap_or(blocks);
             let last = si + 1 == starts.len();
+            let rows = match (si, last) {
+                (_, true) => 0..cut,
+                (0, false) => cut..c.vocab,
+                _ => 0..0,
+            };
             stages.push(Stage::load(
                 devices[si].clone(),
                 g,
@@ -250,6 +293,7 @@ impl Engine {
                 start..end,
                 si == 0,
                 last,
+                rows,
             )?);
         }
         let fit = stages
@@ -750,6 +794,11 @@ impl Engine {
                 groups[other].clear();
             }
             sub1.wait(Duration::MAX)?;
+            if step.chunk.shape.head && self.split_head() {
+                for sub in self.submit_head(step.chunk.shape.decode as usize)? {
+                    sub.wait(Duration::MAX)?;
+                }
+            }
             self.complete(&step);
             if !step.rows.is_empty() {
                 let out = self.outputs(step.rows.len(), logits)?;
@@ -917,15 +966,84 @@ impl Engine {
         }
     }
 
+    /// Stages holding output head rows, lowest rows first.
+    fn heads(&self) -> Vec<(&Stage, u32, u32)> {
+        let mut parts: Vec<(&Stage, u32, u32)> = self
+            .stages
+            .iter()
+            .filter_map(|st| {
+                let h = st.head.as_ref().filter(|h| h.rows > 0)?;
+                Some((st, h.first, h.rows))
+            })
+            .collect();
+        parts.sort_by_key(|p| p.1);
+        parts
+    }
+
+    /// Whether the head is split, so a decode pass needs `submit_head`.
+    fn split_head(&self) -> bool {
+        !self.last().whole_head(&self.spec)
+    }
+
     fn outputs(&self, n: usize, logits: bool) -> Result<Decoded, GpuModelError> {
-        let last = self.last();
-        let next = last.gpu.argmax_rows(last.s.best, last.s.best_at, n)?;
+        let parts = self.heads();
+        let mut best: Vec<Option<(f32, u32)>> = vec![None; n];
+        for &(st, first, _) in &parts {
+            for (b, (v, at)) in
+                best.iter_mut()
+                    .zip(st.gpu.argmax_best(st.s.best, st.s.best_at, n)?)
+            {
+                if b.is_none_or(|b| v > b.0) {
+                    *b = Some((v, at + first));
+                }
+            }
+        }
+        let next = best.into_iter().map(|b| b.map_or(0, |b| b.1)).collect();
         let logits = if logits {
-            Some(last.gpu.read_f32(last.s.logits, n * self.spec.vocab)?)
+            let vocab = self.spec.vocab;
+            let mut all = vec![0f32; n * vocab];
+            for &(st, first, rows) in &parts {
+                let (first, rows) = (first as usize, rows as usize);
+                let part = st.gpu.read_f32(st.s.logits, n * rows)?;
+                for (r, src) in part.chunks_exact(rows).enumerate() {
+                    all[r * vocab + first..r * vocab + first + rows].copy_from_slice(src);
+                }
+            }
+            Some(all)
         } else {
             None
         };
         Ok(Decoded { next, logits })
+    }
+
+    /// Queue the output head over the `nd` decode rows the last stage has
+    /// normed, once its pass is done: its own rows there, and the first
+    /// stage's rows once the normed rows hop over.
+    fn submit_head(&self, nd: usize) -> Result<Vec<Submission>, GpuModelError> {
+        let last = self.last();
+        let mut subs = Vec::new();
+        let mut hop = None;
+        for (st, _, _) in self.heads() {
+            let mut plan = Plan::new(&st.k, nd as u32);
+            plan.half = st.half;
+            let input = if ptr::eq(st, last) {
+                st.s.normed
+            } else {
+                let Some(h) = &st.head else { continue };
+                if hop.is_none() {
+                    let Some(lh) = &last.head else { continue };
+                    let bytes = (nd * self.spec.hidden * 4) as u64;
+                    hop = Some(last.gpu.device.read_buffer(lh.hop, 0, bytes)?);
+                }
+                st.gpu
+                    .device
+                    .write_buffer(h.hop, 0, hop.as_deref().unwrap_or_default())?;
+                h.hop
+            };
+            st.head_plan(&mut plan, &self.spec, nd as u32, input);
+            subs.push(st.gpu.submit_async(&plan.ops)?);
+        }
+        Ok(subs)
     }
 
     /// Queue `ch` on stage `si`, fed `x` from the stage before it.
@@ -1136,6 +1254,7 @@ impl Engine {
             }
             Ok(())
         };
+        let mut heads = Vec::new();
         for ch in &chunks {
             let n = ch.ids.len();
             for si in 0..self.stages.len() {
@@ -1153,9 +1272,16 @@ impl Engine {
                 finish(&mut pending[si])?;
                 pending[si] = Some(self.submit_stage(si, ch, x.as_deref())?);
             }
+            if ch.shape.head && self.split_head() {
+                finish(&mut pending[self.stages.len() - 1])?;
+                heads.extend(self.submit_head(ch.shape.decode as usize)?);
+            }
         }
         for sub in &mut pending {
             finish(sub)?;
+        }
+        for sub in heads {
+            sub.wait(Duration::MAX)?;
         }
         Ok(())
     }

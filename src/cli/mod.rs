@@ -13,7 +13,7 @@ use std::{error, fmt};
 use zetna::chat::ChatError;
 use zetna::gguf::GgufError;
 #[cfg(feature = "gpu")]
-use zetna::gpu::{GpuModelError, Split};
+use zetna::gpu::{GpuModelError, HeadGpu};
 #[cfg(feature = "gpu")]
 use zetna::server::ServerError;
 #[cfg(feature = "gpu")]
@@ -25,13 +25,14 @@ const USAGE: &str = "usage:
           [--tensors]           also list every tensor
   zetna run <file.gguf> <prompt> greedy generate on gpu
           [--tokens N]          tokens to generate (default 128)
-          [--split weights|weights+head]  layer split across two gpus, default weights
+          [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or split, default auto
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
           [--kv N]                      kv cache tokens shared by all sequences, default all free vram
           [--no-draft]                  decode without the model's mtp draft head
-          [--split weights|weights+head] layer split across two gpus, default weights";
+          [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or its
+                                        vocabulary split across both, default auto (1)";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -48,7 +49,7 @@ pub enum CliError {
     #[cfg(feature = "gpu")]
     BadNumber(String),
     #[cfg(feature = "gpu")]
-    BadSplit(String),
+    BadHeadGpu(String),
     #[cfg(feature = "gpu")]
     Model(GpuModelError),
     #[cfg(feature = "gpu")]
@@ -73,7 +74,7 @@ impl fmt::Display for CliError {
             #[cfg(feature = "gpu")]
             CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
             #[cfg(feature = "gpu")]
-            CliError::BadSplit(s) => write!(f, "{s:?} is not weights or weights+head"),
+            CliError::BadHeadGpu(s) => write!(f, "{s:?} is not 0, 1, split or auto"),
             #[cfg(feature = "gpu")]
             CliError::Model(e) => write!(f, "{e}"),
             #[cfg(feature = "gpu")]
@@ -100,11 +101,13 @@ impl From<GgufError> for CliError {
 }
 
 #[cfg(feature = "gpu")]
-fn parse_split(v: &str) -> Result<Split, CliError> {
+fn parse_head_gpu(v: &str) -> Result<HeadGpu, CliError> {
     match v {
-        "weights" => Ok(Split::Weights),
-        "weights+head" => Ok(Split::WeightsHead),
-        other => Err(CliError::BadSplit(other.to_string())),
+        "auto" => Ok(HeadGpu::Auto),
+        "0" => Ok(HeadGpu::First),
+        "1" => Ok(HeadGpu::Last),
+        "split" => Ok(HeadGpu::Split),
+        other => Err(CliError::BadHeadGpu(other.to_string())),
     }
 }
 
@@ -140,7 +143,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         "run" => {
             let mut positional = Vec::new();
             let mut tokens = 128;
-            let mut split = Split::Weights;
+            let mut head = HeadGpu::Auto;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 match arg.as_str() {
@@ -150,11 +153,11 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                             .ok_or(CliError::MissingArgument("--tokens value"))?;
                         tokens = n.parse().map_err(|_| CliError::BadNumber(n.clone()))?;
                     }
-                    "--split" => {
+                    "--head-gpu" => {
                         let v = it
                             .next()
-                            .ok_or(CliError::MissingArgument("--split value"))?;
-                        split = parse_split(v)?;
+                            .ok_or(CliError::MissingArgument("--head-gpu value"))?;
+                        head = parse_head_gpu(v)?;
                     }
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
@@ -165,7 +168,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let [path, prompt] = positional[..] else {
                 return Err(CliError::MissingArgument("GGUF file path and prompt"));
             };
-            run::run(path, prompt, tokens, split)
+            run::run(path, prompt, tokens, head)
         }
         #[cfg(feature = "gpu")]
         "serve" => {
@@ -173,7 +176,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut parallel = 4usize;
             let mut kv = None;
             let mut draft = true;
-            let mut split = Split::Weights;
+            let mut head = HeadGpu::Auto;
             let mut path = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
@@ -194,9 +197,9 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         let v = value("--kv value")?;
                         kv = Some(v.parse().map_err(|_| CliError::BadNumber(v))?);
                     }
-                    "--split" => {
-                        let v = value("--split value")?;
-                        split = parse_split(&v)?;
+                    "--head-gpu" => {
+                        let v = value("--head-gpu value")?;
+                        head = parse_head_gpu(&v)?;
                     }
                     "--parallel" => {
                         let v = value("--parallel value")?;
@@ -216,7 +219,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 parallel,
                 kv,
                 draft,
-                split,
+                head,
             )
         }
         "help" | "--help" | "-h" => {
