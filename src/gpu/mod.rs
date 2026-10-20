@@ -223,7 +223,7 @@ mod tests {
         let (la, lb) = (log_softmax(&a), log_softmax(&b));
         let mean = la.iter().zip(&lb).map(|(a, b)| (a - b).abs()).sum::<f32>() / la.len() as f32;
         assert_eq!(top(&a), top(&b));
-        assert!(mean < 0.5, "kv8 logprob off by {mean} on average");
+        assert!(mean < 0.15, "kv8 logprob off by {mean} on average");
     }
 
     #[test]
