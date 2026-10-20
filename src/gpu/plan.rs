@@ -10,6 +10,7 @@ use zengpu_hal::{
 };
 use zengpu_spirv::ZslShader;
 
+use super::layers::{Moe, MoeScratch};
 use super::{GpuModelError, kernels};
 use crate::arch::Act;
 use crate::gguf::{GgmlType, GgufFile};
@@ -278,6 +279,12 @@ pub(super) struct Kernels {
     pub store_kv: PipelineHandle,
     pub store_kv8: PipelineHandle,
     pub argmax: PipelineHandle,
+    moe_route: PipelineHandle,
+    moe_group: PipelineHandle,
+    moe_gather: PipelineHandle,
+    moe_combine: PipelineHandle,
+    moe_q4k: PipelineHandle,
+    moe_q6k: PipelineHandle,
     pub add_rms: PipelineHandle,
 }
 
@@ -358,6 +365,12 @@ impl Kernels {
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             store_kv8: gpu.pipe(hip, "store_kv8", 256)?,
+            moe_route: gpu.pipe(hip, "moe_route", 128)?,
+            moe_group: gpu.pipe(hip, "moe_group", 128)?,
+            moe_gather: gpu.pipe(hip, "moe_gather", 256)?,
+            moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
+            moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
+            moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
             argmax: gpu.zsl(&kernels::ARGMAX, 256)?,
             add_rms: gpu.zsl(&kernels::ADD_RMS_NORM, 256)?,
         })
@@ -412,6 +425,15 @@ pub(super) struct Plan<'a> {
     pub ops: Vec<Op>,
     /// f16 scratch holding the prefill gemm input.
     pub half: Option<BufferHandle>,
+}
+
+/// Bytes of one expert's `rows x cols` k-quant matrix.
+pub(super) fn expert_bytes(ty: GgmlType, rows: u32, cols: u32) -> u32 {
+    let block = match ty {
+        GgmlType::Q6K => 210,
+        _ => 144,
+    };
+    rows * (cols / 256) * block
 }
 
 pub(super) fn flat(count: u32) -> [u32; 3] {
@@ -574,6 +596,101 @@ impl<'a> Plan<'a> {
                 [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
             );
         }
+    }
+
+    /// Routed experts of `x` (`n` rows of `hidden`) into `out`: route each
+    /// row to its `top_k` experts, sort the pairs by expert so each expert's
+    /// weights are read once, run gate, up and down on its run, and sum the
+    /// weighted outputs per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe(
+        &mut self,
+        m: &Moe,
+        sc: &MoeScratch,
+        x: BufferHandle,
+        out: BufferHandle,
+        hidden: u32,
+        ffn: u32,
+        top_k: u32,
+        func: Act,
+    ) {
+        let (n, pairs) = (self.n, self.n * top_k);
+        let act = Scalar::U32(u32::from(func == Act::GeluTanh));
+        let (rows_in, rows_ffn) = (hidden, ffn);
+        self.launch(
+            self.k.moe_route,
+            &[x, m.router, sc.ids, sc.wts],
+            vec![Scalar::U32(hidden), Scalar::U32(top_k)],
+            [n, 1, 1],
+        );
+        self.launch(
+            self.k.moe_group,
+            &[sc.ids, sc.order, sc.pos, sc.start],
+            vec![Scalar::U32(pairs)],
+            [1, 1, 1],
+        );
+        self.launch(
+            self.k.moe_gather,
+            &[x, sc.order, sc.dn],
+            vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(hidden)],
+            flat(pairs * hidden),
+        );
+        self.launch(
+            self.k.quantize_q8,
+            &[sc.dn, sc.xq],
+            vec![Scalar::U32(pairs), Scalar::U32(rows_in)],
+            flat(pairs * hidden),
+        );
+        self.moe_matmul(m.gate, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
+        self.moe_matmul(m.up, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
+        self.launch(
+            self.k.glu,
+            &[sc.gate, sc.up, sc.gate],
+            vec![Scalar::U32(pairs * ffn), act],
+            flat(pairs * ffn),
+        );
+        self.launch(
+            self.k.quantize_q8,
+            &[sc.gate, sc.xq2],
+            vec![Scalar::U32(pairs), Scalar::U32(rows_ffn)],
+            flat(pairs * ffn),
+        );
+        self.moe_matmul(m.down, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
+        self.launch(
+            self.k.moe_combine,
+            &[sc.dn, sc.wts, sc.pos, out],
+            vec![Scalar::U32(n), Scalar::U32(top_k), Scalar::U32(hidden)],
+            flat(n * hidden),
+        );
+    }
+
+    /// Per expert `y[run] = W_e x[run]` over the sorted pairs in `xq`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_matmul(
+        &mut self,
+        w: Weight,
+        xq: BufferHandle,
+        y: BufferHandle,
+        start: BufferHandle,
+        rows: u32,
+        cols: u32,
+        pairs: u32,
+    ) {
+        let (pipe, blocks) = match w.ty {
+            GgmlType::Q6K => (self.k.moe_q6k, expert_bytes(w.ty, rows, cols)),
+            _ => (self.k.moe_q4k, expert_bytes(w.ty, rows, cols)),
+        };
+        self.launch(
+            pipe,
+            &[w.buf, xq, y, start],
+            vec![
+                Scalar::U32(rows),
+                Scalar::U32(cols),
+                Scalar::U32(pairs),
+                Scalar::U32(blocks),
+            ],
+            [rows.div_ceil(16), 128, 1],
+        );
     }
 
     /// `y = W (act(gate) * up)`; one token fuses silu into the gemv.

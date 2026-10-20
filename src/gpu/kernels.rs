@@ -6,6 +6,7 @@ pub(super) const HIP: &str = concat!(
     include_str!("../../kernels/hip/attention.hip"),
     include_str!("../../kernels/hip/deltanet.hip"),
     include_str!("../../kernels/hip/ops.hip"),
+    include_str!("../../kernels/hip/moe.hip"),
 );
 
 pub(super) const RMS_NORM: ZslShader = zsl!(

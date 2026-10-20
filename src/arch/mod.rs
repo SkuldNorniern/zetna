@@ -3,6 +3,7 @@
 mod gemma4;
 mod qwen3;
 mod qwen35;
+mod qwen3moe;
 
 use crate::gguf::{Array, GgufFile, Value};
 use crate::model::ModelError;
@@ -84,12 +85,20 @@ pub enum Act {
 pub enum Ffn {
     /// `down(act(gate x) * up x)`.
     Glu { ffn: usize, act: Act },
+    /// Top-k routed experts, each a glu of width `ffn`, mixed by their
+    /// renormalized router weights.
+    Moe {
+        experts: usize,
+        top_k: usize,
+        ffn: usize,
+        act: Act,
+    },
 }
 
 impl Ffn {
     pub fn width(&self) -> usize {
         match self {
-            Ffn::Glu { ffn, .. } => *ffn,
+            Ffn::Glu { ffn, .. } | Ffn::Moe { ffn, .. } => *ffn,
         }
     }
 }
@@ -120,6 +129,7 @@ impl ArchSpec {
         match g.architecture().unwrap_or_default() {
             "qwen35" => qwen35::spec(g),
             "qwen3" => qwen3::spec(g),
+            "qwen3moe" => qwen3moe::spec(g),
             "gemma4" => gemma4::spec(g),
             a => Err(ModelError::UnsupportedArchitecture(a.to_string())),
         }

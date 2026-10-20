@@ -11,7 +11,7 @@ use super::kernels;
 use super::plan::{Gpu, Kernels, Plan, Weight};
 use super::stage::Scratch;
 use crate::arch::{Ffn, LayerSpec, Mixer};
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile};
 use attention::AttnWeights;
 use deltanet::DeltaWeights;
 
@@ -46,6 +46,39 @@ pub(super) enum MixerWeights {
     DeltaNet(DeltaWeights),
 }
 
+/// Router and stacked expert matrices of a mixture-of-experts FFN.
+pub(super) struct Moe {
+    pub router: BufferHandle,
+    pub gate: Weight,
+    pub up: Weight,
+    pub down: Weight,
+}
+
+/// Device buffers for routing `pairs` (rows times top-k) to experts.
+pub(super) struct MoeScratch {
+    pub ids: BufferHandle,
+    pub wts: BufferHandle,
+    pub order: BufferHandle,
+    pub pos: BufferHandle,
+    pub start: BufferHandle,
+    /// Gathered rows of width hidden, then the down outputs in sorted order.
+    pub dn: BufferHandle,
+    pub xq: BufferHandle,
+    pub xq2: BufferHandle,
+    /// Gate outputs, which the glu overwrites with the activation.
+    pub gate: BufferHandle,
+    pub up: BufferHandle,
+}
+
+pub(super) enum FfnWeights {
+    Glu {
+        gate: Weight,
+        up: Weight,
+        down: Weight,
+    },
+    Moe(Moe),
+}
+
 pub(super) struct Layer {
     pub mixer_norm: BufferHandle,
     pub ffn_norm: BufferHandle,
@@ -54,9 +87,19 @@ pub(super) struct Layer {
     pub out_scale: Option<BufferHandle>,
     pub mixer: MixerWeights,
     pub ffn: Ffn,
-    gate: Weight,
-    up: Weight,
-    down: Weight,
+    weights: FfnWeights,
+}
+
+/// A stacked expert tensor, which the expert gemv reads as Q4_K or Q6_K.
+fn expert_matrix(gpu: &mut Gpu, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
+    let w = gpu.upload(g, name)?;
+    match w.ty {
+        GgmlType::Q4K | GgmlType::Q6K => Ok(w),
+        ty => Err(GpuModelError::Tensor {
+            name: name.to_string(),
+            ty,
+        }),
+    }
 }
 
 impl Layer {
@@ -94,6 +137,25 @@ impl Layer {
                 MixerWeights::DeltaNet(DeltaWeights::load(gpu, g, d, name, seqs)?)
             }
         };
+        let weights = match spec.ffn {
+            Ffn::Glu { .. } => FfnWeights::Glu {
+                gate: gpu.upload(g, &name("ffn_gate.weight"))?,
+                up: gpu.upload(g, &name("ffn_up.weight"))?,
+                down: gpu.upload(g, &name("ffn_down.weight"))?,
+            },
+            Ffn::Moe { .. } => {
+                let router = gpu.upload_f32(g, &name("ffn_gate_inp.weight"))?;
+                let gate = expert_matrix(gpu, g, &name("ffn_gate_exps.weight"))?;
+                let up = expert_matrix(gpu, g, &name("ffn_up_exps.weight"))?;
+                let down = expert_matrix(gpu, g, &name("ffn_down_exps.weight"))?;
+                FfnWeights::Moe(Moe {
+                    router,
+                    gate,
+                    up,
+                    down,
+                })
+            }
+        };
         let mut norm = |n: &str| gpu.upload_f32(g, &name(&format!("{n}.weight")));
         Ok(Self {
             mixer_norm: norm(spec.norms.mixer)?,
@@ -107,9 +169,7 @@ impl Layer {
             },
             mixer,
             ffn: spec.ffn.clone(),
-            gate: gpu.upload(g, &name("ffn_gate.weight"))?,
-            up: gpu.upload(g, &name("ffn_up.weight"))?,
-            down: gpu.upload(g, &name("ffn_down.weight"))?,
+            weights,
         })
     }
 
@@ -129,16 +189,33 @@ impl Layer {
 
     /// FFN of the normed rows into `s.tmp`.
     pub fn ffn(&self, p: &mut Plan<'_>, s: &Scratch, hidden: u32) {
-        match self.ffn {
-            Ffn::Glu { ffn, act } => {
-                let ffn = ffn as u32;
-                p.matmuls(
-                    &[(self.gate, s.gate, ffn), (self.up, s.up, ffn)],
-                    s.normed,
-                    hidden,
-                );
-                p.down(self.down, [s.gate, s.up, s.act], s.tmp, hidden, ffn, act);
+        match (&self.ffn, &self.weights) {
+            (Ffn::Glu { ffn, act }, FfnWeights::Glu { gate, up, down }) => {
+                let ffn = *ffn as u32;
+                p.matmuls(&[(*gate, s.gate, ffn), (*up, s.up, ffn)], s.normed, hidden);
+                p.down(*down, [s.gate, s.up, s.act], s.tmp, hidden, ffn, *act);
             }
+            (
+                Ffn::Moe {
+                    top_k, ffn, act, ..
+                },
+                FfnWeights::Moe(m),
+            ) => {
+                let Some(sc) = &s.moe else {
+                    unreachable!("moe layers have moe scratch")
+                };
+                p.moe(
+                    m,
+                    sc,
+                    s.normed,
+                    s.tmp,
+                    hidden,
+                    *ffn as u32,
+                    *top_k as u32,
+                    *act,
+                );
+            }
+            _ => unreachable!("layer weights follow its ffn spec"),
         }
     }
 }

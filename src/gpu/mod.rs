@@ -27,10 +27,7 @@ pub enum GpuModelError {
     Model(ModelError),
     Gguf(GgufError),
     Gpu(GpuError),
-    Tensor {
-        name: String,
-        ty: GgmlType,
-    },
+    Tensor { name: String, ty: GgmlType },
     ContextFull(usize),
     KvFull,
     /// The kv8 cache needs the wmma prefill kernels for this head dim.
@@ -184,6 +181,25 @@ mod tests {
                 .max_by(|&a, &b| want[a].total_cmp(&want[b]))
                 .unwrap() as u32;
         }
+    }
+
+    #[test]
+    fn qwen3moe_next_token_matches_llama_server() {
+        let Some((path, devices, _gpu)) = test_setup(
+            "lmstudio-community/Qwen3-30B-A3B-Thinking-2507-GGUF/Qwen3-30B-A3B-Thinking-2507-Q4_K_M.gguf",
+        ) else {
+            return;
+        };
+        let g = GgufFile::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let ids = tok.encode("The capital of France is", false);
+        let mut m = Engine::load(&devices, &g, 256, 1, None, HeadGpu::Auto).unwrap();
+        let lp = log_softmax(&m.forward(&ids).unwrap());
+        let top = (0..lp.len())
+            .max_by(|&a, &b| lp[a].total_cmp(&lp[b]))
+            .unwrap();
+        assert_eq!(top, 12095);
+        assert!((lp[12095] + 0.3835).abs() < 0.15, "logprob {}", lp[12095]);
     }
 
     #[test]

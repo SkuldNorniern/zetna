@@ -7,9 +7,9 @@ use zengpu_hal::{BufferHandle, GpuDevice, GpuError, Scalar};
 use super::GpuModelError;
 use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};
 use super::layers::attention::MAX_SPLITS;
-use super::layers::{Layer, MixerKernels, MixerWeights};
+use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
 use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_ROWS, Plan, Weight};
-use crate::arch::{ArchSpec, Mixer};
+use crate::arch::{ArchSpec, Ffn, Mixer};
 use crate::gguf::GgufFile;
 
 pub(super) struct Scratch {
@@ -37,6 +37,7 @@ pub(super) struct Scratch {
     pub best: BufferHandle,
     pub best_at: BufferHandle,
     pub logits: BufferHandle,
+    pub moe: Option<MoeScratch>,
 }
 
 /// Output head rows a stage holds; the vocabulary may be split across
@@ -260,7 +261,32 @@ impl Stage {
             Mixer::Attention(_) => 0,
         });
         let ffn = all.clone().map(|l| l.ffn.width()).max().unwrap_or(0);
+        let top = all.clone().find_map(|l| match l.ffn {
+            Ffn::Moe { top_k, ffn, .. } => Some((top_k, ffn)),
+            Ffn::Glu { .. } => None,
+        });
+        let moe = match top {
+            Some((top_k, ffn)) => {
+                let pairs = 4 * CHUNK * top_k;
+                let (h, f) = (c.hidden, ffn);
+                let mut sized = |n: usize| gpu.buffer(n.next_multiple_of(4));
+                Some(MoeScratch {
+                    ids: sized(pairs * 4)?,
+                    wts: sized(pairs * 4)?,
+                    order: sized(pairs * 4)?,
+                    pos: sized(pairs * 4)?,
+                    start: sized(129 * 4)?,
+                    dn: sized(pairs * h * 4)?,
+                    xq: sized(pairs * h + pairs * h / 32 * 8)?,
+                    xq2: sized(pairs * f + pairs * f / 32 * 8)?,
+                    gate: sized(pairs * f * 4)?,
+                    up: sized(pairs * f * 4)?,
+                })
+            }
+            None => None,
+        };
         let s = Scratch {
+            moe,
             x: gpu.buffer(rows(c.hidden))?,
             normed: gpu.buffer(rows(c.hidden))?,
             tmp: gpu.buffer(rows(c.hidden))?,
