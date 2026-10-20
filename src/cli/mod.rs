@@ -11,6 +11,8 @@ use std::{error, fmt};
 
 #[cfg(feature = "gpu")]
 use zetna::chat::ChatError;
+#[cfg(feature = "gpu")]
+use zetna::generate::DRAFT_DEPTH;
 use zetna::gguf::GgufError;
 #[cfg(feature = "gpu")]
 use zetna::gpu::{GpuModelError, HeadGpu};
@@ -30,7 +32,9 @@ const USAGE: &str = "usage:
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
           [--kv N]                      kv cache tokens shared by all sequences, default all free vram
-          [--no-draft]                  decode without the model's mtp draft head
+          [--draft N]                   tokens the mtp head drafts per pass for one or two
+                                        replies, 0 to 3, default 3
+          [--no-draft]                  same as --draft 0
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or its
                                         vocabulary split across both, default auto (1)";
 
@@ -175,7 +179,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let (mut host, mut port, mut ctx) = ("127.0.0.1".to_string(), 1235u16, 32768usize);
             let mut parallel = 4usize;
             let mut kv = None;
-            let mut draft = true;
+            let mut draft = DRAFT_DEPTH;
             let mut head = HeadGpu::Auto;
             let mut path = None;
             let mut it = rest.iter();
@@ -192,7 +196,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         let v = value("--ctx value")?;
                         ctx = v.parse().map_err(|_| CliError::BadNumber(v))?;
                     }
-                    "--no-draft" => draft = false,
+                    "--no-draft" => draft = 0,
+                    "--draft" => {
+                        let v = value("--draft value")?;
+                        draft = v.parse().map_err(|_| CliError::BadNumber(v))?;
+                        draft = draft.min(DRAFT_DEPTH);
+                    }
                     "--kv" => {
                         let v = value("--kv value")?;
                         kv = Some(v.parse().map_err(|_| CliError::BadNumber(v))?);

@@ -15,7 +15,7 @@ pub fn run(
     ctx: usize,
     parallel: usize,
     kv: Option<usize>,
-    draft: bool,
+    draft: usize,
     head: HeadGpu,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;

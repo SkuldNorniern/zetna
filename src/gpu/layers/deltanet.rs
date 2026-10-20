@@ -1,7 +1,7 @@
 use zengpu_hal::{BufferHandle, Scalar};
 
 use super::super::GpuModelError;
-use super::super::engine::MAX_DRAFT;
+use super::super::engine::{DEEP_LANES, MAX_DRAFT};
 use super::super::plan::{Gpu, Plan, Weight, flat};
 use super::super::stage::{Shape, Stage};
 use crate::arch::DeltaNet;
@@ -20,11 +20,30 @@ pub(in crate::gpu) struct DeltaWeights {
     norm: BufferHandle,
     pub hist: BufferHandle,
     pub state: BufferHandle,
-    /// History and state after each draft row, to roll back a rejection.
+    /// History and state after each draft row, to roll back a rejection:
+    /// after the first row per sequence, then after each later draft row
+    /// per deep-draft lane.
     pub spec_hist: BufferHandle,
     pub spec_state: BufferHandle,
     pub hist_bytes: u64,
     pub state_bytes: u64,
+    seqs: u32,
+}
+
+/// Rollback slots of `seqs` sequences: one each after the first row, and
+/// one per lane and later draft row.
+fn spec_slots(seqs: usize) -> usize {
+    seqs + DEEP_LANES * (MAX_DRAFT - 1)
+}
+
+impl DeltaWeights {
+    /// Slot holding the state after draft row `step` of `seq` on `lane`.
+    pub fn spec_slot(&self, seq: usize, step: usize, lane: usize) -> u64 {
+        match step {
+            0 => seq as u64,
+            _ => (self.seqs as usize + lane * (MAX_DRAFT - 1) + step - 1) as u64,
+        }
+    }
 }
 
 impl DeltaWeights {
@@ -50,8 +69,9 @@ impl DeltaWeights {
             norm: gpu.upload_f32(g, &name("ssm_norm.weight"))?,
             hist: gpu.buffer(seqs * hist_bytes)?,
             state: gpu.buffer(seqs * state_bytes)?,
-            spec_hist: gpu.buffer(seqs * MAX_DRAFT * hist_bytes)?,
-            spec_state: gpu.buffer(seqs * MAX_DRAFT * state_bytes)?,
+            spec_hist: gpu.buffer(spec_slots(seqs) * hist_bytes)?,
+            spec_state: gpu.buffer(spec_slots(seqs) * state_bytes)?,
+            seqs: seqs as u32,
             hist_bytes: hist_bytes as u64,
             state_bytes: state_bytes as u64,
         })
@@ -93,7 +113,11 @@ impl Stage {
                 s.groups,
                 d.spec_hist,
             ],
-            vec![Scalar::U32(channels), Scalar::U32(MAX_DRAFT as u32)],
+            vec![
+                Scalar::U32(channels),
+                Scalar::U32(MAX_DRAFT as u32),
+                Scalar::U32(d.seqs),
+            ],
             [channels.div_ceil(256), groups, 1],
         );
         for (offset, scale) in [(0, 1.0 / (c.k_dim as f32).sqrt()), (kd, 1.0)] {
@@ -131,6 +155,7 @@ impl Stage {
             ],
             vec![
                 Scalar::U32(MAX_DRAFT as u32),
+                Scalar::U32(d.seqs),
                 Scalar::U32(c.k_heads as u32),
                 Scalar::U32(vh),
                 Scalar::U32(channels),

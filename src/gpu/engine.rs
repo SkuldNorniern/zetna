@@ -68,12 +68,17 @@ pub struct Engine {
     reach: Option<usize>,
     /// Host copy of the token embeddings, for MTP rows on the last device.
     embed: Option<HostEmbed>,
-    /// `(seq, step)` states to restore before the next pass.
-    restore: Vec<(usize, usize)>,
+    /// `(seq, step, lane)` states to restore before the next pass.
+    restore: Vec<(usize, usize, usize)>,
+    /// Sequence holding each deep-draft lane.
+    lanes: [Option<usize>; DEEP_LANES],
 }
 
-/// Draft rows per sequence and step the recurrent state can roll back.
-pub(super) const MAX_DRAFT: usize = 1;
+/// Draft rows per sequence and pass the recurrent state can roll back.
+pub(super) const MAX_DRAFT: usize = 3;
+/// Sequences that can draft more than one row per pass at once; the
+/// recurrent state after their later draft rows sits in one lane each.
+pub(super) const DEEP_LANES: usize = 2;
 
 struct HostEmbed {
     raw: Vec<u8>,
@@ -138,7 +143,7 @@ struct Chunk {
     shape: Shape,
     snap: Option<(usize, usize)>,
     /// Rollbacks of this chunk's sequences to apply first.
-    restore: Vec<(usize, usize)>,
+    restore: Vec<(usize, usize, usize)>,
     /// Shared pages to copy before this chunk writes them.
     copies: Vec<(u32, u32)>,
 }
@@ -355,6 +360,7 @@ impl Engine {
             recurrent,
             reach,
             restore: Vec::new(),
+            lanes: [None; DEEP_LANES],
             seqs: (0..seqs)
                 .map(|_| Seq {
                     pos: 0,
@@ -569,6 +575,7 @@ impl Engine {
     }
 
     pub fn reset(&mut self, seq: usize) -> Result<(), GpuModelError> {
+        self.free_lane(seq);
         let s = &mut self.seqs[seq];
         s.pos = 0;
         s.snaps = [None; SNAPSHOTS];
@@ -830,12 +837,15 @@ impl Engine {
         if !self.has_draft() || rows.is_empty() {
             return Ok(rows);
         }
-        let drafts = self.draft(&rows, draft)?;
+        let drafts = self.draft(&rows, usize::from(draft))?;
         Ok(rows
             .iter()
             .zip(drafts)
-            .flat_map(|(&(seq, t), d)| [Some((seq, t)), d.map(|d| (seq, d))])
-            .flatten()
+            .flat_map(|(&(seq, t), d)| {
+                [(seq, t)]
+                    .into_iter()
+                    .chain(d.into_iter().map(move |d| (seq, d)))
+            })
             .collect())
     }
 
@@ -852,7 +862,7 @@ impl Engine {
         Ok(Some((step, sub)))
     }
 
-    fn take_restore(&mut self, seqs: &[usize]) -> Vec<(usize, usize)> {
+    fn take_restore(&mut self, seqs: &[usize]) -> Vec<(usize, usize, usize)> {
         let (mine, rest) = mem::take(&mut self.restore)
             .into_iter()
             .partition(|r| seqs.contains(&r.0));
@@ -888,7 +898,9 @@ impl Engine {
             for k in 0..m {
                 meta.extend([(pos + k) as u32, s as u32]);
             }
-            groups.extend([first as u32, m as u32]);
+            let lane = self.lanes.iter().position(|&l| l == Some(s));
+            let code = lane.filter(|_| m > 2).map_or(0, |l| l as u32 + 1);
+            groups.extend([first as u32, m as u32 | code << 16]);
         }
         let len = runs.iter().map(|&(s, _, m)| self.seqs[s].pos + m).max();
         let mut ids: Vec<u32> = rows.iter().map(|&(_, t)| t).collect();
@@ -1068,8 +1080,8 @@ impl Engine {
         let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
         plan.half = st.half;
         st.copy_pages(&mut plan, &ch.copies);
-        for &(seq, step) in &ch.restore {
-            st.roll_back(&mut plan, seq, step);
+        for &(seq, step, lane) in &ch.restore {
+            st.roll_back(&mut plan, seq, step, lane);
         }
         st.plan(&mut plan, &self.spec, ch.shape);
         if let Some((seq, slot)) = ch.snap {
@@ -1096,27 +1108,52 @@ impl Engine {
         if kept >= 1 && kept < fed {
             s.pos -= fed - kept;
             last.tokens.truncate(kept);
-            self.restore.push((seq, kept - 1));
+            let lane = self.lanes.iter().position(|&l| l == Some(seq));
+            self.restore.push((seq, kept - 1, lane.unwrap_or(0)));
+        }
+    }
+
+    /// Lane `seq` keeps its later draft rows' recurrent state in: its own,
+    /// a free one, or one whose holder has no rollback pending.
+    fn take_lane(&mut self, seq: usize, drafting: &[usize]) -> Option<usize> {
+        if let Some(l) = self.lanes.iter().position(|&l| l == Some(seq)) {
+            return Some(l);
+        }
+        let l = (0..DEEP_LANES).find(|&l| match self.lanes[l] {
+            None => true,
+            Some(o) => !drafting.contains(&o) && !self.restore.iter().any(|r| r.0 == o && r.1 > 0),
+        })?;
+        self.lanes[l] = Some(seq);
+        Some(l)
+    }
+
+    fn free_lane(&mut self, seq: usize) {
+        for l in &mut self.lanes {
+            if *l == Some(seq) {
+                *l = None;
+            }
         }
     }
 
     /// Run the MTP block over each `(seq, next)`, where `next` was just
-    /// chosen from that sequence's last decode, and draft the token after
-    /// it when `head`; without it only the block's cache keeps up.
+    /// chosen from that sequence's last decode, and draft up to `depth`
+    /// tokens after it, each from the block's own output for the one
+    /// before; with `depth` 0 only the block's cache keeps up. Only
+    /// sequences holding a deep-draft lane draft more than one.
     pub fn draft(
         &mut self,
         rows: &[(usize, u32)],
-        head: bool,
-    ) -> Result<Vec<Option<u32>>, GpuModelError> {
-        let none = vec![None; rows.len()];
+        depth: usize,
+    ) -> Result<Vec<Vec<u32>>, GpuModelError> {
+        let head = depth > 0;
+        let mut out = vec![Vec::new(); rows.len()];
         if self.embed.is_none() || rows.is_empty() {
-            return Ok(none);
+            return Ok(out);
         }
-        let h = self.spec.hidden;
-        let hb = (h * 4) as u64;
+        let hb = (self.spec.hidden * 4) as u64;
         let mut tokens = Vec::new();
         let mut meta = Vec::new();
-        let mut copies = Vec::new();
+        let mut prep = Vec::new();
         let mut keep_h = Vec::new();
         let mut ends = Vec::new();
         for &(seq, next) in rows {
@@ -1127,17 +1164,17 @@ impl Engine {
             };
             let big_p = s.pos;
             for j in s.mtp_next.max(last.pos)..=big_p {
-                let row = tokens.len();
+                let row = tokens.len() as u64;
                 tokens.push(if j < big_p {
                     last.tokens[j - last.pos]
                 } else {
                     next
                 });
                 meta.extend([j as u32, seq as u32]);
-                copies.push(if j > last.pos {
-                    (None, last.row + j - 1 - last.pos, row)
+                prep.push(if j > last.pos {
+                    (false, (last.row + j - 1 - last.pos) as u64 * hb, row * hb)
                 } else {
-                    (Some(seq), 0, row)
+                    (true, seq as u64 * hb, row * hb)
                 });
             }
             if big_p > last.pos {
@@ -1145,14 +1182,78 @@ impl Engine {
             }
             ends.push(Some(tokens.len() - 1));
         }
-        let n = tokens.len();
-        if n == 0 {
-            return Ok(none);
+        if tokens.is_empty() {
+            return Ok(out);
         }
+        let next = self.mtp_step(&tokens, &meta, &prep, &keep_h, head)?;
+        for (&(seq, _), end) in rows.iter().zip(&ends) {
+            if end.is_some() {
+                let s = &mut self.seqs[seq];
+                s.mtp_next = s.pos + 1;
+            }
+        }
+        if !head {
+            return Ok(out);
+        }
+        let mut at: Vec<Option<usize>> = ends.clone();
+        for (o, e) in out.iter_mut().zip(&ends) {
+            if let Some(e) = e {
+                o.push(next[*e]);
+            }
+        }
+        let drafting: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        for step in 1..depth.min(MAX_DRAFT) {
+            let (mut tokens, mut meta, mut prep) = (Vec::new(), Vec::new(), Vec::new());
+            let mut slot = vec![None; rows.len()];
+            for (i, &(seq, _)) in rows.iter().enumerate() {
+                let (Some(from), Some(&d)) = (at[i], out[i].last()) else {
+                    continue;
+                };
+                let pos = self.seqs[seq].pos + step;
+                if out[i].len() != step
+                    || pos >= self.ctx
+                    || self.take_lane(seq, &drafting).is_none()
+                    || self.grow(seq, pos + 1).is_err()
+                {
+                    continue;
+                }
+                slot[i] = Some(tokens.len());
+                prep.push((false, from as u64 * hb, tokens.len() as u64 * hb));
+                tokens.push(d);
+                meta.extend([pos as u32, seq as u32]);
+            }
+            if tokens.is_empty() {
+                break;
+            }
+            let next = self.mtp_step(&tokens, &meta, &prep, &[], true)?;
+            for i in 0..rows.len() {
+                at[i] = slot[i];
+                if let Some(r) = slot[i] {
+                    out[i].push(next[r]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// One MTP block pass over `tokens` at `meta`, its hidden inputs copied
+    /// per `(saved, from, to)` byte offsets from each sequence's saved
+    /// hidden state or the last stage's normed rows; `keep_h` saves rows
+    /// as sequences' next saved state. Returns each row's argmax when `head`.
+    fn mtp_step(
+        &mut self,
+        tokens: &[u32],
+        meta: &[u32],
+        prep: &[(bool, u64, u64)],
+        keep_h: &[(usize, usize)],
+        head: bool,
+    ) -> Result<Vec<u32>, GpuModelError> {
+        let n = tokens.len();
+        let hb = (self.spec.hidden * 4) as u64;
         let embeds = self
             .embed
             .as_ref()
-            .map(|e| e.rows(&tokens))
+            .map(|e| e.rows(tokens))
             .transpose()?
             .unwrap_or_default();
         let len = meta.chunks(2).map(|m| m[0] + 1).max().unwrap_or(1);
@@ -1161,20 +1262,20 @@ impl Engine {
         let cfg = &self.spec;
         let st = &self.stages[self.stages.len() - 1];
         let Some(m) = &st.mtp else {
-            return Ok(none);
+            return Ok(vec![0; n]);
         };
         self.sync_table(st)?;
         st.gpu.device.write_buffer(m.e, 0, &embeds)?;
-        st.gpu.device.write_buffer(m.meta, 0, &bytes(&meta))?;
+        st.gpu.device.write_buffer(m.meta, 0, &bytes(meta))?;
         let mut plan = Plan::new(&st.k, n as u32);
         plan.half = st.half;
-        for (saved, from, to) in copies {
+        for &(saved, from, to) in prep {
             match saved {
-                Some(seq) => plan.copy_to(m.h, seq as u64 * hb, m.hin, to as u64 * hb, hb),
-                None => plan.copy_to(st.s.normed, from as u64 * hb, m.hin, to as u64 * hb, hb),
+                true => plan.copy_to(m.h, from, m.hin, to, hb),
+                false => plan.copy_to(st.s.normed, from, m.hin, to, hb),
             }
         }
-        for (seq, from) in keep_h {
+        for &(seq, from) in keep_h {
             plan.copy_to(st.s.normed, from as u64 * hb, m.h, seq as u64 * hb, hb);
         }
         st.mtp_block(
@@ -1192,21 +1293,10 @@ impl Engine {
             m.meta,
         );
         st.gpu.submit(&plan.ops)?;
-        let next = if head {
-            st.gpu.argmax_rows(st.s.best, st.s.best_at, n)?
-        } else {
-            vec![0; n]
-        };
-        for (&(seq, _), end) in rows.iter().zip(&ends) {
-            if end.is_some() {
-                let s = &mut self.seqs[seq];
-                s.mtp_next = s.pos + 1;
-            }
-        }
-        Ok(ends
-            .into_iter()
-            .map(|e| e.filter(|_| head).map(|e| next[e]))
-            .collect())
+        Ok(match head {
+            true => st.gpu.argmax_rows(st.s.best, st.s.best_at, n)?,
+            false => vec![0; n],
+        })
     }
 
     fn upload_table(&mut self) -> Result<(), GpuModelError> {

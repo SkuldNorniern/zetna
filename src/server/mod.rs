@@ -91,7 +91,7 @@ pub fn serve(
     defaults: Defaults,
     ctx: usize,
     addr: &str,
-    draft: bool,
+    draft: usize,
 ) -> Result<(), ServerError> {
     let listener = TcpListener::bind(addr).map_err(ServerError::Bind)?;
     let (tx, rx) = channel();
@@ -141,7 +141,7 @@ struct Live {
     cached: usize,
     admitted: Instant,
     decoding: Option<Instant>,
-    draft: Option<u32>,
+    drafts: Vec<u32>,
 }
 
 impl Live {
@@ -256,11 +256,11 @@ fn worker(
     tok: Arc<Tokenizer>,
     grammar: Option<Grammar>,
     ctx: usize,
-    draft: bool,
+    draft: usize,
     jobs: Receiver<Job>,
 ) {
     let mut session = Session::new(model);
-    session.speculate &= draft;
+    session.speculate &= draft > 0;
     let mut queue: VecDeque<Waiting> = VecDeque::new();
     let mut live: Vec<Live> = Vec::new();
     loop {
@@ -312,7 +312,7 @@ fn worker(
                         job: w.job,
                         admitted: Instant::now(),
                         decoding: None,
-                        draft: None,
+                        drafts: Vec::new(),
                     });
                 }
                 Err(e) => {
@@ -376,7 +376,7 @@ fn worker(
                     .flat_map(|l| {
                         [(l.seq, l.input)]
                             .into_iter()
-                            .chain(l.draft.map(|d| (l.seq, d)))
+                            .chain(l.drafts.iter().map(|&d| (l.seq, d)))
                     })
                     .collect::<Vec<_>>()
             });
@@ -390,7 +390,8 @@ fn worker(
                 let mut first = 0;
                 for mut l in mem::take(&mut halves[g]) {
                     let fed = rows[first..].iter().take_while(|r| r.0 == l.seq).count();
-                    let draft = (fed > 1).then(|| rows[first + 1].1);
+                    let drafts: Vec<u32> =
+                        rows[first + 1..first + fed].iter().map(|r| r.1).collect();
                     let at = first;
                     first += fed;
                     if l.job.cancel.load(Ordering::Relaxed) {
@@ -406,14 +407,14 @@ fn worker(
                         }
                         ok
                     };
-                    let (kept, next) = l.reply.verify(&tok, &out, at, draft, &mut emit);
+                    let (kept, next) = l.reply.verify(&tok, &out, at, &drafts, &mut emit);
                     let go = next.as_ref().ok().copied().filter(|_| arrived.is_empty());
                     picks.push(Pick {
                         seq: l.seq,
                         kept,
                         next: go,
                     });
-                    l.draft = None;
+                    l.drafts.clear();
                     match next {
                         Ok(t) => {
                             l.input = t;
@@ -441,7 +442,7 @@ fn worker(
         loop {
             let need: usize = decoding
                 .iter()
-                .map(|l| session.pages_needed(l.seq, 1 + usize::from(l.draft.is_some())))
+                .map(|l| session.pages_needed(l.seq, 1 + l.drafts.len()))
                 .sum();
             if session.evict(need, &busy) {
                 break;
@@ -462,7 +463,7 @@ fn worker(
             .flat_map(|l| {
                 [(l.seq, l.input)]
                     .into_iter()
-                    .chain(l.draft.map(|d| (l.seq, d)))
+                    .chain(l.drafts.iter().map(|&d| (l.seq, d)))
             })
             .collect();
         let want = decoding.iter().any(|l| l.reply.wants_logits());
@@ -478,7 +479,7 @@ fn worker(
         let mut first = 0;
         let mut going = Vec::with_capacity(decoding.len());
         for mut l in decoding {
-            let fed = 1 + usize::from(l.draft.is_some());
+            let fed = 1 + l.drafts.len();
             let (events, index) = (l.job.events.clone(), l.job.index);
             let cancel = Arc::clone(&l.job.cancel);
             let mut emit = |text: &str| {
@@ -488,23 +489,27 @@ fn worker(
                 }
                 ok
             };
-            let (kept, next) = l.reply.verify(&tok, &out, first, l.draft, &mut emit);
+            let (kept, next) = l.reply.verify(&tok, &out, first, &l.drafts, &mut emit);
             session.commit(l.seq, fed, kept);
             first += fed;
             match next {
                 Ok(t) => {
                     l.input = t;
-                    l.draft = None;
+                    l.drafts.clear();
                     going.push(l);
                 }
                 Err(f) => l.done(f),
             }
         }
         let rows: Vec<(usize, u32)> = going.iter().map(|l| (l.seq, l.input)).collect();
-        match session.draft(&rows, going.len() <= DRAFT_MAX) {
+        let depth = match going.len() {
+            n if n <= DRAFT_MAX => draft,
+            _ => 0,
+        };
+        match session.draft(&rows, depth) {
             Ok(drafts) => {
                 for (l, d) in going.iter_mut().zip(drafts) {
-                    l.draft = d;
+                    l.drafts = d;
                 }
                 live.extend(going);
             }

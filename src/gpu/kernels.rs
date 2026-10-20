@@ -135,13 +135,14 @@ pub(super) const ADD_RMS_NORM: ZslShader = zsl!(
 );
 
 pub(super) const CONV_SILU: ZslShader = zsl!(
-    push P { channels: u32, drafts: u32 }
+    push P { channels: u32, drafts: u32, seqs: u32 }
     @workgroup_size(256)
     kernel conv_silu(x: device buffer<f32>, w: device buffer<f32>, hist: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, groups: device buffer<u32>, spec: device mut buffer<f32>, p: P, id: global_id) {
         let c = id.x
         if c < p.channels {
             let t0 = groups[id.y * 2]
-            let n = groups[id.y * 2 + 1]
+            let n = groups[id.y * 2 + 1] & 65535
+            let lane = groups[id.y * 2 + 1] >> 16
             let slot = meta[t0 * 2 + 1]
             let hb = slot * 3 * p.channels + c
             let h0 = hist[hb]
@@ -159,8 +160,12 @@ pub(super) const CONV_SILU: ZslShader = zsl!(
                 h0 = h1
                 h1 = h2
                 h2 = v
-                if j < p.drafts && j + 1 < n {
-                    let kb = (slot * p.drafts + j) * 3 * p.channels + c
+                if j + 1 < n && (j == 0 || (j < p.drafts && lane > 0)) {
+                    let at = slot
+                    if j > 0 {
+                        at = p.seqs + (lane - 1) * (p.drafts - 1) + j - 1
+                    }
+                    let kb = at * 3 * p.channels + c
                     spec[kb] = h0
                     spec[kb + p.channels] = h1
                     spec[kb + 2 * p.channels] = h2

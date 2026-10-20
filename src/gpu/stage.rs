@@ -347,10 +347,11 @@ impl Stage {
             .sum()
     }
 
-    /// Put back `seq`'s recurrent state as it was after draft step `step`.
-    pub fn roll_back(&self, p: &mut Plan<'_>, seq: usize, step: usize) {
+    /// Put back `seq`'s recurrent state as it was after draft row `step`,
+    /// saved on deep-draft `lane` past the first row.
+    pub fn roll_back(&self, p: &mut Plan<'_>, seq: usize, step: usize, lane: usize) {
         for n in self.layers.iter().filter_map(Layer::delta) {
-            let at = (seq * super::engine::MAX_DRAFT + step) as u64;
+            let at = n.spec_slot(seq, step, lane);
             p.copy_to(
                 n.spec_hist,
                 at * n.hist_bytes,

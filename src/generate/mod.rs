@@ -10,6 +10,9 @@ use crate::tokenizer::{TokenKind, Tokenizer};
 
 pub type Model = Engine;
 
+/// Tokens a lone sequence drafts ahead per pass.
+pub const DRAFT_DEPTH: usize = 3;
+
 fn argmax(logits: &[f32]) -> u32 {
     (0..logits.len())
         .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
@@ -159,6 +162,8 @@ pub struct Reply {
     pub reasoning: usize,
     /// Drafts verified and drafts accepted.
     pub drafts: (usize, usize),
+    /// Drafts offered and accepted in the last pass.
+    pub last: (usize, usize),
 }
 
 impl Reply {
@@ -180,6 +185,7 @@ impl Reply {
             count: 0,
             reasoning: 0,
             drafts: (0, 0),
+            last: (0, 0),
         }
     }
 
@@ -380,14 +386,15 @@ impl Reply {
     }
 
     /// Pick from `out` rows `first..` that this reply fed, its next token
-    /// and then `draft`; returns how many fed rows to keep, and the next
-    /// token to feed or why the reply ended.
+    /// and then `drafts`, for as long as each draft matches the pick before
+    /// it; returns how many fed rows to keep, and the next token to feed or
+    /// why the reply ended.
     pub fn verify(
         &mut self,
         tok: &Tokenizer,
         out: &Decoded,
         first: usize,
-        draft: Option<u32>,
+        drafts: &[u32],
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> (usize, Result<u32, Finish>) {
         let vocab = out.logits.as_ref().map_or(0, |v| v.len() / out.next.len());
@@ -396,25 +403,25 @@ impl Reply {
                 .as_ref()
                 .map(|v| &v[(first + k) * vocab..(first + k + 1) * vocab])
         };
-        let Some(t1) = self.choose(out.next[first], row(0)) else {
-            return (1, Err(Finish::Stop));
-        };
-        if let Some(f) = self.accept(tok, t1, emit) {
-            return (1, Err(f));
-        }
-        if draft.is_some() {
+        let mut k = 0;
+        self.last = (drafts.len(), 0);
+        loop {
+            let Some(t) = self.choose(out.next[first + k], row(k)) else {
+                return (k + 1, Err(Finish::Stop));
+            };
+            if let Some(f) = self.accept(tok, t, emit) {
+                return (k + 1, Err(f));
+            }
+            let Some(&d) = drafts.get(k) else {
+                return (k + 1, Ok(t));
+            };
             self.drafts.0 += 1;
-        }
-        if draft != Some(t1) {
-            return (1, Ok(t1));
-        }
-        self.drafts.1 += 1;
-        let Some(t2) = self.choose(out.next[first + 1], row(1)) else {
-            return (2, Err(Finish::Stop));
-        };
-        match self.accept(tok, t2, emit) {
-            Some(f) => (2, Err(f)),
-            None => (2, Ok(t2)),
+            if d != t {
+                return (k + 1, Ok(t));
+            }
+            self.drafts.1 += 1;
+            self.last.1 += 1;
+            k += 1;
         }
     }
 
@@ -662,17 +669,17 @@ impl Session {
         self.model.commit(seq, kept);
     }
 
-    /// Drafts for each `(seq, next)` when `head`, or none when not
+    /// Up to `depth` drafts for each `(seq, next)`, or none when not
     /// speculating; the draft head's cache keeps up either way.
     pub fn draft(
         &mut self,
         rows: &[(usize, u32)],
-        head: bool,
-    ) -> Result<Vec<Option<u32>>, GpuModelError> {
+        depth: usize,
+    ) -> Result<Vec<Vec<u32>>, GpuModelError> {
         if !self.speculate {
-            return Ok(vec![None; rows.len()]);
+            return Ok(vec![Vec::new(); rows.len()]);
         }
-        let r = self.model.draft(rows, head);
+        let r = self.model.draft(rows, depth);
         if r.is_err() {
             for &(seq, _) in rows {
                 self.forget(seq);
@@ -720,21 +727,21 @@ impl Session {
         self.prefill(seq, usize::MAX)?;
         let mut reply = Reply::new(tok, p.clone(), constraint);
         let mut input = prompt[prompt.len() - 1];
-        let mut draft = None;
+        let mut drafts = Vec::new();
         let finish = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Finish::Cancelled;
             }
             let mut rows = vec![(seq, input)];
-            rows.extend(draft.map(|d| (seq, d)));
+            rows.extend(drafts.iter().map(|&d| (seq, d)));
             let out = self.step(&rows, None, reply.wants_logits())?;
-            let (kept, next) = reply.verify(tok, &out, 0, draft, &mut emit);
+            let (kept, next) = reply.verify(tok, &out, 0, &drafts, &mut emit);
             self.commit(seq, rows.len(), kept);
             match next {
                 Ok(t) => input = t,
                 Err(f) => break f,
             }
-            draft = self.draft(&[(seq, input)], true)?[0];
+            drafts = self.draft(&[(seq, input)], DRAFT_DEPTH)?.remove(0);
         };
         reply.flush(finish, &mut emit);
         Ok(Outcome {
@@ -859,8 +866,8 @@ mod tests {
             None,
             false,
             |g, rows, out| {
-                let draft = rows.get(1).map(|r| r.1);
-                let (kept, next) = replies[g].verify(&tok, &out, 0, draft, &mut |_| true);
+                let drafts: Vec<u32> = rows[1..].iter().map(|r| r.1).collect();
+                let (kept, next) = replies[g].verify(&tok, &out, 0, &drafts, &mut |_| true);
                 vec![Pick {
                     seq: g,
                     kept,
