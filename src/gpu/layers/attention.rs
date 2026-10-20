@@ -144,7 +144,6 @@ impl Stage {
                     Scalar::U32(kvd),
                     Scalar::U32(maxp),
                     Scalar::U32(ring),
-                    Scalar::U32(32),
                 ],
                 flat(n * kvd / 32),
             ),
@@ -302,5 +301,122 @@ pub(in crate::gpu) fn attention(
             scalars,
             [a.heads, n, 1],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zengpu_hal::Scalar;
+
+    use super::super::super::plan::{Gpu, Kernels, Plan, flat};
+    use super::super::super::test_setup;
+    use super::{AttnShape, attention};
+
+    #[test]
+    fn kv8_attention_matches_cpu() {
+        let Some((_path, devices, _gpu)) =
+            test_setup("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
+        else {
+            return;
+        };
+        let mut gpu = Gpu::new(devices[0].clone());
+        let k = Kernels::new(&mut gpu).unwrap();
+        let (d, group, n) = (128usize, 2usize, 80usize);
+        let wave = |i: usize, f: f32| ((i as f32 * f).sin() * 1.7).fract();
+        let keys: Vec<f32> = (0..n * d)
+            .map(|i| wave(i, 0.37) * if i % d == 5 { 20.0 } else { 2.0 })
+            .collect();
+        let values: Vec<f32> = (0..n * d).map(|i| wave(i, 0.73)).collect();
+        let q: Vec<f32> = (0..n * group * d).map(|i| wave(i, 1.31)).collect();
+        let scale = 1.0 / (d as f32).sqrt();
+        let want = |row: usize, h: usize| -> Vec<f32> {
+            let qh = &q[(row * group + h) * d..][..d];
+            let s: Vec<f32> = (0..=row)
+                .map(|t| {
+                    qh.iter()
+                        .zip(&keys[t * d..][..d])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        * scale
+                })
+                .collect();
+            let m = s.iter().copied().fold(f32::MIN, f32::max);
+            let p: Vec<f32> = s.iter().map(|x| (x - m).exp()).collect();
+            let l: f32 = p.iter().sum();
+            (0..d)
+                .map(|i| (0..=row).map(|t| p[t] * values[t * d + i]).sum::<f32>() / l)
+                .collect()
+        };
+        let upload = |gpu: &mut Gpu, words: Vec<[u8; 4]>| {
+            let b = gpu.buffer(words.len() * 4).unwrap();
+            gpu.device.write_buffer(b, 0, &words.concat()).unwrap();
+            b
+        };
+        let f32s = |v: &[f32]| v.iter().map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let u32s = |v: &[u32]| v.iter().map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let (kb, vb, qb) = (
+            upload(&mut gpu, f32s(&keys)),
+            upload(&mut gpu, f32s(&values)),
+            upload(&mut gpu, f32s(&q)),
+        );
+        let meta: Vec<u32> = (0..n as u32).flat_map(|p| [p, 0]).collect();
+        let (mb, tb) = (
+            upload(&mut gpu, u32s(&meta)),
+            upload(&mut gpu, u32s(&[1, 0])),
+        );
+        let last = upload(&mut gpu, u32s(&[n as u32 - 1, 0]));
+        let last_q = upload(&mut gpu, f32s(&q[(n - 1) * group * d..]));
+        let kc = gpu.buffer(2 * 64 * d * 2).unwrap();
+        let vc = gpu.buffer(2 * 64 * d * 2).unwrap();
+        let out = gpu.buffer(n * group * d * 4).unwrap();
+        let part = gpu.buffer(group * 64 * (d + 2) * 4).unwrap();
+        let shape = AttnShape {
+            decode: 0,
+            prefill: Some((0, 0)),
+            maxp: 2,
+            heads: group as u32,
+            kv_heads: 1,
+            d: d as u32,
+            group: group as u32,
+            kv_stride: d as u32,
+            scale,
+            len: n as u32,
+            window: 0,
+            ring: 0,
+            q8: true,
+        };
+        let mut p = Plan::new(&k, n as u32);
+        let groups = (n * d / 32) as u32;
+        let args = vec![
+            Scalar::U32(groups),
+            Scalar::U32(d as u32),
+            Scalar::U32(2),
+            Scalar::U32(0),
+        ];
+        p.launch(k.store_kv8, &[kb, vb, kc, vc, mb, tb], args, flat(groups));
+        attention(&mut p, qb, kc, vc, out, part, mb, tb, shape);
+        gpu.submit(&p.ops).unwrap();
+        let prefill = gpu.read_f32(out, n * group * d).unwrap();
+        let mut p = Plan::new(&k, 1);
+        let decode_shape = AttnShape {
+            decode: 1,
+            prefill: None,
+            ..shape
+        };
+        attention(&mut p, last_q, kc, vc, out, part, last, tb, decode_shape);
+        gpu.submit(&p.ops).unwrap();
+        let decode = gpu.read_f32(out, group * d).unwrap();
+        let mut worst = 0f32;
+        for row in [0, 63, 64, n - 1] {
+            for h in 0..group {
+                for (i, w) in want(row, h).into_iter().enumerate() {
+                    worst = worst.max((prefill[(row * group + h) * d + i] - w).abs());
+                    if row == n - 1 {
+                        worst = worst.max((decode[h * d + i] - w).abs());
+                    }
+                }
+            }
+        }
+        assert!(worst < 0.02, "kv8 attention off by {worst}");
     }
 }

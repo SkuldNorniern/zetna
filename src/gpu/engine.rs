@@ -44,7 +44,7 @@ pub const CHUNK: usize = 512;
 pub const PAGE: usize = 64;
 
 /// Element format of the full-attention KV cache: f16, or int8 values with
-/// one f16 scale per kv head of each token.
+/// one f16 scale per 32, keys first rotated by a 32-point Hadamard transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvFormat {
     F16,

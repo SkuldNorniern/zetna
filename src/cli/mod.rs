@@ -33,7 +33,7 @@ const USAGE: &str = "usage:
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
           [--kv N]                      kv cache tokens shared by all sequences, default all free vram
-          [--kv-bits 16|8]              kv cache element format: 8 is int8 with f16 scales per head, about 2x tokens
+          [--kv-bits 16|8]              kv cache element format: 8 is int8 with f16 scales per 32 values, about 1.9x tokens
           [--draft N]                   tokens the mtp head drafts per pass for one or two
                                         replies, 0 to 3, default 3
           [--no-draft]                  same as --draft 0

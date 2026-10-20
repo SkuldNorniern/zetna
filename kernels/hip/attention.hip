@@ -94,6 +94,32 @@ extern "C" __global__ __launch_bounds__(128) void attention_combine(
     }
 }
 
+/// Orthonormal 32-point Walsh-Hadamard transform of the 32-value groups of a
+/// wave whose lanes hold `V` consecutive values each. kv8 keys are stored
+/// rotated by it, which spreads outlier channels over their group; queries
+/// get the same rotation so their dot products are unchanged.
+template <int V>
+__device__ __forceinline__ void had32_lanes(float* x, unsigned int lane) {
+#pragma unroll
+    for (int h = 1; h < V && h < 32; h <<= 1)
+#pragma unroll
+        for (int i = 0; i < V; ++i)
+            if (!(i & h)) {
+                float a = x[i], b = x[i + h];
+                x[i] = a + b;
+                x[i + h] = a - b;
+            }
+#pragma unroll
+    for (int m = 1; m * V < 32; m <<= 1)
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            float o = SHFL_XOR(x[i], m, 32);
+            x[i] = (lane & m) ? o - x[i] : x[i] + o;
+        }
+#pragma unroll
+    for (int i = 0; i < V; ++i) x[i] *= 0.17677669529663687f;
+}
+
 /// kv8 rows hold `kvd` int8 values followed by one f16 scale per 32 values.
 /// Reads `V` values at `at` of the row at byte `base`, dequantized with the
 /// scale of their 32-value group.
@@ -147,6 +173,7 @@ __device__ void attention_decode(
             acc[g][i] = 0.f;
             qv[g][i] = g < (int)count ? q[(size_t)(h0 + g) * D + lane * V + i] * scale : 0.f;
         }
+        if constexpr (Q8) had32_lanes<V>(qv[g], lane);
     }
     for (unsigned int t = begin + wave; t < end; t += 4) {
         float k[V], v[V];
@@ -259,16 +286,40 @@ __device__ void attention_wmma(
     h8 qa[F];
     {
         unsigned int r = qrow0 + (lane & 15);
+        float qf[F][8];
         for (int f = 0; f < F; ++f) {
             const float4* src = (const float4*)(q + ((size_t)r * heads + h) * D + d0 + f * 16 + (lane >> 4) * 8);
-            h8 v = {};
+            float4 a = {}, b = {};
             if (r < n) {
-                float4 a = src[0], b = src[1];
-                v = h8{(f16)(a.x * scale), (f16)(a.y * scale), (f16)(a.z * scale), (f16)(a.w * scale),
-                       (f16)(b.x * scale), (f16)(b.y * scale), (f16)(b.z * scale), (f16)(b.w * scale)};
+                a = src[0];
+                b = src[1];
             }
-            qa[f] = v;
+            float t[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            for (int i = 0; i < 8; ++i) qf[f][i] = t[i] * scale;
         }
+        if constexpr (Q8) {
+            for (int f = 0; f < F; ++f) {
+                for (int h2 = 1; h2 < 8; h2 <<= 1)
+                    for (int i = 0; i < 8; ++i)
+                        if (!(i & h2)) {
+                            float a = qf[f][i], b = qf[f][i + h2];
+                            qf[f][i] = a + b;
+                            qf[f][i + h2] = a - b;
+                        }
+                for (int i = 0; i < 8; ++i) {
+                    float o = SHFL_XOR(qf[f][i], 16, 32);
+                    qf[f][i] = (lane & 16) ? o - qf[f][i] : qf[f][i] + o;
+                }
+            }
+            for (int f = 0; f < F; f += 2)
+                for (int i = 0; i < 8; ++i) {
+                    float a = qf[f][i], b = qf[f + 1][i];
+                    qf[f][i] = (a + b) * 0.17677669529663687f;
+                    qf[f + 1][i] = (a - b) * 0.17677669529663687f;
+                }
+        }
+        for (int f = 0; f < F; ++f)
+            for (int i = 0; i < 8; ++i) qa[f][i] = (f16)qf[f][i];
     }
     f8 o[F];
     for (int f = 0; f < F; ++f) o[f] = f8{};
@@ -396,27 +447,29 @@ PREFILL(attention_wmma8_256, 256, 2, 32, true)
 PREFILL(attention_wmma8_512, 512, 4, 16, true)
 #endif
 
-/// One thread per (token, 32-value group): int8 quantization with one f16
-/// scale per group, written to the kv8 row layout of `attention_decode`.
-__device__ void quant8(const float* src, signed char* dst, f16* scale, unsigned int d) {
+/// int8 quantization of 32 values with one f16 scale.
+__device__ void quant8(const float* x, signed char* dst, f16* scale) {
     float amax = 0.f;
-    for (unsigned int i = 0; i < d; ++i) amax = fmaxf(amax, fabsf(src[i]));
+    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(x[i]));
     f16 s = (f16)(fmaxf(amax, 1e-3f) / 127.f);
     float sf = (float)s;
-    for (unsigned int i = 0; i < d; ++i) {
-        float q = rintf(src[i] / sf);
+    for (int i = 0; i < 32; ++i) {
+        float q = rintf(x[i] / sf);
         dst[i] = (signed char)fminf(fmaxf(q, -127.f), 127.f);
     }
     *scale = s;
 }
 
+/// One thread per (token, 32-value group), written to the kv8 row layout of
+/// `attention_decode`: keys rotated by `had32_lanes`, values as they are.
+
 extern "C" __global__ __launch_bounds__(256) void store_kv8(
     const float* k, const float* v, f16* kc, f16* vc, const unsigned int* meta,
     const unsigned int* table, unsigned int count, unsigned int kvd, unsigned int maxp,
-    unsigned int ring, unsigned int d) {
+    unsigned int ring) {
     unsigned int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= count) return;
-    unsigned int groups = kvd / d, row = i / groups, hd = i % groups;
+    unsigned int groups = kvd / 32, row = i / groups, hd = i % groups;
     unsigned int pos = meta[row * 2];
     if (ring) pos %= ring;
     size_t page = table[meta[row * 2 + 1] * maxp + pos / KV_PAGE];
@@ -424,6 +477,10 @@ extern "C" __global__ __launch_bounds__(256) void store_kv8(
     size_t base = (page * KV_PAGE + pos % KV_PAGE) * rb;
     signed char* kb = (signed char*)kc + base;
     signed char* vb = (signed char*)vc + base;
-    quant8(k + (size_t)row * kvd + hd * d, kb + hd * d, (f16*)(kb + kvd + 2 * hd), d);
-    quant8(v + (size_t)row * kvd + hd * d, vb + hd * d, (f16*)(vb + kvd + 2 * hd), d);
+    float x[32];
+    const float* src = k + (size_t)row * kvd + hd * 32;
+    for (int j = 0; j < 32; ++j) x[j] = src[j];
+    had32_lanes<32>(x, 0);
+    quant8(x, kb + hd * 32, (f16*)(kb + kvd + 2 * hd));
+    quant8(v + (size_t)row * kvd + hd * 32, vb + hd * 32, (f16*)(vb + kvd + 2 * hd));
 }
