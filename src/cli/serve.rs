@@ -3,6 +3,7 @@ use std::time::Instant;
 use zetna::chat::ChatTemplate;
 use zetna::generate::Model;
 use zetna::gguf::{GgufFile, Value};
+use zetna::gpu::Split;
 use zetna::server::{Defaults, serve};
 use zetna::tokenizer::Tokenizer;
 
@@ -15,13 +16,14 @@ pub fn run(
     parallel: usize,
     kv: Option<usize>,
     draft: bool,
+    split: Split,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let template = ChatTemplate::from_gguf(&g).map_err(CliError::Chat)?;
     let devices = super::gpus::open()?;
     let t = Instant::now();
-    let model = Model::load(&devices, &g, ctx, parallel, kv).map_err(|e| {
+    let model = Model::load(&devices, &g, ctx, parallel, kv, split).map_err(|e| {
         eprintln!(
             "zetna: {parallel} x {ctx} token sequences did not load, lower --ctx or --parallel"
         );

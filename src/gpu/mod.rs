@@ -19,7 +19,7 @@ use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
-pub use engine::{CHUNK, Decoded, Engine, Fill, PAGE, Pick};
+pub use engine::{CHUNK, Decoded, Engine, Fill, PAGE, Pick, Split};
 pub use plan::{MAX_BATCH, MAX_ROWS};
 
 #[derive(Debug)]
@@ -139,7 +139,7 @@ mod tests {
         };
         let device = devices[0].clone();
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = Engine::load(&[device], &g, 1024, 1, None).unwrap();
+        let mut gpu = Engine::load(&[device], &g, 1024, 1, None, Split::Weights).unwrap();
         let mut cpu = CpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3-0.6b.txt")).unwrap();
@@ -290,7 +290,7 @@ mod tests {
             4728, 496, 18544, 531, 1932, 532, 11299, 667, 26943, 236811, 568, 67478, 236772, 46603,
             93275, 36353, 236768, 5734, 236764, 61872, 28436, 532, 18441, 1938,
         ];
-        let mut m = Engine::load(&devices, &g, 4096, 1, None).unwrap();
+        let mut m = Engine::load(&devices, &g, 4096, 1, None, Split::Weights).unwrap();
         let (last, head) = ids.split_last().unwrap();
         m.prefill(0, head).unwrap();
         let mut next = *last;
@@ -311,7 +311,7 @@ mod tests {
         };
         let device = devices[0].clone();
         let g = GgufFile::open(&path).unwrap();
-        let mut gpu = Engine::load(&[device], &g, 1024, 1, None).unwrap();
+        let mut gpu = Engine::load(&[device], &g, 1024, 1, None, Split::Weights).unwrap();
         let mut cpu = HybridCpuModel::load(&g).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();

@@ -4,17 +4,18 @@ use std::time::Instant;
 
 use zetna::generate::Model;
 use zetna::gguf::GgufFile;
+use zetna::gpu::Split;
 use zetna::tokenizer::Tokenizer;
 
 use super::CliError;
 
-pub fn run(path: &str, prompt: &str, max_tokens: usize) -> Result<(), CliError> {
+pub fn run(path: &str, prompt: &str, max_tokens: usize, split: Split) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let ids = tok.encode(prompt, true);
     let ctx = (ids.len() + max_tokens).next_power_of_two().max(256);
     let devices = super::gpus::open()?;
-    let mut model = Model::load(&devices, &g, ctx, 1, None).map_err(CliError::Model)?;
+    let mut model = Model::load(&devices, &g, ctx, 1, None, split).map_err(CliError::Model)?;
 
     let start = Instant::now();
     let Some((last, head)) = ids.split_last() else {

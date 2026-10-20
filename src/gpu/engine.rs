@@ -12,6 +12,25 @@ use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::dequantize;
 
+/// What the layer split across devices balances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Split {
+    /// Block weight bytes only.
+    #[default]
+    Weights,
+    /// Also the output head and MTP block, which sit on the last device.
+    WeightsHead,
+}
+
+impl Split {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Split::Weights => "weights",
+            Split::WeightsHead => "weights+head",
+        }
+    }
+}
+
 pub const CHUNK: usize = 512;
 /// Tokens per KV cache page.
 pub const PAGE: usize = 64;
@@ -143,28 +162,43 @@ pub struct Fill<'a> {
     pub budget: usize,
 }
 
-/// First block of each stage, splitting block weight bytes evenly.
-fn split_points(g: &GgufFile, blocks: usize, stages: usize) -> Vec<usize> {
-    let bytes: Vec<u64> = (0..blocks)
-        .map(|i| {
-            let prefix = format!("blk.{i}.");
-            g.tensors
-                .iter()
-                .filter(|t| t.name.starts_with(&prefix))
-                .map(|t| t.size)
-                .sum()
-        })
-        .collect();
-    let total: u64 = bytes.iter().sum();
+/// Bytes of the tensors whose names start with `prefix`.
+fn tensor_bytes(g: &GgufFile, prefix: &str) -> u64 {
+    g.tensors
+        .iter()
+        .filter(|t| t.name.starts_with(prefix))
+        .map(|t| t.size)
+        .sum()
+}
+
+/// First block of each stage, splitting block bytes plus each stage's
+/// `extra` bytes evenly. A stage always keeps at least one block, even when
+/// its extra bytes exceed its share.
+fn split_points(bytes: &[u64], extra: &[u64]) -> Vec<usize> {
+    let stages = extra.len();
+    let total: u64 = bytes.iter().sum::<u64>() + extra.iter().sum::<u64>();
     let mut starts = vec![0];
-    let mut acc = 0;
+    let mut acc = extra[0];
     for (i, b) in bytes.iter().enumerate() {
-        if starts.len() < stages && acc >= total * starts.len() as u64 / stages as u64 {
+        let last = starts[starts.len() - 1];
+        if starts.len() < stages && i > last && acc >= total * starts.len() as u64 / stages as u64 {
             starts.push(i);
+            acc += extra[starts.len() - 1];
         }
         acc += b;
     }
     starts
+}
+
+/// Bytes each stage streams per pass, with `tail` bytes on the last one.
+fn stage_loads(bytes: &[u64], starts: &[usize], tail: u64) -> Vec<u64> {
+    (0..starts.len())
+        .map(|s| {
+            let to = starts.get(s + 1).copied().unwrap_or(bytes.len());
+            let own: u64 = bytes[starts[s]..to].iter().sum();
+            own + if s + 1 == starts.len() { tail } else { 0 }
+        })
+        .collect()
 }
 
 fn bytes(words: &[u32]) -> Vec<u8> {
@@ -180,12 +214,29 @@ impl Engine {
         ctx: usize,
         seqs: usize,
         kv: Option<usize>,
+        split: Split,
     ) -> Result<Self, GpuModelError> {
         let c = ArchSpec::from_gguf(g)?;
         let seqs = seqs.clamp(1, MAX_BATCH);
         let maxp = ctx.div_ceil(PAGE);
         let blocks = c.layers.len();
-        let starts = split_points(g, blocks, devices.len().max(1));
+        let layer_bytes: Vec<u64> = (0..blocks)
+            .map(|i| tensor_bytes(g, &format!("blk.{i}.")))
+            .collect();
+        let head_bytes = g
+            .tensor("output.weight")
+            .or(g.tensor("token_embd.weight"))
+            .map_or(0, |t| t.size);
+        let tail_bytes = head_bytes + tensor_bytes(g, &format!("blk.{blocks}."));
+        let count = devices.len().max(1);
+        let mut extra = vec![0u64; count];
+        if split == Split::WeightsHead {
+            extra[count - 1] = tail_bytes;
+        }
+        let starts = split_points(&layer_bytes, &extra);
+        let loads = stage_loads(&layer_bytes, &starts, tail_bytes);
+        let mib: Vec<u64> = loads.iter().map(|b| b >> 20).collect();
+        eprintln!("zetna: split {}, stage MiB {mib:?}", split.as_str());
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
             let end = starts.get(si + 1).copied().unwrap_or(blocks);
