@@ -29,6 +29,7 @@ const USAGE: &str = "usage:
           [--tokens N]          tokens to generate (default 128)
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or split, default auto
           [--kv-format F]       kv cache format: f16 (default), k8v8, k8v4
+          [--device N[,M...]]   gpus by zetna device index, in stage order, default all
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
@@ -38,7 +39,9 @@ const USAGE: &str = "usage:
                                         replies, 0 to 3, default 3
           [--no-draft]                  same as --draft 0
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or its
-                                        vocabulary split across both, default auto (1)";
+                                        vocabulary split across both, default auto (1)
+          [--device N[,M...]]           gpus by zetna device index, in stage order, e.g. 1
+                                        or 0,1, default all";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -52,6 +55,8 @@ pub enum CliError {
     Gpu(zengpu_hal::GpuError),
     #[cfg(feature = "gpu")]
     NoDevice,
+    #[cfg(feature = "gpu")]
+    Device(String),
     #[cfg(feature = "gpu")]
     BadNumber(String),
     #[cfg(feature = "gpu")]
@@ -78,6 +83,8 @@ impl fmt::Display for CliError {
             CliError::Gpu(e) => write!(f, "gpu: {e}"),
             #[cfg(feature = "gpu")]
             CliError::NoDevice => write!(f, "no gpu found"),
+            #[cfg(feature = "gpu")]
+            CliError::Device(e) => write!(f, "--device: {e}"),
             #[cfg(feature = "gpu")]
             CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
             #[cfg(feature = "gpu")]
@@ -153,9 +160,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut tokens = 128;
             let mut head = HeadGpu::Auto;
             let mut format = KvFormat::F16;
+            let mut pick = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 match arg.as_str() {
+                    "--device" => {
+                        let v = it
+                            .next()
+                            .ok_or(CliError::MissingArgument("--device value"))?;
+                        pick = Some(gpus::parse(v)?);
+                    }
                     "--tokens" => {
                         let n = it
                             .next()
@@ -183,7 +197,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let [path, prompt] = positional[..] else {
                 return Err(CliError::MissingArgument("GGUF file path and prompt"));
             };
-            run::run(path, prompt, tokens, head, format)
+            run::run(path, prompt, tokens, head, format, pick.as_deref())
         }
         #[cfg(feature = "gpu")]
         "serve" => {
@@ -194,6 +208,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut draft = DRAFT_DEPTH;
             let mut head = HeadGpu::Auto;
             let mut path = None;
+            let mut pick = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 let mut value =
@@ -227,6 +242,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         parallel = v.parse().map_err(|_| CliError::BadNumber(v))?;
                     }
                     "--kv-format" => format = kv_format(&value("--kv-format value")?)?,
+                    "--device" => pick = Some(gpus::parse(&value("--device value")?)?),
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -243,6 +259,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 draft,
                 head,
                 format,
+                pick.as_deref(),
             )
         }
         "help" | "--help" | "-h" => {

@@ -15,12 +15,13 @@ pub fn run(
     max_tokens: usize,
     head: HeadGpu,
     format: KvFormat,
+    pick: Option<&[usize]>,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let ids = tok.encode(prompt, true);
     let ctx = (ids.len() + max_tokens).next_power_of_two().max(256);
-    let devices = super::gpus::open()?;
+    let devices = super::gpus::open(pick)?;
     let mut model =
         Model::load_format(&devices, &g, ctx, 1, None, head, format).map_err(CliError::Model)?;
 

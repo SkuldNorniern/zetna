@@ -19,11 +19,12 @@ pub fn run(
     draft: usize,
     head: HeadGpu,
     format: KvFormat,
+    pick: Option<&[usize]>,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let template = ChatTemplate::from_gguf(&g).map_err(CliError::Chat)?;
-    let devices = super::gpus::open()?;
+    let devices = super::gpus::open(pick)?;
     let t = Instant::now();
     let model = Model::load_format(&devices, &g, ctx, parallel, kv, head, format).map_err(|e| {
         eprintln!(

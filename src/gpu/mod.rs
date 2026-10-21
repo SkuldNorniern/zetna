@@ -73,32 +73,94 @@ impl From<GpuError> for GpuModelError {
     }
 }
 
+/// Why [`open_devices_picked`] opened nothing.
+#[derive(Debug)]
+pub enum OpenError {
+    Gpu(GpuError),
+    /// A picked index past the `count` devices of the backend.
+    NoSuchDevice { index: usize, count: usize },
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::Gpu(e) => write!(f, "gpu: {e}"),
+            OpenError::NoSuchDevice { index, count: 0 } => {
+                write!(f, "no gpu {index}, no gpu found")
+            }
+            OpenError::NoSuchDevice { index, count } => write!(
+                f,
+                "no gpu {index}, valid indices are 0 to {} (see zetna device)",
+                count - 1
+            ),
+        }
+    }
+}
+
+impl error::Error for OpenError {}
+
+impl From<GpuError> for OpenError {
+    fn from(e: GpuError) -> Self {
+        OpenError::Gpu(e)
+    }
+}
+
+/// Opens the adapters at `pick`, in that order, or every adapter when
+/// `pick` is `None`; adapters left out are never opened.
 #[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(dead_code))]
-fn open_all(inst: &dyn GpuInstance) -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
-    inst.enumerate_adapters()
+fn open_picked(
+    inst: &dyn GpuInstance,
+    pick: Option<&[usize]>,
+) -> Result<Vec<Arc<dyn GpuDevice>>, OpenError> {
+    let mut adapters: Vec<_> = inst.enumerate_adapters().into_iter().map(Some).collect();
+    let order: Vec<usize> = match pick {
+        Some(p) => p.to_vec(),
+        None => (0..adapters.len()).collect(),
+    };
+    let count = adapters.len();
+    if let Some(&index) = order.iter().find(|&&i| i >= count) {
+        return Err(OpenError::NoSuchDevice { index, count });
+    }
+    order
         .into_iter()
-        .map(|a| a.open(DeviceRequest::default()).map(Arc::from))
+        .filter_map(|i| adapters[i].take())
+        .map(|a| Ok(Arc::from(a.open(DeviceRequest::default())?)))
         .collect()
 }
 
 /// Every device of the first built backend that has any, HIP then CUDA;
 /// empty when none is usable.
 pub fn open_devices() -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
+    match open_devices_picked(None) {
+        Ok(devices) => Ok(devices),
+        Err(OpenError::Gpu(e)) => Err(e),
+        Err(OpenError::NoSuchDevice { .. }) => Ok(Vec::new()),
+    }
+}
+
+/// The devices at the indices `zetna device` lists, in `pick` order, of
+/// the first built backend that has any, HIP then CUDA; every device when
+/// `pick` is `None`, empty when none is usable.
+pub fn open_devices_picked(
+    pick: Option<&[usize]>,
+) -> Result<Vec<Arc<dyn GpuDevice>>, OpenError> {
     #[cfg(feature = "hip")]
-    if let Ok(inst) = zengpu_hip::HipInstance::new() {
-        let devices = open_all(&inst)?;
-        if !devices.is_empty() {
-            return Ok(devices);
-        }
+    if let Ok(inst) = zengpu_hip::HipInstance::new()
+        && !inst.device_infos().is_empty()
+    {
+        return open_picked(&inst, pick);
     }
     #[cfg(feature = "cuda")]
     {
-        let devices = open_all(&zengpu_cuda::CudaInstance::new())?;
-        if !devices.is_empty() {
-            return Ok(devices);
+        let inst = zengpu_cuda::CudaInstance::new();
+        if !inst.enumerate_adapters().is_empty() {
+            return open_picked(&inst, pick);
         }
     }
-    Ok(Vec::new())
+    match pick.and_then(|p| p.first()) {
+        Some(&index) => Err(OpenError::NoSuchDevice { index, count: 0 }),
+        None => Ok(Vec::new()),
+    }
 }
 
 #[cfg(test)]
