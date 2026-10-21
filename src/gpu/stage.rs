@@ -144,7 +144,7 @@ impl Stage {
             .attention()
             .find(|a| format != KvFormat::F16 && k.prefill(a.head_dim as u32, format).is_none())
         {
-            return Err(GpuModelError::KvPrefill(format.bits().1, a.head_dim));
+            return Err(GpuModelError::KvPrefill(format, a.head_dim));
         }
         let mk = MixerKernels::new(&mut gpu, &k)?;
         let factors = if c.attention().any(|a| a.rope_factors) {

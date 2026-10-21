@@ -28,12 +28,12 @@ const USAGE: &str = "usage:
   zetna run <file.gguf> <prompt> greedy generate on gpu
           [--tokens N]          tokens to generate (default 128)
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or split, default auto
-          [--kv-bits 16|8|4]    kv cache element format (default 16)
+          [--kv-format F]       kv cache format: f16 (default), k8v8, k8v4
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
           [--kv N]                      kv cache tokens shared by all sequences, default all free vram
-          [--kv-bits 16|8|4]            kv cache element format: 8 is int8 with f16 scales per 32 values, about 1.9x tokens; 4 keeps int8 keys and stores int4 values, about 2.5x tokens
+          [--kv-format F]               kv cache format: f16 (default); k8v8 is int8 keys and values with f16 scales per 32, about 1.9x tokens; k8v4 is int8 keys and int4 values, about 2.5x tokens
           [--draft N]                   tokens the mtp head drafts per pass for one or two
                                         replies, 0 to 3, default 3
           [--no-draft]                  same as --draft 0
@@ -56,6 +56,7 @@ pub enum CliError {
     BadNumber(String),
     #[cfg(feature = "gpu")]
     BadHeadGpu(String),
+    BadKvFormat(String),
     #[cfg(feature = "gpu")]
     Model(GpuModelError),
     #[cfg(feature = "gpu")]
@@ -81,6 +82,7 @@ impl fmt::Display for CliError {
             CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
             #[cfg(feature = "gpu")]
             CliError::BadHeadGpu(s) => write!(f, "{s:?} is not 0, 1, split or auto"),
+            CliError::BadKvFormat(v) => write!(f, "{v:?} is not a kv format (f16, k8v8, k8v4)"),
             #[cfg(feature = "gpu")]
             CliError::Model(e) => write!(f, "{e}"),
             #[cfg(feature = "gpu")]
@@ -166,10 +168,10 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                             .ok_or(CliError::MissingArgument("--head-gpu value"))?;
                         head = parse_head_gpu(v)?;
                     }
-                    "--kv-bits" => {
+                    "--kv-format" => {
                         let v = it
                             .next()
-                            .ok_or(CliError::MissingArgument("--kv-bits value"))?;
+                            .ok_or(CliError::MissingArgument("--kv-format value"))?;
                         format = kv_format(v)?;
                     }
                     flag if flag.starts_with("--") => {
@@ -224,7 +226,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                         let v = value("--parallel value")?;
                         parallel = v.parse().map_err(|_| CliError::BadNumber(v))?;
                     }
-                    "--kv-bits" => format = kv_format(&value("--kv-bits value")?)?,
+                    "--kv-format" => format = kv_format(&value("--kv-format value")?)?,
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -252,13 +254,8 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
 }
 
 #[cfg(feature = "gpu")]
-fn kv_format(bits: &str) -> Result<KvFormat, CliError> {
-    match bits {
-        "16" => Ok(KvFormat::F16),
-        "8" => Ok(KvFormat::Q8),
-        "4" => Ok(KvFormat::K8V4),
-        other => Err(CliError::BadNumber(other.to_string())),
-    }
+fn kv_format(v: &str) -> Result<KvFormat, CliError> {
+    v.parse().map_err(CliError::BadKvFormat)
 }
 
 fn human(bytes: u64) -> String {

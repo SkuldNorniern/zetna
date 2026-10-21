@@ -1,3 +1,5 @@
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, ptr};
@@ -82,6 +84,30 @@ impl KvFormat {
             KvFormat::F16 => "",
             KvFormat::Q8 => "8",
             KvFormat::K8V4 => "84",
+        }
+    }
+}
+
+impl fmt::Display for KvFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            KvFormat::F16 => "f16",
+            KvFormat::Q8 => "k8v8",
+            KvFormat::K8V4 => "k8v4",
+        })
+    }
+}
+
+impl FromStr for KvFormat {
+    type Err = String;
+
+    /// Parses `f16`, `k8v8` or `k8v4`; `k16v16` is `f16`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "f16" | "k16v16" => Ok(KvFormat::F16),
+            "k8v8" => Ok(KvFormat::Q8),
+            "k8v4" => Ok(KvFormat::K8V4),
+            _ => Err(s.to_string()),
         }
     }
 }
