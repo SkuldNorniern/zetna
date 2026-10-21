@@ -4,8 +4,6 @@
 use serde_json::{Value, json};
 #[cfg(any(feature = "hip", feature = "cuda"))]
 use zengpu_hal::GpuInstance;
-#[cfg(feature = "hip")]
-use zengpu_hip::version::GfxFamily;
 
 use super::human;
 
@@ -25,7 +23,6 @@ struct Compute {
     clock_mhz: u32,
     wave: u32,
     wmma: bool,
-    tflops: Option<f64>,
 }
 
 struct Gpu {
@@ -180,9 +177,6 @@ fn print_text(l: &Listing) {
             if c.wmma {
                 line.push_str(", wmma");
             }
-            if let Some(t) = c.tflops {
-                line.push_str(&format!(", {t:.1} f16 matrix TFLOPS est."));
-            }
             println!("{line}");
         }
         println!("    backends: {}", g.backends().join(", "));
@@ -232,7 +226,6 @@ fn to_json(l: &Listing) -> Value {
                 "clock_mhz": c.map(|c| c.clock_mhz),
                 "wave_size": c.map(|c| c.wave),
                 "wmma": c.map(|c| c.wmma),
-                "f16_matrix_tflops_est": c.and_then(|c| c.tflops),
                 "backends": {
                     "hip": g.hip,
                     "cuda": g.cuda.then_some("ready"),
@@ -250,17 +243,6 @@ fn to_json(l: &Listing) -> Value {
         "software": l.software,
         "default": default,
     })
-}
-
-/// Dense f16 matrix FLOPs per CU per clock, from AMD's published peaks.
-#[cfg(feature = "hip")]
-fn matrix_rate(family: GfxFamily) -> Option<u32> {
-    match family {
-        GfxFamily::Rdna3 | GfxFamily::Rdna3p5 => Some(512),
-        GfxFamily::Rdna4 | GfxFamily::Cdna1 | GfxFamily::Cdna2 => Some(1024),
-        GfxFamily::Cdna3 => Some(2048),
-        _ => None,
-    }
 }
 
 #[cfg(feature = "hip")]
@@ -303,9 +285,6 @@ fn hip(l: &mut Listing) {
         } else {
             (info.cu_count, None)
         };
-        let tflops = matrix_rate(info.gfx_family)
-            .map(|r| cus as f64 * info.clock_mhz as f64 * r as f64 / 1e6)
-            .filter(|&t| t > 0.0);
         l.gpus.push(Gpu {
             name: info.name.clone(),
             arch: Some((info.gfx_target.clone(), info.gfx_family.name())),
@@ -317,7 +296,6 @@ fn hip(l: &mut Listing) {
                 clock_mhz: info.clock_mhz,
                 wave: info.wave_size,
                 wmma: caps.wmma,
-                tflops,
             }),
             hip: Some(if caps.target_supported() {
                 "ready"
