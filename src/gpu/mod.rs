@@ -30,8 +30,9 @@ pub enum GpuModelError {
     Tensor { name: String, ty: GgmlType },
     ContextFull(usize),
     KvFull,
-    /// The kv8 cache needs the wmma prefill kernels for this head dim.
-    Kv8Prefill(usize),
+    /// A quantized cache of these bits needs the wmma prefill kernels for
+    /// this head dim.
+    KvPrefill(usize, usize),
 }
 
 impl fmt::Display for GpuModelError {
@@ -45,8 +46,11 @@ impl fmt::Display for GpuModelError {
             }
             GpuModelError::ContextFull(n) => write!(f, "context of {n} tokens is full"),
             GpuModelError::KvFull => write!(f, "kv cache pool is full"),
-            GpuModelError::Kv8Prefill(d) => {
-                write!(f, "--kv-bits 8 needs gfx12 wmma prefill for head dim {d}")
+            GpuModelError::KvPrefill(bits, d) => {
+                write!(
+                    f,
+                    "--kv-bits {bits} needs gfx12 wmma prefill for head dim {d}"
+                )
             }
         }
     }
@@ -224,6 +228,38 @@ mod tests {
         let mean = la.iter().zip(&lb).map(|(a, b)| (a - b).abs()).sum::<f32>() / la.len() as f32;
         assert_eq!(top(&a), top(&b));
         assert!(mean < 0.15, "kv8 logprob off by {mean} on average");
+    }
+
+    #[test]
+    fn kv4_tracks_kv16_on_qwen3() {
+        let Some((path, devices, _gpu)) =
+            test_setup("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
+        else {
+            return;
+        };
+        let g = GgufFile::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let src =
+            fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/gguf/mod.rs"))
+                .unwrap();
+        let ids = tok.encode(&src.chars().take(2400).collect::<String>(), false);
+        let mut f16 = Engine::load(&devices, &g, 2048, 1, None, HeadGpu::Auto).unwrap();
+        let mut q4 =
+            Engine::load_format(&devices, &g, 2048, 1, None, HeadGpu::Auto, KvFormat::K8V4)
+                .unwrap();
+        let top = |v: &[f32]| (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j])).unwrap();
+        let (mut a, mut b) = (f16.forward(&ids).unwrap(), q4.forward(&ids).unwrap());
+        let (mut sum, mut agree) = (0f32, 0);
+        for _ in 0..16 {
+            let (la, lb) = (log_softmax(&a), log_softmax(&b));
+            sum += la.iter().zip(&lb).map(|(a, b)| (a - b).abs()).sum::<f32>() / la.len() as f32;
+            agree += usize::from(top(&a) == top(&b));
+            let next = top(&a) as u32;
+            (a, b) = (f16.forward(&[next]).unwrap(), q4.forward(&[next]).unwrap());
+        }
+        let mean = sum / 16.0;
+        assert!(agree >= 14, "kv4 top-1 agreed on {agree} of 16");
+        assert!(mean < 0.35, "kv4 logprob off by {mean} on average");
     }
 
     #[test]

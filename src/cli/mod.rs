@@ -28,12 +28,12 @@ const USAGE: &str = "usage:
   zetna run <file.gguf> <prompt> greedy generate on gpu
           [--tokens N]          tokens to generate (default 128)
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or split, default auto
-          [--kv-bits 16|8]      kv cache element format (default 16)
+          [--kv-bits 16|8|4]    kv cache element format (default 16)
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
           [--kv N]                      kv cache tokens shared by all sequences, default all free vram
-          [--kv-bits 16|8]              kv cache element format: 8 is int8 with f16 scales per 32 values, about 1.9x tokens
+          [--kv-bits 16|8|4]            kv cache element format: 8 is int8 with f16 scales per 32 values, about 1.9x tokens; 4 keeps int8 keys and stores int4 values, about 2.5x tokens
           [--draft N]                   tokens the mtp head drafts per pass for one or two
                                         replies, 0 to 3, default 3
           [--no-draft]                  same as --draft 0
@@ -256,6 +256,7 @@ fn kv_format(bits: &str) -> Result<KvFormat, CliError> {
     match bits {
         "16" => Ok(KvFormat::F16),
         "8" => Ok(KvFormat::Q8),
+        "4" => Ok(KvFormat::K8V4),
         other => Err(CliError::BadNumber(other.to_string())),
     }
 }

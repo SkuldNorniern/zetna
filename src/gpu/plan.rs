@@ -10,6 +10,7 @@ use zengpu_hal::{
 };
 use zengpu_spirv::ZslShader;
 
+use super::engine::KvFormat;
 use super::layers::{Moe, MoeScratch};
 use super::{GpuModelError, kernels};
 use crate::arch::Act;
@@ -267,17 +268,16 @@ pub(super) struct Kernels {
     softcap: PipelineHandle,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
-    /// Prefill attention per head dim, and the query rows each block takes.
-    prefill: Vec<(u32, PipelineHandle, u32)>,
-    /// Decode attention per head dim and query heads per block.
-    decode: Vec<(u32, u32, PipelineHandle)>,
-    /// `prefill` and `decode` over kv8 rows.
-    prefill8: Vec<(u32, PipelineHandle, u32)>,
-    decode8: Vec<(u32, u32, PipelineHandle)>,
+    /// Prefill attention per cache format and head dim, and the query rows
+    /// each block takes.
+    prefill: Vec<(KvFormat, u32, PipelineHandle, u32)>,
+    /// Decode attention per cache format, head dim and query heads per block.
+    decode: Vec<(KvFormat, u32, u32, PipelineHandle)>,
+    /// Quantizing cache writers per format.
+    store_q: Vec<(KvFormat, PipelineHandle)>,
     pub rms: PipelineHandle,
     pub add: PipelineHandle,
     pub store_kv: PipelineHandle,
-    pub store_kv8: PipelineHandle,
     pub argmax: PipelineHandle,
     moe_route: PipelineHandle,
     moe_group: PipelineHandle,
@@ -322,27 +322,21 @@ impl Kernels {
                 },
             );
         }
-        let (mut prefill, mut prefill8) = (Vec::new(), Vec::new());
-        for (d, rows) in [(128, 64), (256, 64), (512, 32)] {
-            if let Ok(p) = gpu.pipe(hip, &format!("attention_wmma_{d}"), 256) {
-                prefill.push((d, p, rows));
+        let (mut prefill, mut decode, mut store_q) = (Vec::new(), Vec::new(), Vec::new());
+        for f in KvFormat::ALL {
+            let t = f.tag();
+            for (d, rows) in [(128, 64), (256, 64), (512, 32)] {
+                if let Ok(p) = gpu.pipe(hip, &format!("attention_wmma{t}_{d}"), 256) {
+                    prefill.push((f, d, p, rows));
+                }
             }
-            if let Ok(p) = gpu.pipe(hip, &format!("attention_wmma8_{d}"), 256) {
-                prefill8.push((d, p, rows));
+            for (d, g) in [(128, 8), (256, 8), (256, 2), (512, 4)] {
+                let p = gpu.pipe(hip, &format!("attention_decode{t}_{d}_{g}"), 128)?;
+                decode.push((f, d, g, p));
             }
-        }
-        let (mut decode, mut decode8) = (Vec::new(), Vec::new());
-        for (d, g) in [(128, 8), (256, 8), (256, 2), (512, 4)] {
-            decode.push((
-                d,
-                g,
-                gpu.pipe(hip, &format!("attention_decode_{d}_{g}"), 128)?,
-            ));
-            decode8.push((
-                d,
-                g,
-                gpu.pipe(hip, &format!("attention_decode8_{d}_{g}"), 128)?,
-            ));
+            if f != KvFormat::F16 {
+                store_q.push((f, gpu.pipe(hip, &format!("store_kv{t}"), 256)?));
+            }
         }
         Ok(Self {
             hip,
@@ -359,12 +353,10 @@ impl Kernels {
             combine: gpu.pipe(hip, "attention_combine", 128)?,
             prefill,
             decode,
-            prefill8,
-            decode8,
+            store_q,
             rms: gpu.zsl(&kernels::RMS_NORM, 256)?,
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
-            store_kv8: gpu.pipe(hip, "store_kv8", 256)?,
             moe_route: gpu.pipe(hip, "moe_route", 128)?,
             moe_group: gpu.pipe(hip, "moe_group", 128)?,
             moe_gather: gpu.pipe(hip, "moe_gather", 256)?,
@@ -376,29 +368,36 @@ impl Kernels {
         })
     }
 
-    /// Prefill attention for head dim `d` and the query rows per block.
-    pub fn prefill(&self, d: u32, q8: bool) -> Option<(PipelineHandle, u32)> {
-        let table = if q8 { &self.prefill8 } else { &self.prefill };
-        table
+    /// Prefill attention over `format` rows for head dim `d` and the query
+    /// rows per block.
+    pub fn prefill(&self, d: u32, format: KvFormat) -> Option<(PipelineHandle, u32)> {
+        self.prefill
             .iter()
-            .find(|p| p.0 == d)
-            .map(|&(_, p, rows)| (p, rows))
+            .find(|p| p.0 == format && p.1 == d)
+            .map(|&(_, _, p, rows)| (p, rows))
+    }
+
+    /// Writer of quantized `format` cache rows.
+    pub fn store_quant(&self, format: KvFormat) -> PipelineHandle {
+        self.store_q
+            .iter()
+            .find(|s| s.0 == format)
+            .map_or(self.store_kv, |s| s.1)
     }
 
     /// Decode attention for head dim `d` serving `group` query heads per
     /// kv head, and the query heads each block takes.
-    pub fn decode(&self, d: u32, group: u32, q8: bool) -> (PipelineHandle, u32) {
+    pub fn decode(&self, d: u32, group: u32, format: KvFormat) -> (PipelineHandle, u32) {
         let want = match d {
             512 => 4,
             256 if group <= 2 => 2,
             _ => 8,
         };
-        let table = if q8 { &self.decode8 } else { &self.decode };
+        let mut table = self.decode.iter().filter(|e| e.0 == format);
+        let first = table.clone().next().unwrap_or(&self.decode[0]);
         table
-            .iter()
-            .find(|e| e.0 == d && e.1 == want)
-            .map(|&(_, g, p)| (p, g))
-            .unwrap_or((table[0].2, table[0].1))
+            .find(|e| e.1 == d && e.2 == want)
+            .map_or((first.3, first.2), |&(_, _, g, p)| (p, g))
     }
 
     fn mm(&self, ty: GgmlType) -> &Matmul {

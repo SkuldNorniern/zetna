@@ -43,12 +43,47 @@ pub const CHUNK: usize = 512;
 /// Tokens per KV cache page.
 pub const PAGE: usize = 64;
 
-/// Element format of the full-attention KV cache: f16, or int8 values with
-/// one f16 scale per 32, keys first rotated by a 32-point Hadamard transform.
+/// Element format of the full-attention KV cache: f16, or int8 keys and
+/// int8 or int4 values, with one f16 scale per 32. Quantized keys are first
+/// rotated by a 32-point Hadamard transform, int4 values too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvFormat {
     F16,
     Q8,
+    /// int8 keys, int4 values.
+    K8V4,
+}
+
+impl KvFormat {
+    pub const ALL: [KvFormat; 3] = [KvFormat::F16, KvFormat::Q8, KvFormat::K8V4];
+
+    /// Bits per cached key and per cached value, scales not counted.
+    pub fn bits(self) -> (usize, usize) {
+        match self {
+            KvFormat::F16 => (16, 16),
+            KvFormat::Q8 => (8, 8),
+            KvFormat::K8V4 => (8, 4),
+        }
+    }
+
+    /// Bytes of one cached row of `width` keys and of `width` values.
+    pub fn row_bytes(self, width: usize) -> (usize, usize) {
+        let row = |bits: usize| match bits {
+            16 => width * 2,
+            _ => width * bits / 8 + 2 * (width / 32),
+        };
+        let (k, v) = self.bits();
+        (row(k), row(v))
+    }
+
+    /// Kernel name infix of the attention and store kernels.
+    pub(super) fn tag(self) -> &'static str {
+        match self {
+            KvFormat::F16 => "",
+            KvFormat::Q8 => "8",
+            KvFormat::K8V4 => "84",
+        }
+    }
 }
 
 /// Sequences of one model sharing a paged KV pool, run over its layers

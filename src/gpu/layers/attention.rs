@@ -56,13 +56,10 @@ impl AttnWeights {
         })
     }
 
-    /// Bytes of one cached token's keys or values.
-    pub fn kv_row(&self) -> usize {
-        let width = self.spec.kv_heads * self.spec.head_dim;
-        match self.format {
-            KvFormat::F16 => width * 2,
-            KvFormat::Q8 => width + 2 * (width / 32),
-        }
+    /// Bytes of one cached token's keys and of its values.
+    pub fn kv_row(&self) -> (usize, usize) {
+        self.format
+            .row_bytes(self.spec.kv_heads * self.spec.head_dim)
     }
 }
 
@@ -136,8 +133,8 @@ impl Stage {
                 ],
                 flat(n * kvd),
             ),
-            KvFormat::Q8 => p.launch(
-                p.k.store_kv8,
+            q => p.launch(
+                p.k.store_quant(q),
                 &[s.k, s.v, keys, values, meta, table],
                 vec![
                     Scalar::U32(n * kvd / 32),
@@ -170,7 +167,7 @@ impl Stage {
                 len: shape.len,
                 window: c.window.unwrap_or(0) as u32,
                 ring,
-                q8: a.format == KvFormat::Q8,
+                format: a.format,
             },
         );
         if c.gate {
@@ -207,8 +204,8 @@ pub(in crate::gpu) struct AttnShape {
     pub window: u32,
     /// Cache slots per sequence when the cache is a ring, else 0.
     pub ring: u32,
-    /// The cache is kv8 rows, see `KvFormat::Q8`.
-    pub q8: bool,
+    /// Element format of the cache rows.
+    pub format: KvFormat,
 }
 
 /// Causal attention of the chunk's queries over the f16 cache.
@@ -234,7 +231,7 @@ pub(in crate::gpu) fn attention(
         };
         let split = span.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
         let splits = span.div_ceil(split);
-        let (pipe, g) = k.decode(a.d, a.group, a.q8);
+        let (pipe, g) = k.decode(a.d, a.group, a.format);
         let mut scalars = vec![
             Scalar::U32(a.maxp),
             Scalar::U32(a.heads),
@@ -264,7 +261,7 @@ pub(in crate::gpu) fn attention(
         return;
     };
     let first = Scalar::U32(a.decode);
-    if let Some((prefill, rows)) = k.prefill(a.d, a.q8) {
+    if let Some((prefill, rows)) = k.prefill(a.d, a.format) {
         let mut scalars = vec![
             Scalar::U32(toff),
             Scalar::U32(pos),
@@ -310,7 +307,7 @@ mod tests {
 
     use super::super::super::plan::{Gpu, Kernels, Plan, flat};
     use super::super::super::test_setup;
-    use super::{AttnShape, attention};
+    use super::{AttnShape, KvFormat, attention};
 
     #[test]
     fn kv8_attention_matches_cpu() {
@@ -383,7 +380,7 @@ mod tests {
             len: n as u32,
             window: 0,
             ring: 0,
-            q8: true,
+            format: KvFormat::Q8,
         };
         let mut p = Plan::new(&k, n as u32);
         let groups = (n * d / 32) as u32;
@@ -393,7 +390,12 @@ mod tests {
             Scalar::U32(2),
             Scalar::U32(0),
         ];
-        p.launch(k.store_kv8, &[kb, vb, kc, vc, mb, tb], args, flat(groups));
+        p.launch(
+            k.store_quant(KvFormat::Q8),
+            &[kb, vb, kc, vc, mb, tb],
+            args,
+            flat(groups),
+        );
         attention(&mut p, qb, kc, vc, out, part, mb, tb, shape);
         gpu.submit(&p.ops).unwrap();
         let prefill = gpu.read_f32(out, n * group * d).unwrap();

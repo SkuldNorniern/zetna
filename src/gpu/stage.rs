@@ -102,7 +102,7 @@ pub(super) struct Stage {
     /// Keys and values of each attention layer, paged or a per-sequence ring.
     pub kv: Vec<(BufferHandle, BufferHandle)>,
     /// Token bytes of each layer's cache, and whether it is paged.
-    kv_rows: Vec<(usize, bool)>,
+    kv_rows: Vec<((usize, usize), bool)>,
     /// Staging for copies whose source and destination share a buffer.
     bounce: Option<BufferHandle>,
     pub table: BufferHandle,
@@ -142,9 +142,9 @@ impl Stage {
         let k = Kernels::new(&mut gpu)?;
         if let Some(a) = c
             .attention()
-            .find(|a| format == KvFormat::Q8 && k.prefill(a.head_dim as u32, true).is_none())
+            .find(|a| format != KvFormat::F16 && k.prefill(a.head_dim as u32, format).is_none())
         {
-            return Err(GpuModelError::Kv8Prefill(a.head_dim));
+            return Err(GpuModelError::KvPrefill(format.bits().1, a.head_dim));
         }
         let mk = MixerKernels::new(&mut gpu, &k)?;
         let factors = if c.attention().any(|a| a.rope_factors) {
@@ -371,7 +371,7 @@ impl Stage {
         self.attention_layers()
             .filter_map(Layer::attention)
             .filter(|a| a.ring.is_none())
-            .map(|a| (2 * PAGE * a.kv_row()) as u64)
+            .map(|a| (PAGE * (a.kv_row().0 + a.kv_row().1)) as u64)
             .sum()
     }
 
@@ -379,7 +379,10 @@ impl Stage {
     pub fn ring_bytes(&self) -> u64 {
         self.attention_layers()
             .filter_map(Layer::attention)
-            .filter_map(|a| a.ring.map(|r| (2 * self.seqs * r * a.kv_row()) as u64))
+            .filter_map(|a| {
+                a.ring
+                    .map(|r| (self.seqs * r * (a.kv_row().0 + a.kv_row().1)) as u64)
+            })
             .sum()
     }
 
@@ -436,7 +439,7 @@ impl Stage {
     }
 
     pub fn alloc_kv(&mut self, pages: usize) -> Result<(), GpuError> {
-        let rows: Vec<(usize, Option<usize>)> = self
+        let rows: Vec<((usize, usize), Option<usize>)> = self
             .attention_layers()
             .filter_map(Layer::attention)
             .map(|a| (a.kv_row(), a.ring))
@@ -449,15 +452,19 @@ impl Stage {
             .max()
             .unwrap_or(0);
         let hb = self.mtp.as_ref().map_or(0, |m| m.hb as usize);
-        let page = rows.iter().map(|r| PAGE * r.0).max().unwrap_or(0);
+        let page = rows
+            .iter()
+            .map(|r| PAGE * r.0.0.max(r.0.1))
+            .max()
+            .unwrap_or(0);
         self.bounce = Some(self.gpu.buffer(page.max(state).max(hb).max(4))?);
         for &(row, ring) in &rows {
             let tokens = match ring {
                 Some(r) => self.seqs * r,
                 None => pages * PAGE,
             };
-            let keys = self.gpu.buffer(tokens * row)?;
-            let values = self.gpu.buffer(tokens * row)?;
+            let keys = self.gpu.buffer(tokens * row.0)?;
+            let values = self.gpu.buffer(tokens * row.1)?;
             self.kv.push((keys, values));
         }
         self.kv_rows = rows
@@ -506,8 +513,8 @@ impl Stage {
                 if !paged {
                     continue;
                 }
-                let bytes = (PAGE * row) as u64;
-                for buf in [keys, values] {
+                for (buf, row) in [(keys, row.0), (values, row.1)] {
+                    let bytes = (PAGE * row) as u64;
                     p.copy_to(buf, u64::from(from) * bytes, b, 0, bytes);
                     p.copy_to(b, 0, buf, u64::from(to) * bytes, bytes);
                 }

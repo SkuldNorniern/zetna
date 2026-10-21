@@ -40,6 +40,7 @@ pub fn run(
         match format {
             KvFormat::F16 => "kv f16",
             KvFormat::Q8 => "kv int8",
+            KvFormat::K8V4 => "kv int8 keys, int4 values",
         },
         model.kv_bytes_per_token()
     );
