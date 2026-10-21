@@ -1,16 +1,21 @@
 use std::sync::Arc;
 
 use zengpu_hal::GpuDevice;
-use zetna::gpu::{OpenError, open_devices_picked};
+use zetna::gpu::{Backend, OpenError, open_devices_picked};
 
 use super::CliError;
 
 /// Opens the GPUs at `pick` (indices from `zetna device`), in that order,
-/// or every GPU when `pick` is `None`.
-pub fn open(pick: Option<&[usize]>) -> Result<Vec<Arc<dyn GpuDevice>>, CliError> {
-    let devices = open_devices_picked(pick).map_err(|e| match e {
+/// on `backend` or the first ready one, or every GPU of that backend when
+/// `pick` is `None`.
+pub fn open(
+    backend: Option<Backend>,
+    pick: Option<&[usize]>,
+) -> Result<Vec<Arc<dyn GpuDevice>>, CliError> {
+    let devices = open_devices_picked(backend, pick).map_err(|e| match e {
         OpenError::Gpu(e) => CliError::Gpu(e),
-        e @ OpenError::NoSuchDevice { .. } => CliError::Device(e.to_string()),
+        e @ (OpenError::NotBuilt(_) | OpenError::NotPorted(_)) => CliError::Backend(e.to_string()),
+        e => CliError::Device(e.to_string()),
     })?;
     if devices.is_empty() {
         return Err(CliError::NoDevice);
@@ -32,4 +37,12 @@ pub fn parse(v: &str) -> Result<Vec<usize>, CliError> {
         pick.push(i);
     }
     Ok(pick)
+}
+
+/// Parses `--backend auto|hip|cuda|vulkan`; `auto` is `None`.
+pub fn parse_backend(v: &str) -> Result<Option<Backend>, CliError> {
+    match v {
+        "auto" => Ok(None),
+        v => v.parse().map(Some).map_err(CliError::BadBackend),
+    }
 }

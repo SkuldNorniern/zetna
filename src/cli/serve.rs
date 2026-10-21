@@ -3,7 +3,7 @@ use std::time::Instant;
 use zetna::chat::ChatTemplate;
 use zetna::generate::Model;
 use zetna::gguf::{GgufFile, Value};
-use zetna::gpu::{HeadGpu, KvFormat};
+use zetna::gpu::{Backend, HeadGpu, KvFormat};
 use zetna::server::{Defaults, serve};
 use zetna::tokenizer::Tokenizer;
 
@@ -19,12 +19,13 @@ pub fn run(
     draft: usize,
     head: HeadGpu,
     format: KvFormat,
+    backend: Option<Backend>,
     pick: Option<&[usize]>,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let template = ChatTemplate::from_gguf(&g).map_err(CliError::Chat)?;
-    let devices = super::gpus::open(pick)?;
+    let devices = super::gpus::open(backend, pick)?;
     let t = Instant::now();
     let model = Model::load_format(&devices, &g, ctx, parallel, kv, head, format).map_err(|e| {
         eprintln!(

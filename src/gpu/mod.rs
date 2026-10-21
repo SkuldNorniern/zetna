@@ -4,6 +4,7 @@ mod layers;
 mod plan;
 mod stage;
 
+use std::str::FromStr;
 use std::{error, fmt};
 
 #[cfg(test)]
@@ -14,7 +15,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
-use zengpu_hal::{DeviceRequest, GpuDevice, GpuError, GpuInstance};
+#[cfg(any(feature = "hip", feature = "cuda"))]
+use zengpu_hal::GpuInstance;
+use zengpu_hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
@@ -27,7 +30,10 @@ pub enum GpuModelError {
     Model(ModelError),
     Gguf(GgufError),
     Gpu(GpuError),
-    Tensor { name: String, ty: GgmlType },
+    Tensor {
+        name: String,
+        ty: GgmlType,
+    },
     ContextFull(usize),
     KvFull,
     /// A quantized cache of this format needs the wmma prefill kernels for
@@ -73,12 +79,66 @@ impl From<GpuError> for GpuModelError {
     }
 }
 
+/// GPU backend for `--backend`; `None` means the first ready one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Hip,
+    Cuda,
+    Vulkan,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Hip => "hip",
+            Backend::Cuda => "cuda",
+            Backend::Vulkan => "vulkan",
+        }
+    }
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for Backend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "hip" => Ok(Backend::Hip),
+            "cuda" => Ok(Backend::Cuda),
+            "vulkan" => Ok(Backend::Vulkan),
+            other => Err(other.to_string()),
+        }
+    }
+}
+
 /// Why [`open_devices_picked`] opened nothing.
 #[derive(Debug)]
 pub enum OpenError {
     Gpu(GpuError),
-    /// A picked index past the `count` devices of the backend.
-    NoSuchDevice { index: usize, count: usize },
+    /// A picked index past the `count` gpus that have a ready backend.
+    NoSuchDevice {
+        index: usize,
+        count: usize,
+    },
+    /// A picked gpu that `backend` does not drive.
+    WrongBackend {
+        index: usize,
+        backend: Backend,
+    },
+    /// Two picked gpus with no ready backend in common.
+    Mixed {
+        first: usize,
+        other: usize,
+    },
+    /// A backend left out of this build.
+    NotBuilt(Backend),
+    /// A backend zetna's kernels do not run on yet.
+    NotPorted(Backend),
 }
 
 impl fmt::Display for OpenError {
@@ -90,9 +150,23 @@ impl fmt::Display for OpenError {
             }
             OpenError::NoSuchDevice { index, count } => write!(
                 f,
-                "no gpu {index}, valid indices are 0 to {} (see zetna device)",
+                "no gpu {index} with a ready backend, valid indices are 0 to {} (see zetna device)",
                 count - 1
             ),
+            OpenError::WrongBackend { index, backend } => {
+                write!(f, "gpu {index} has no {backend} backend (see zetna device)")
+            }
+            OpenError::Mixed { first, other } => write!(
+                f,
+                "gpus {first} and {other} share no ready backend (see zetna device)"
+            ),
+            OpenError::NotBuilt(b) => write!(f, "{b} is not built into this binary"),
+            OpenError::NotPorted(b) => {
+                write!(
+                    f,
+                    "zetna kernels are not ported to {b} yet, use hip or cuda"
+                )
+            }
         }
     }
 }
@@ -105,62 +179,81 @@ impl From<GpuError> for OpenError {
     }
 }
 
-/// Opens the adapters at `pick`, in that order, or every adapter when
-/// `pick` is `None`; adapters left out are never opened.
-#[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(dead_code))]
-fn open_picked(
-    inst: &dyn GpuInstance,
-    pick: Option<&[usize]>,
-) -> Result<Vec<Arc<dyn GpuDevice>>, OpenError> {
-    let mut adapters: Vec<_> = inst.enumerate_adapters().into_iter().map(Some).collect();
-    let order: Vec<usize> = match pick {
-        Some(p) => p.to_vec(),
-        None => (0..adapters.len()).collect(),
-    };
-    let count = adapters.len();
-    if let Some(&index) = order.iter().find(|&&i| i >= count) {
-        return Err(OpenError::NoSuchDevice { index, count });
-    }
-    order
-        .into_iter()
-        .filter_map(|i| adapters[i].take())
-        .map(|a| Ok(Arc::from(a.open(DeviceRequest::default())?)))
-        .collect()
-}
-
 /// Every device of the first built backend that has any, HIP then CUDA;
 /// empty when none is usable.
 pub fn open_devices() -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
-    match open_devices_picked(None) {
+    match open_devices_picked(None, None) {
         Ok(devices) => Ok(devices),
         Err(OpenError::Gpu(e)) => Err(e),
-        Err(OpenError::NoSuchDevice { .. }) => Ok(Vec::new()),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
-/// The devices at the indices `zetna device` lists, in `pick` order, of
-/// the first built backend that has any, HIP then CUDA; every device when
-/// `pick` is `None`, empty when none is usable.
+/// Opens the gpus at `pick`, in that order, numbered as `zetna device`
+/// lists them: HIP devices, then CUDA devices. `backend` `None` takes the
+/// backend of the picked gpus, or of the first gpu when `pick` is `None`,
+/// which then opens every gpu of that backend. Gpus left out are never
+/// opened and Vulkan is never probed.
 pub fn open_devices_picked(
+    backend: Option<Backend>,
     pick: Option<&[usize]>,
 ) -> Result<Vec<Arc<dyn GpuDevice>>, OpenError> {
+    match backend {
+        Some(b @ Backend::Vulkan) => return Err(OpenError::NotPorted(b)),
+        Some(b @ Backend::Hip) if !cfg!(feature = "hip") => return Err(OpenError::NotBuilt(b)),
+        Some(b @ Backend::Cuda) if !cfg!(feature = "cuda") => return Err(OpenError::NotBuilt(b)),
+        _ => {}
+    }
+    #[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(unused_mut))]
+    let mut gpus: Vec<(Backend, Option<Box<dyn GpuAdapter>>)> = Vec::new();
     #[cfg(feature = "hip")]
-    if let Ok(inst) = zengpu_hip::HipInstance::new()
-        && !inst.device_infos().is_empty()
-    {
-        return open_picked(&inst, pick);
+    let hip = zengpu_hip::HipInstance::new().ok();
+    #[cfg(feature = "hip")]
+    if let Some(inst) = &hip {
+        gpus.extend(
+            inst.enumerate_adapters()
+                .into_iter()
+                .map(|a| (Backend::Hip, Some(a))),
+        );
     }
     #[cfg(feature = "cuda")]
-    {
-        let inst = zengpu_cuda::CudaInstance::new();
-        if !inst.enumerate_adapters().is_empty() {
-            return open_picked(&inst, pick);
+    let cuda = zengpu_cuda::CudaInstance::new();
+    #[cfg(feature = "cuda")]
+    gpus.extend(
+        cuda.enumerate_adapters()
+            .into_iter()
+            .map(|a| (Backend::Cuda, Some(a))),
+    );
+
+    let count = gpus.len();
+    let order: Vec<usize> = match pick {
+        Some(p) => p.to_vec(),
+        None => {
+            let first = backend.or_else(|| gpus.first().map(|g| g.0));
+            (0..count).filter(|&i| Some(gpus[i].0) == first).collect()
         }
+    };
+    if let Some(&index) = order.iter().find(|&&i| i >= count) {
+        return Err(OpenError::NoSuchDevice { index, count });
     }
-    match pick.and_then(|p| p.first()) {
-        Some(&index) => Err(OpenError::NoSuchDevice { index, count: 0 }),
-        None => Ok(Vec::new()),
+    let Some(&first) = order.first() else {
+        return Ok(Vec::new());
+    };
+    let chosen = backend.unwrap_or(gpus[first].0);
+    if let Some(&index) = order.iter().find(|&&i| gpus[i].0 != chosen) {
+        return Err(match backend {
+            Some(backend) => OpenError::WrongBackend { index, backend },
+            None => OpenError::Mixed {
+                first,
+                other: index,
+            },
+        });
     }
+    order
+        .into_iter()
+        .filter_map(|i| gpus[i].1.take())
+        .map(|a| Ok(Arc::from(a.open(DeviceRequest::default())?)))
+        .collect()
 }
 
 #[cfg(test)]

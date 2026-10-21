@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use zetna::generate::Model;
 use zetna::gguf::GgufFile;
-use zetna::gpu::{HeadGpu, KvFormat};
+use zetna::gpu::{Backend, HeadGpu, KvFormat};
 use zetna::tokenizer::Tokenizer;
 
 use super::CliError;
@@ -15,13 +15,14 @@ pub fn run(
     max_tokens: usize,
     head: HeadGpu,
     format: KvFormat,
+    backend: Option<Backend>,
     pick: Option<&[usize]>,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let ids = tok.encode(prompt, true);
     let ctx = (ids.len() + max_tokens).next_power_of_two().max(256);
-    let devices = super::gpus::open(pick)?;
+    let devices = super::gpus::open(backend, pick)?;
     let mut model =
         Model::load_format(&devices, &g, ctx, 1, None, head, format).map_err(CliError::Model)?;
 

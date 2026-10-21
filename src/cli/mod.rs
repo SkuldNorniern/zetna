@@ -22,14 +22,16 @@ use zetna::server::ServerError;
 use zetna::tokenizer::TokenizerError;
 
 const USAGE: &str = "usage:
-  zetna device                  list GPUs, ROCm version and memory
+  zetna device                  list GPUs, their backends and memory
+          [--json]              same facts as json
   zetna inspect <file.gguf>     show model metadata and tensor sizes
           [--tensors]           also list every tensor
   zetna run <file.gguf> <prompt> greedy generate on gpu
           [--tokens N]          tokens to generate (default 128)
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or split, default auto
           [--kv-format F]       kv cache format: f16 (default), k8v8, k8v4
-          [--device N[,M...]]   gpus by zetna device index, in stage order, default all
+          [--backend B]         auto (default, first ready on the picked gpus), hip, cuda, vulkan
+          [--device N[,M...]]   gpus by zetna device index, in stage order, default all of the backend
   zetna serve <file.gguf>       OpenAI-compatible server
           [--host H] [--port P]         default 127.0.0.1, 1235
           [--ctx N] [--parallel N]      tokens per sequence and sequences, default 32768, 4
@@ -40,8 +42,10 @@ const USAGE: &str = "usage:
           [--no-draft]                  same as --draft 0
           [--head-gpu 0|1|split|auto]   output head on the first or last gpu, or its
                                         vocabulary split across both, default auto (1)
+          [--backend B]                 auto (default, first ready on the picked gpus), hip,
+                                        cuda, vulkan (zetna kernels not ported yet)
           [--device N[,M...]]           gpus by zetna device index, in stage order, e.g. 1
-                                        or 0,1, default all";
+                                        or 0,1, default all of the backend";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -58,9 +62,14 @@ pub enum CliError {
     #[cfg(feature = "gpu")]
     Device(String),
     #[cfg(feature = "gpu")]
+    Backend(String),
+    #[cfg(feature = "gpu")]
+    BadBackend(String),
+    #[cfg(feature = "gpu")]
     BadNumber(String),
     #[cfg(feature = "gpu")]
     BadHeadGpu(String),
+    #[cfg(feature = "gpu")]
     BadKvFormat(String),
     #[cfg(feature = "gpu")]
     Model(GpuModelError),
@@ -86,9 +95,16 @@ impl fmt::Display for CliError {
             #[cfg(feature = "gpu")]
             CliError::Device(e) => write!(f, "--device: {e}"),
             #[cfg(feature = "gpu")]
+            CliError::Backend(e) => write!(f, "--backend: {e}"),
+            #[cfg(feature = "gpu")]
+            CliError::BadBackend(b) => {
+                write!(f, "{b:?} is not a backend (auto, hip, cuda, vulkan)")
+            }
+            #[cfg(feature = "gpu")]
             CliError::BadNumber(n) => write!(f, "{n:?} is not a number"),
             #[cfg(feature = "gpu")]
             CliError::BadHeadGpu(s) => write!(f, "{s:?} is not 0, 1, split or auto"),
+            #[cfg(feature = "gpu")]
             CliError::BadKvFormat(v) => write!(f, "{v:?} is not a kv format (f16, k8v8, k8v4)"),
             #[cfg(feature = "gpu")]
             CliError::Model(e) => write!(f, "{e}"),
@@ -133,10 +149,14 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     };
     match command.as_str() {
         "device" => {
-            if let Some(flag) = rest.first() {
-                return Err(CliError::UnknownFlag(flag.clone()));
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => return Err(CliError::UnknownFlag(other.to_string())),
+                }
             }
-            device::run();
+            device::run(json);
             Ok(())
         }
         "inspect" => {
@@ -161,9 +181,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut head = HeadGpu::Auto;
             let mut format = KvFormat::F16;
             let mut pick = None;
+            let mut backend = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 match arg.as_str() {
+                    "--backend" => {
+                        let v = it
+                            .next()
+                            .ok_or(CliError::MissingArgument("--backend value"))?;
+                        backend = gpus::parse_backend(v)?;
+                    }
                     "--device" => {
                         let v = it
                             .next()
@@ -197,7 +224,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let [path, prompt] = positional[..] else {
                 return Err(CliError::MissingArgument("GGUF file path and prompt"));
             };
-            run::run(path, prompt, tokens, head, format, pick.as_deref())
+            run::run(path, prompt, tokens, head, format, backend, pick.as_deref())
         }
         #[cfg(feature = "gpu")]
         "serve" => {
@@ -209,6 +236,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut head = HeadGpu::Auto;
             let mut path = None;
             let mut pick = None;
+            let mut backend = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 let mut value =
@@ -243,6 +271,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     }
                     "--kv-format" => format = kv_format(&value("--kv-format value")?)?,
                     "--device" => pick = Some(gpus::parse(&value("--device value")?)?),
+                    "--backend" => backend = gpus::parse_backend(&value("--backend value")?)?,
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -259,6 +288,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 draft,
                 head,
                 format,
+                backend,
                 pick.as_deref(),
             )
         }
