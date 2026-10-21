@@ -9,10 +9,11 @@ repository = "https://github.com/SkuldNorniern/zetna"
 authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
 
 [features]
-default = ["hip"]
+default = ["hip", "vulkan"]
 gpu = ["dep:zengpu-spirv"]
 hip = ["gpu", "dep:zengpu-hip", "zengpu-spirv/hip"]
 cuda = ["gpu", "dep:zengpu-cuda", "zengpu-spirv/cuda"]
+vulkan = ["dep:zengpu-vulkan"]
 
 [dependencies]
 llguidance = "1.9.1"
@@ -22,6 +23,7 @@ toktrie = "1.9.1"
 zengpu-hal = { path = "../../../Repository/ZenGPU/zengpu-hal" }
 zengpu-cuda = { path = "../../../Repository/ZenGPU/zengpu-cuda", optional = true }
 zengpu-hip = { path = "../../../Repository/ZenGPU/zengpu-hip", optional = true }
+zengpu-vulkan = { path = "../../../Repository/ZenGPU/zengpu-vulkan", optional = true }
 zengpu-spirv = { path = "../../../Repository/ZenGPU/zengpu-spirv", default-features = false, optional = true }
 
 [lints.clippy]

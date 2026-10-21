@@ -1,7 +1,7 @@
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", feature = "vulkan"))]
 use zengpu_hal::GpuInstance;
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", feature = "vulkan"))]
 use super::human;
 
 pub fn run() {
@@ -18,6 +18,49 @@ pub fn run() {
     };
     if found == 0 {
         println!("no usable GPU found (built backends: {})", backends());
+    }
+    #[cfg(feature = "vulkan")]
+    vulkan();
+    if found > 0 {
+        println!("--device takes the [N] indices above");
+    }
+}
+
+/// Lists Vulkan adapters so users see them detected; zetna's kernels are
+/// HIP C++ and do not run on Vulkan yet.
+#[cfg(feature = "vulkan")]
+fn vulkan() {
+    use zengpu_hal::DeviceType;
+    use zengpu_vulkan::VulkanInstance;
+
+    let instance = match VulkanInstance::new() {
+        Ok(i) => i,
+        Err(e) => {
+            println!("vulkan: unavailable: {e}");
+            return;
+        }
+    };
+    let adapters = instance.enumerate_adapters();
+    if adapters.is_empty() {
+        println!("vulkan: no adapters");
+    }
+    for a in &adapters {
+        let info = a.info();
+        let kind = match info.device_type {
+            DeviceType::Cpu => " (cpu)",
+            DeviceType::Integrated => " (integrated)",
+            _ => "",
+        };
+        let memory = a
+            .open(Default::default())
+            .ok()
+            .and_then(|d| d.memory_budget())
+            .map(|b| format!(", {}", human(b.device_local)))
+            .unwrap_or_default();
+        println!(
+            "vulkan: {}{kind}{memory}, detected, zetna kernels not ported yet",
+            info.name
+        );
     }
 }
 
