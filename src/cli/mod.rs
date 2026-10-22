@@ -7,6 +7,8 @@ mod run;
 #[cfg(feature = "gpu")]
 mod serve;
 
+#[cfg(feature = "gpu")]
+use std::path::Path;
 use std::{error, fmt};
 
 #[cfg(feature = "gpu")]
@@ -45,7 +47,10 @@ const USAGE: &str = "usage:
           [--backend B]                 auto (default, first ready on the picked gpus), hip,
                                         cuda, vulkan (zetna kernels not ported yet)
           [--device N[,M...]]           gpus by zetna device index, in stage order, e.g. 1
-                                        or 0,1, default all of the backend";
+                                        or 0,1, default all of the backend
+          [--stats-log PATH]            append one json line per finished request: token
+                                        counts, cached prefix, drafts, prefill and decode ms,
+                                        generated token ids; never prompt or reply text";
 
 #[derive(Debug)]
 pub enum CliError {
@@ -237,6 +242,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             let mut path = None;
             let mut pick = None;
             let mut backend = None;
+            let mut stats_log = None;
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 let mut value =
@@ -272,6 +278,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                     "--kv-format" => format = kv_format(&value("--kv-format value")?)?,
                     "--device" => pick = Some(gpus::parse(&value("--device value")?)?),
                     "--backend" => backend = gpus::parse_backend(&value("--backend value")?)?,
+                    "--stats-log" => stats_log = Some(value("--stats-log path")?),
                     flag if flag.starts_with("--") => {
                         return Err(CliError::UnknownFlag(flag.to_string()));
                     }
@@ -290,6 +297,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 format,
                 backend,
                 pick.as_deref(),
+                stats_log.as_deref().map(Path::new),
             )
         }
         "help" | "--help" | "-h" => {

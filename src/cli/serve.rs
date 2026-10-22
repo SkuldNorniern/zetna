@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Instant;
 
 use zetna::chat::ChatTemplate;
@@ -21,6 +22,7 @@ pub fn run(
     format: KvFormat,
     backend: Option<Backend>,
     pick: Option<&[usize]>,
+    stats_log: Option<&Path>,
 ) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
@@ -65,5 +67,8 @@ pub fn run(
             names.push(alias);
         }
     }
-    serve(model, tok, template, names, defaults, ctx, addr, draft).map_err(CliError::Server)
+    serve(
+        model, tok, template, names, defaults, ctx, addr, draft, stats_log,
+    )
+    .map_err(CliError::Server)
 }

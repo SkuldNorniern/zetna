@@ -160,6 +160,10 @@ pub struct Reply {
     sent: usize,
     pub count: usize,
     pub reasoning: usize,
+    /// Every token the reply sampled, its final stop token included.
+    pub ids: Vec<u32>,
+    /// Drafts offered for verification, checked or not.
+    pub proposed: usize,
     /// Drafts verified and drafts accepted.
     pub drafts: (usize, usize),
     /// Drafts offered and accepted in the last pass.
@@ -184,6 +188,8 @@ impl Reply {
             sent: 0,
             count: 0,
             reasoning: 0,
+            ids: Vec::new(),
+            proposed: 0,
             drafts: (0, 0),
             last: (0, 0),
         }
@@ -316,6 +322,7 @@ impl Reply {
         next: u32,
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> Option<Finish> {
+        self.ids.push(next);
         if self.stops.contains(&next) {
             return Some(Finish::Stop);
         }
@@ -405,6 +412,7 @@ impl Reply {
         };
         let mut k = 0;
         self.last = (drafts.len(), 0);
+        self.proposed += drafts.len();
         loop {
             let Some(t) = self.choose(out.next[first + k], row(k)) else {
                 return (k + 1, Err(Finish::Stop));

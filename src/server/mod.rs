@@ -1,10 +1,12 @@
 mod http;
 mod responses;
+mod stats;
 
 use std::collections::VecDeque;
 use std::io::{self, BufReader};
 use std::mem;
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -20,16 +22,19 @@ use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 
 use http::{EventStream, HttpError, Request, read_request, respond};
+use stats::Stat;
 
 #[derive(Debug)]
 pub enum ServerError {
     Bind(io::Error),
+    StatsLog(io::Error),
 }
 
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ServerError::Bind(e) => write!(f, "cannot listen: {e}"),
+            ServerError::StatsLog(e) => write!(f, "cannot open --stats-log: {e}"),
         }
     }
 }
@@ -82,6 +87,8 @@ struct Shared {
 }
 
 /// `names[0]` is the advertised model id; the rest are accepted aliases.
+/// With `stats_log`, one JSON line of token counts per finished request is
+/// appended there.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     model: Model,
@@ -92,14 +99,19 @@ pub fn serve(
     ctx: usize,
     addr: &str,
     draft: usize,
+    stats_log: Option<&Path>,
 ) -> Result<(), ServerError> {
+    let stats = stats_log
+        .map(stats::open)
+        .transpose()
+        .map_err(ServerError::StatsLog)?;
     let listener = TcpListener::bind(addr).map_err(ServerError::Bind)?;
     let (tx, rx) = channel();
     let tok = Arc::new(tok);
     let grammar = tok
         .eos
         .and_then(|eos| Grammar::new(Arc::clone(&tok), eos).ok());
-    thread::spawn(move || worker(model, tok, grammar, ctx, draft, rx));
+    thread::spawn(move || worker(model, tok, grammar, ctx, draft, stats, rx));
     let name = names.remove(0);
     let shared = Arc::new(Shared {
         name,
@@ -139,17 +151,46 @@ struct Live {
     input: u32,
     prompt_tokens: usize,
     cached: usize,
+    shared_from: Option<usize>,
     admitted: Instant,
     decoding: Option<Instant>,
     drafts: Vec<u32>,
+    stats: Option<Sender<Stat>>,
 }
 
 impl Live {
-    fn log(&self, end: &str) {
+    /// Prefill and decode seconds so far.
+    fn times(&self) -> (f64, f64) {
         let now = Instant::now();
         let first = self.decoding.unwrap_or(now);
-        let prefill = first.duration_since(self.admitted).as_secs_f64();
-        let decode = now.duration_since(first).as_secs_f64();
+        (
+            first.duration_since(self.admitted).as_secs_f64(),
+            now.duration_since(first).as_secs_f64(),
+        )
+    }
+
+    fn record(&mut self, finish: &'static str) {
+        let Some(tx) = &self.stats else { return };
+        let (prefill, decode) = self.times();
+        let _ = tx.send(Stat {
+            unix: now(),
+            seq: self.seq,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached,
+            shared_from: self.shared_from,
+            completion_tokens: self.reply.count,
+            finish,
+            draft_proposed: self.reply.proposed,
+            draft_checked: self.reply.drafts.0,
+            draft_accepted: self.reply.drafts.1,
+            prefill_ms: prefill * 1000.0,
+            decode_ms: decode * 1000.0,
+            ids: mem::take(&mut self.reply.ids),
+        });
+    }
+
+    fn log(&self, end: &str) {
+        let (prefill, decode) = self.times();
         let rate = if decode > 0.0 {
             self.reply.count as f64 / decode
         } else {
@@ -169,15 +210,17 @@ impl Live {
     }
 
     fn done(mut self, finish: Finish) {
-        self.log(match finish {
+        let end = match finish {
             Finish::Stop => "stop",
             Finish::Length => "length",
             Finish::Cancelled => "cancelled",
-        });
+        };
+        self.log(end);
         let (events, i) = (self.job.events.clone(), self.job.index);
         self.reply.flush(finish, &mut |t| {
             events.send(Event::Text(i, t.to_string())).is_ok()
         });
+        self.record(end);
         let _ = self.job.events.send(Event::Done(
             i,
             Ok(Outcome {
@@ -191,8 +234,9 @@ impl Live {
         ));
     }
 
-    fn fail(self, e: &dyn fmt::Display) {
+    fn fail(mut self, e: &dyn fmt::Display) {
         self.log(&format!("error: {e}"));
+        self.record("error");
         let _ = self
             .job
             .events
@@ -257,6 +301,7 @@ fn worker(
     grammar: Option<Grammar>,
     ctx: usize,
     draft: usize,
+    stats: Option<Sender<Stat>>,
     jobs: Receiver<Job>,
 ) {
     let mut session = Session::new(model);
@@ -308,11 +353,13 @@ fn worker(
                         input: w.ids[w.ids.len() - 1],
                         prompt_tokens: w.ids.len(),
                         cached,
+                        shared_from: from,
                         reply: w.reply,
                         job: w.job,
                         admitted: Instant::now(),
                         decoding: None,
                         drafts: Vec::new(),
+                        stats: stats.clone(),
                     });
                 }
                 Err(e) => {
