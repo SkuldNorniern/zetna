@@ -640,10 +640,12 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "zen-window-handle"
 version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 
 [[package]]
 name = "zengpu-cuda"
-version = "0.0.1"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 dependencies = [
  "cc",
  "cuda-oxide",
@@ -653,22 +655,25 @@ dependencies = [
 
 [[package]]
 name = "zengpu-hal"
-version = "0.0.1"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 dependencies = [
  "zen-window-handle",
 ]
 
 [[package]]
 name = "zengpu-hip"
-version = "0.0.1"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 dependencies = [
  "log",
  "zengpu-hal",
 ]
 
 [[package]]
-name = "zengpu-spirv"
-version = "0.0.1"
+name = "zengpu-shader"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 dependencies = [
  "zengpu-hal",
  "zengpu-zsl",
@@ -676,11 +681,13 @@ dependencies = [
 
 [[package]]
 name = "zengpu-spv"
-version = "0.0.1"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 
 [[package]]
 name = "zengpu-vulkan"
-version = "0.0.1"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 dependencies = [
  "ash",
  "log",
@@ -692,7 +699,16 @@ dependencies = [
 
 [[package]]
 name = "zengpu-zsl"
-version = "0.0.1"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
+dependencies = [
+ "zengpu-zslc",
+]
+
+[[package]]
+name = "zengpu-zslc"
+version = "0.1.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=62363ba5b56b63d8f1e58c8dd1b686a2d387d51b#62363ba5b56b63d8f1e58c8dd1b686a2d387d51b"
 
 [[package]]
 name = "zerocopy"
@@ -725,7 +741,7 @@ dependencies = [
  "zengpu-cuda",
  "zengpu-hal",
  "zengpu-hip",
- "zengpu-spirv",
+ "zengpu-shader",
  "zengpu-vulkan",
 ]
 

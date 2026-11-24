@@ -8,7 +8,7 @@ use zengpu_hal::{
     ComputePipelineDesc, DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
     ShaderDesc, ShaderHandle, Submission,
 };
-use zengpu_spirv::ZslShader;
+use zengpu_shader::ZslShader;
 
 use super::engine::KvFormat;
 use super::layers::{Moe, MoeScratch};

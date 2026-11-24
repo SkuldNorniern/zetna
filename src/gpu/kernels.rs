@@ -1,4 +1,4 @@
-use zengpu_spirv::{ZslShader, zsl};
+use zengpu_shader::{ZslShader, zsl};
 
 pub(super) const HIP: &str = concat!(
     include_str!("../../kernels/hip/common.hip"),

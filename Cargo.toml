@@ -10,9 +10,9 @@ authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
 
 [features]
 default = ["hip", "vulkan"]
-gpu = ["dep:zengpu-spirv"]
-hip = ["gpu", "dep:zengpu-hip", "zengpu-spirv/hip"]
-cuda = ["gpu", "dep:zengpu-cuda", "zengpu-spirv/cuda"]
+gpu = ["dep:zengpu-shader"]
+hip = ["gpu", "dep:zengpu-hip", "zengpu-shader/hip"]
+cuda = ["gpu", "dep:zengpu-cuda", "zengpu-shader/cuda"]
 vulkan = ["dep:zengpu-vulkan"]
 
 [dependencies]
@@ -20,11 +20,11 @@ llguidance = "1.9.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "serde"] }
 serde_json = "1.0.154"
 toktrie = "1.9.1"
-zengpu-hal = { path = "../../../Repository/ZenGPU/zengpu-hal" }
-zengpu-cuda = { path = "../../../Repository/ZenGPU/zengpu-cuda", optional = true }
-zengpu-hip = { path = "../../../Repository/ZenGPU/zengpu-hip", optional = true }
-zengpu-vulkan = { path = "../../../Repository/ZenGPU/zengpu-vulkan", optional = true }
-zengpu-spirv = { path = "../../../Repository/ZenGPU/zengpu-spirv", default-features = false, optional = true }
+zengpu-hal = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "62363ba5b56b63d8f1e58c8dd1b686a2d387d51b" }
+zengpu-cuda = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "62363ba5b56b63d8f1e58c8dd1b686a2d387d51b", optional = true }
+zengpu-hip = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "62363ba5b56b63d8f1e58c8dd1b686a2d387d51b", optional = true }
+zengpu-vulkan = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "62363ba5b56b63d8f1e58c8dd1b686a2d387d51b", optional = true }
+zengpu-shader = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "62363ba5b56b63d8f1e58c8dd1b686a2d387d51b", default-features = false, optional = true }
 
 [lints.clippy]
 absolute_paths = "deny"
