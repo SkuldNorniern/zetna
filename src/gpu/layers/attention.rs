@@ -8,8 +8,6 @@ use crate::arch::Attention;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 
-pub(in crate::gpu) const MAX_SPLITS: u32 = 64;
-
 pub(in crate::gpu) struct AttnWeights {
     pub spec: Attention,
     q: Weight,
@@ -380,7 +378,7 @@ pub(in crate::gpu) fn attention(
     };
     if rows > 0 {
         let span = if a.window > 0 { len.min(a.window) } else { len };
-        let most = (MAX_SPLITS * MAX_ROWS as u32 / rows).clamp(1, MAX_SPLITS);
+        let most = (k.spread * MAX_ROWS as u32 / rows).clamp(1, k.spread);
         let split = span.div_ceil(most).next_multiple_of(32).max(32);
         let splits = span.div_ceil(split);
         let (pipe, g) = k.decode(a.d, a.group, a.format);

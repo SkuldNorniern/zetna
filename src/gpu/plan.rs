@@ -18,7 +18,9 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 use crate::quant::dequantize;
 
-pub(super) const ARGMAX_GROUPS: u32 = 64;
+/// Work groups to spread one row of split work over when the device does
+/// not report its compute units.
+const SPREAD_UNKNOWN: u32 = 64;
 /// Most sequences decoding together.
 pub const MAX_BATCH: usize = 8;
 /// Most rows one decode step carries: every sequence's token and drafts.
@@ -47,6 +49,9 @@ pub(super) struct Weight {
 /// Owns every buffer, shader and pipeline it made and frees them on drop.
 pub(super) struct Gpu {
     pub device: Arc<dyn GpuDevice>,
+    /// Work groups one row of split attention or argmax spreads over, two
+    /// per compute unit.
+    pub spread: u32,
     /// Largest k-quant weight row, in elements, for the f16 activation scratch.
     pub cols: usize,
     buffers: Vec<BufferHandle>,
@@ -56,8 +61,13 @@ pub(super) struct Gpu {
 
 impl Gpu {
     pub fn new(device: Arc<dyn GpuDevice>) -> Self {
+        let spread = match device.limits().compute_units {
+            0 => SPREAD_UNKNOWN,
+            cu => (2 * cu).next_power_of_two().clamp(16, 256),
+        };
         Self {
             device,
+            spread,
             cols: 0,
             buffers: Vec::new(),
             pipelines: Vec::new(),
@@ -240,7 +250,7 @@ impl Gpu {
         at: BufferHandle,
         rows: usize,
     ) -> Result<Vec<(f32, u32)>, GpuError> {
-        let g = ARGMAX_GROUPS as usize;
+        let g = self.spread as usize;
         let n = (g * rows * 4) as u64;
         let best = self.device.read_buffer(best, 0, n)?;
         let at = self.device.read_buffer(at, 0, n)?;
@@ -315,6 +325,7 @@ pub(super) struct Matmul {
 
 pub(super) struct Kernels {
     pub hip: ShaderHandle,
+    pub spread: u32,
     mm: HashMap<GgmlType, Matmul>,
     to_f16: PipelineHandle,
     quantize_q8: PipelineHandle,
@@ -401,6 +412,7 @@ impl Kernels {
             }
         }
         Ok(Self {
+            spread: gpu.spread,
             hip,
             mm,
             to_f16: gpu.pipe(hip, "to_f16", 256)?,
@@ -970,16 +982,13 @@ impl<'a> Plan<'a> {
         vocab: u32,
         rows: u32,
     ) {
-        let per = vocab.div_ceil(ARGMAX_GROUPS);
+        let groups = self.k.spread;
+        let per = vocab.div_ceil(groups);
         self.launch(
             self.k.argmax,
             &[logits, best, at],
-            vec![
-                Scalar::U32(vocab),
-                Scalar::U32(per),
-                Scalar::U32(ARGMAX_GROUPS),
-            ],
-            [ARGMAX_GROUPS, rows, 1],
+            vec![Scalar::U32(vocab), Scalar::U32(per), Scalar::U32(groups)],
+            [groups, rows, 1],
         );
     }
 }

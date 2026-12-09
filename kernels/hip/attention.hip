@@ -86,8 +86,7 @@ extern "C" __global__ __launch_bounds__(128) void attention(
 
 extern "C" __global__ __launch_bounds__(128) void attention_combine(
     const float* part, float* out, unsigned int d, unsigned int heads, unsigned int splits) {
-    __shared__ float wz[64];
-    __shared__ float total;
+    __shared__ float top, total;
     unsigned int h = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
     const float* src = part + (size_t)(r * heads + h) * splits * (d + 2);
     if (tid < 32) {
@@ -97,18 +96,22 @@ extern "C" __global__ __launch_bounds__(128) void attention_combine(
         float l = 0.f;
         for (unsigned int z = tid; z < splits; z += 32) {
             float mz = src[z * (d + 2)];
-            float w = mz == -ZINF ? 0.f : __expf(mz - m);
-            wz[z] = w;
-            l += src[z * (d + 2) + 1] * w;
+            l += mz == -ZINF ? 0.f : src[z * (d + 2) + 1] * __expf(mz - m);
         }
         for (int off = 16; off > 0; off >>= 1) l += SHFL_XOR(l, off, 32);
-        if (tid == 0) total = l;
+        if (tid == 0) {
+            top = m;
+            total = l;
+        }
     }
     __syncthreads();
-    float inv = 1.f / total;
+    float m = top, inv = 1.f / total;
     for (unsigned int i = tid; i < d; i += 128) {
         float a = 0.f;
-        for (unsigned int z = 0; z < splits; ++z) a += src[z * (d + 2) + 2 + i] * wz[z];
+        for (unsigned int z = 0; z < splits; ++z) {
+            float mz = src[z * (d + 2)];
+            if (mz != -ZINF) a += src[z * (d + 2) + 2 + i] * __expf(mz - m);
+        }
         out[((size_t)r * heads + h) * d + i] = a * inv;
     }
 }

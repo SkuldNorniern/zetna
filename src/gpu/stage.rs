@@ -6,11 +6,11 @@ use zengpu_hal::{BufferHandle, GpuDevice, GpuError, Scalar};
 
 use super::GpuModelError;
 use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};
-use super::layers::attention::{MAX_SPLITS, QSA_DIM};
+use super::layers::attention::QSA_DIM;
 use super::layers::deltanet::spec_slot;
 use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
-use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_ROWS, Plan, Weight};
+use super::plan::{Gpu, Kernels, MAX_ROWS, Plan, Weight};
 use crate::arch::{ArchSpec, Ffn, Mixer};
 use crate::gguf::GgufFile;
 
@@ -378,9 +378,9 @@ impl Stage {
             ids: gpu.buffer(rows(1))?,
             meta: gpu.buffer(rows(2))?,
             groups: gpu.buffer((MAX_ROWS + 1) * 2 * 4)?,
-            part: gpu.buffer(MAX_ROWS * heads_part.max(1) * MAX_SPLITS as usize * 4)?,
-            best: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
-            best_at: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
+            part: gpu.buffer(MAX_ROWS * heads_part.max(1) * gpu.spread as usize * 4)?,
+            best: gpu.buffer(MAX_ROWS * gpu.spread as usize * 4)?,
+            best_at: gpu.buffer(MAX_ROWS * gpu.spread as usize * 4)?,
             logits: gpu.buffer(MAX_ROWS * c.vocab * 4)?,
             hcn: gpu.buffer(some(if st > 1 { wide } else { 0 }))?,
             hlo: gpu.buffer(some(if st > 1 { rank + st } else { 0 }))?,
