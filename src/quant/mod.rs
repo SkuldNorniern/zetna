@@ -36,6 +36,7 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::F16
             | GgmlType::Bf16
             | GgmlType::Q8_0
+            | GgmlType::Q5_0
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
@@ -61,6 +62,7 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), Qua
         GgmlType::F16 => |b, y| y[0] = f16_to_f32(u16::from_le_bytes([b[0], b[1]])),
         GgmlType::Bf16 => |b, y| y[0] = bf16_to_f32(u16::from_le_bytes([b[0], b[1]])),
         GgmlType::Q8_0 => q8_0,
+        GgmlType::Q5_0 => q5_0,
         GgmlType::Q4K => q4_k,
         GgmlType::Q5K => q5_k,
         GgmlType::Q6K => q6_k,
@@ -82,6 +84,18 @@ fn q8_0(b: &[u8], y: &mut [f32]) {
     let d = f16_at(b, 0);
     for (y, &q) in y.iter_mut().zip(&b[2..34]) {
         *y = d * f32::from(q as i8);
+    }
+}
+
+/// `d: f16, qh: u32, qs: [u8; 16]`: low nibbles are elements 0..16, high nibbles 16..32.
+fn q5_0(b: &[u8], y: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+    for (j, &q) in b[6..22].iter().enumerate() {
+        let lo = (q & 0xF) | (((qh >> j) & 1) as u8) << 4;
+        let hi = (q >> 4) | (((qh >> (j + 16)) & 1) as u8) << 4;
+        y[j] = d * f32::from(i16::from(lo) - 16);
+        y[j + 16] = d * f32::from(i16::from(hi) - 16);
     }
 }
 
@@ -205,6 +219,7 @@ mod tests {
     fn matches_llama_cpp_reference() {
         let cases = [
             ("q8_0", GgmlType::Q8_0),
+            ("q5_0", GgmlType::Q5_0),
             ("q4_k", GgmlType::Q4K),
             ("q5_k", GgmlType::Q5K),
             ("q6_k", GgmlType::Q6K),

@@ -155,6 +155,27 @@ impl GgufFile {
         self.file.read_exact_at(dst, tensor.offset)?;
         Ok(())
     }
+
+    /// `dst.len()` bytes of `tensor` starting `at` bytes into its data.
+    pub fn read_tensor_at(
+        &self,
+        tensor: &TensorInfo,
+        at: u64,
+        dst: &mut [u8],
+    ) -> Result<(), GgufError> {
+        match at.checked_add(dst.len() as u64) {
+            Some(end) if end <= tensor.size => {}
+            _ => {
+                return Err(GgufError::BufferSize {
+                    tensor: tensor.name.clone(),
+                    expected: tensor.size,
+                    got: at.saturating_add(dst.len() as u64),
+                });
+            }
+        }
+        self.file.read_exact_at(dst, tensor.offset + at)?;
+        Ok(())
+    }
 }
 
 fn validate_tensors(
