@@ -763,7 +763,7 @@ impl<'a> Plan<'a> {
                 Scalar::U32(pairs),
                 Scalar::U32(blocks),
             ],
-            [rows.div_ceil(16), m.experts, 1],
+            [rows.div_ceil(16 * moe_rows_per_wave(cols)), m.experts, 1],
         );
     }
 
@@ -946,5 +946,17 @@ impl<'a> Plan<'a> {
             ],
             [ARGMAX_GROUPS, rows, 1],
         );
+    }
+}
+
+/// Rows one wave of `moe_gemv` covers per output row pair, matching
+/// `moe_span` in `moe.hip` for 64-value units.
+fn moe_rows_per_wave(cols: u32) -> u32 {
+    let units = cols / 64;
+    32 / match units {
+        32.. => 32,
+        16.. => 16,
+        8.. => 8,
+        _ => 4,
     }
 }

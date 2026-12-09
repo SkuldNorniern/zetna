@@ -151,26 +151,33 @@ extern "C" __global__ __launch_bounds__(256) void moe_gather(
     y[i] = x[(size_t)(order[s] / k) * h + j];
 }
 
+/// Lanes that share one row: as many as the row has units, from 4 to 32.
+__device__ __forceinline__ unsigned int moe_span(unsigned int units) {
+    return units >= 32 ? 32 : units >= 16 ? 16 : units >= 8 ? 8 : 4;
+}
+
 /// Expert `blockIdx.y` over its run of sorted pairs in `xq` (`total` pairs of
 /// `cols` int8 values, then their block scales), `R` pairs per pass.
 template <int T, int R, int W>
 __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y,
                          const unsigned int* start, unsigned int rows, unsigned int cols,
                          unsigned int total, unsigned int expert_bytes) {
-    unsigned int e = blockIdx.y, g = threadIdx.x / 32, lane = threadIdx.x & 31;
+    unsigned int e = blockIdx.y, g = threadIdx.x / 32;
     unsigned int s0 = start[e], c = start[e + 1] - s0;
     if (c == 0) return;
     const unsigned char* we = w + (size_t)e * expert_bytes;
-    unsigned int row0 = blockIdx.x * 8 * W + g * W;
+    unsigned int units = cols / Q8Unit<T>::ELEMS;
+    unsigned int span = moe_span(units), per = 32 / span;
+    unsigned int lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
+    unsigned int row0 = ((blockIdx.x * 8 + g) * per + sub) * W;
     if (row0 >= rows) return;
     const float2* xd_all = (const float2*)(xq + (size_t)total * cols);
-    unsigned int units = cols / Q8Unit<T>::ELEMS;
     for (unsigned int i0 = 0; i0 < c; i0 += R) {
         unsigned int n = min((unsigned int)R, c - i0);
         const signed char* xr = xq + (size_t)(s0 + i0) * cols;
         const float2* xdr = xd_all + (size_t)(s0 + i0) * cols / 32;
         float acc[W][R] = {};
-        for (unsigned int u = lane; u < units; u += 32) {
+        for (unsigned int u = lane; u < units; u += span) {
             Q8Unit<T> wv[W];
             for (int w2 = 0; w2 < W; ++w2)
                 wv[w2].load(row_ptr<T>(we, min(row0 + w2, rows - 1), cols), u);
@@ -184,7 +191,7 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
             if (i >= (int)n) break;
             for (int w2 = 0; w2 < W; ++w2) {
                 float t = acc[w2][i];
-                for (int off = 16; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
+                for (unsigned int off = span / 2; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
                 if (lane == 0 && row0 + w2 < rows)
                     y[(size_t)(s0 + i0 + i) * rows + row0 + w2] = t;
             }
