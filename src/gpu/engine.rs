@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, ptr};
 
-use zengpu_hal::{GpuDevice, Submission};
+use zengpu_hal::{GpuDevice, GpuError, ReadSubmission, Submission};
 
 use super::GpuModelError;
 use super::layers::Layer;
@@ -889,12 +889,11 @@ impl Engine {
             }
             return Ok(took);
         }
-        let h = self.spec.residual();
         let mut alive = groups.clone().map(|g| !g.is_empty());
         let active = |groups: &[Vec<(usize, u32)>; 2], alive: [bool; 2], g: usize, took: usize| {
             open(took) && (!groups[g].is_empty() || (rest(took).is_some() && alive.contains(&true)))
         };
-        let mut on0: Option<(usize, Step, Submission)> = None;
+        let mut on0: Option<(usize, Step, Queued)> = None;
         let g = usize::from(groups[0].is_empty());
         if active(&groups, alive, g, took) {
             on0 = self
@@ -903,14 +902,9 @@ impl Engine {
             took += on0.as_ref().map_or(0, |o| o.1.took);
             groups[g].clear();
         }
-        while let Some((g, step, sub)) = on0.take() {
-            sub.wait(Duration::MAX)?;
-            let n = step.chunk.ids.len();
-            let first = &self.stages[0];
-            let x = first
-                .gpu
-                .device
-                .read_buffer(first.s.x, 0, (n * h * 4) as u64)?;
+        while let Some((g, step, mut sub)) = on0.take() {
+            let x = sub.take_x()?;
+            drop(sub);
             let sub1 = self.submit_stage(1, &step.chunk, Some(&x))?;
             let other = 1 - g;
             if active(&groups, alive, other, took) {
@@ -973,7 +967,7 @@ impl Engine {
         &mut self,
         rows: &[(usize, u32)],
         fill: Option<Fill<'_>>,
-    ) -> Result<Option<(Step, Submission)>, GpuModelError> {
+    ) -> Result<Option<(Step, Queued)>, GpuModelError> {
         let step = match self.prepare(rows, fill) {
             Err(GpuModelError::KvFull) => return Ok(None),
             r => r?,
@@ -1189,27 +1183,34 @@ impl Engine {
         Ok(subs)
     }
 
-    /// Queue `ch` on stage `si`, fed `x` from the stage before it.
+    /// Queue `ch` on stage `si`, fed `x` from the stage before it. Inputs go
+    /// up as async writes the device orders before the pass, and a stage
+    /// with one after it reads its residual rows back behind the pass.
     fn submit_stage(
         &self,
         si: usize,
         ch: &Chunk,
         x: Option<&[u8]>,
-    ) -> Result<Submission, GpuModelError> {
+    ) -> Result<Queued, GpuModelError> {
         let st = &self.stages[si];
         self.sync_table(st)?;
         let d = &st.gpu.device;
+        let mut writes = Vec::with_capacity(5);
+        let mut put = |buf, data: &[u8]| -> Result<(), GpuError> {
+            writes.push(d.submit_write_buffer(0, buf, 0, data)?);
+            Ok(())
+        };
         match x {
-            Some(x) => d.write_buffer(st.s.x, 0, x)?,
-            None => d.write_buffer(st.s.ids, 0, &bytes(&ch.ids))?,
+            Some(x) => put(st.s.x, x)?,
+            None => put(st.s.ids, &bytes(&ch.ids))?,
         }
-        d.write_buffer(st.s.meta, 0, &bytes(&ch.meta))?;
-        d.write_buffer(st.s.groups, 0, &bytes(&ch.groups))?;
+        put(st.s.meta, &bytes(&ch.meta))?;
+        put(st.s.groups, &bytes(&ch.groups))?;
         if let (Some(m), Some(e)) = (&st.mtp, &ch.embeds) {
-            d.write_buffer(m.e, 0, e)?;
+            put(m.e, e)?;
         }
         if let (true, Some(rows)) = (st.layers.iter().any(|l| l.ple.is_some()), &ch.ple) {
-            d.write_buffer(st.s.ple, 0, rows)?;
+            put(st.s.ple, rows)?;
         }
         let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
         plan.half = st.half;
@@ -1221,7 +1222,14 @@ impl Engine {
         if let Some((seq, slot)) = ch.snap {
             st.snap_copy(&mut plan, Loc::Live(seq), Loc::Snap(seq, slot));
         }
-        Ok(st.gpu.submit_async(&plan.ops)?)
+        let run = st.gpu.submit_async(&plan.ops)?;
+        let x = if si + 1 < self.stages.len() {
+            let len = (ch.ids.len() * self.spec.residual() * 4) as u64;
+            Some(d.submit_read_buffer(0, st.s.x, 0, len)?)
+        } else {
+            None
+        };
+        Ok(Queued { run, writes, x })
     }
 
     /// Whether `pipeline` overlaps two groups across devices.
@@ -1475,10 +1483,9 @@ impl Engine {
     }
 
     fn run(&mut self, chunks: Vec<Chunk>) -> Result<(), GpuModelError> {
-        let h = self.spec.residual();
         self.upload_table()?;
-        let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
-        let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {
+        let mut pending: Vec<Option<Queued>> = self.stages.iter().map(|_| None).collect();
+        let finish = |sub: &mut Option<Queued>| -> Result<(), GpuModelError> {
             if let Some(s) = sub.take() {
                 s.wait(Duration::MAX)?;
             }
@@ -1486,18 +1493,14 @@ impl Engine {
         };
         let mut heads = Vec::new();
         for ch in &chunks {
-            let n = ch.ids.len();
             for si in 0..self.stages.len() {
-                let x = if si == 0 {
-                    None
-                } else {
-                    finish(&mut pending[si - 1])?;
-                    let prev = &self.stages[si - 1];
-                    Some(
-                        prev.gpu
-                            .device
-                            .read_buffer(prev.s.x, 0, (n * h * 4) as u64)?,
-                    )
+                let x = match si {
+                    0 => None,
+                    _ => {
+                        let x = pending[si - 1].as_mut().map(Queued::take_x).transpose()?;
+                        finish(&mut pending[si - 1])?;
+                        x
+                    }
                 };
                 finish(&mut pending[si])?;
                 pending[si] = Some(self.submit_stage(si, ch, x.as_deref())?);
@@ -1514,5 +1517,31 @@ impl Engine {
             sub.wait(Duration::MAX)?;
         }
         Ok(())
+    }
+}
+
+/// A stage pass in flight: its kernels, the input writes it waits on, and
+/// the readback of its residual rows for the next stage.
+struct Queued {
+    run: Submission,
+    writes: Vec<Submission>,
+    x: Option<ReadSubmission>,
+}
+
+impl Queued {
+    fn wait(&self, timeout: Duration) -> Result<(), GpuError> {
+        self.run.wait(timeout)?;
+        for w in &self.writes {
+            w.wait(timeout)?;
+        }
+        Ok(())
+    }
+
+    /// The residual rows the pass leaves, once it is done.
+    fn take_x(&mut self) -> Result<Vec<u8>, GpuModelError> {
+        match self.x.take() {
+            Some(x) => Ok(x.into_bytes()?),
+            None => Err(GpuModelError::Gpu(GpuError::DeviceLost)),
+        }
     }
 }
