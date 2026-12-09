@@ -16,6 +16,7 @@ use super::{GpuModelError, kernels};
 use crate::arch::Act;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
+use crate::quant::dequantize;
 
 pub(super) const ARGMAX_GROUPS: u32 = 64;
 /// Most sequences decoding together.
@@ -101,7 +102,15 @@ impl Gpu {
         let mut raw = vec![0u8; t.size as usize];
         g.read_tensor(t, &mut raw)?;
         if let Some(r) = rows {
-            let row = raw.len() / t.dims.get(1).copied().unwrap_or(1).max(1) as usize;
+            let count = t.dims.get(1).copied().unwrap_or(1).max(1);
+            if r.start > r.end || r.end as u64 > count {
+                return Err(ModelError::Tensor {
+                    name: name.to_string(),
+                    expected: vec![t.dims[0], r.end as u64],
+                }
+                .into());
+            }
+            let row = raw.len() / count as usize;
             raw = raw[r.start * row..r.end * row].to_vec();
         }
         raw.resize(raw.len().next_multiple_of(4), 0);
@@ -111,6 +120,30 @@ impl Gpu {
             self.cols = self.cols.max(t.dims[0] as usize);
         }
         Ok(Weight { buf, ty: t.ty })
+    }
+
+    /// A tensor of any type the CPU can decode, as f32.
+    pub fn upload_decoded(
+        &mut self,
+        g: &GgufFile,
+        name: &str,
+    ) -> Result<BufferHandle, GpuModelError> {
+        let t = g.tensor(name).ok_or_else(|| ModelError::Tensor {
+            name: name.to_string(),
+            expected: Vec::new(),
+        })?;
+        let mut raw = vec![0u8; t.size as usize];
+        g.read_tensor(t, &mut raw)?;
+        let count: u64 = t.dims.iter().product();
+        let mut out = vec![0f32; count as usize];
+        dequantize(t.ty, &raw, &mut out).map_err(|_| GpuModelError::Tensor {
+            name: name.to_string(),
+            ty: t.ty,
+        })?;
+        let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buf = self.buffer(bytes.len())?;
+        self.device.write_buffer(buf, 0, &bytes)?;
+        Ok(buf)
     }
 
     pub fn upload_f32(&mut self, g: &GgufFile, name: &str) -> Result<BufferHandle, GpuModelError> {

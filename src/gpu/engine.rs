@@ -8,6 +8,7 @@ use zengpu_hal::{GpuDevice, Submission};
 
 use super::GpuModelError;
 use super::layers::Layer;
+use super::ngram::HostNgram;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
 use super::stage::{Loc, Shape, Stage, ring_tokens};
 use crate::arch::ArchSpec;
@@ -141,6 +142,7 @@ pub struct Engine {
     restore: Vec<(usize, usize, usize)>,
     /// Sequence holding each deep-draft lane.
     lanes: [Option<usize>; DEEP_LANES],
+    ngram: Option<HostNgram>,
 }
 
 /// Draft rows per sequence and pass the recurrent state can roll back.
@@ -161,11 +163,15 @@ impl HostEmbed {
         let mut out = vec![0f32; tokens.len() * self.hidden];
         for (t, dst) in tokens.iter().zip(out.chunks_exact_mut(self.hidden)) {
             let at = *t as usize * self.row;
-            dequantize(self.ty, &self.raw[at..at + self.row], dst).map_err(|_| {
-                GpuModelError::Tensor {
+            let Some(src) = self.raw.get(at..at + self.row) else {
+                return Err(GpuModelError::Tensor {
                     name: "token_embd.weight".into(),
                     ty: self.ty,
-                }
+                });
+            };
+            dequantize(self.ty, src, dst).map_err(|_| GpuModelError::Tensor {
+                name: "token_embd.weight".into(),
+                ty: self.ty,
             })?;
         }
         Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
@@ -192,6 +198,8 @@ struct Seq {
     /// Next position whose MTP row has not run.
     mtp_next: usize,
     last: Option<Last>,
+    /// Tokens fed so far, for the n-gram embeddings.
+    tokens: Vec<u32>,
 }
 
 /// Next token of every decoded row, and their logits when asked for.
@@ -209,12 +217,23 @@ struct Chunk {
     meta: Vec<u32>,
     groups: Vec<u32>,
     embeds: Option<Vec<u8>>,
+    /// Gathered n-gram embedding rows.
+    ple: Option<Vec<u8>>,
     shape: Shape,
     snap: Option<(usize, usize)>,
     /// Rollbacks of this chunk's sequences to apply first.
     restore: Vec<(usize, usize, usize)>,
     /// Shared pages to copy before this chunk writes them.
     copies: Vec<(u32, u32)>,
+}
+
+/// Where an MTP row's hidden input comes from: its sequence's saved state,
+/// a row of the last decode pass, or a row of the previous MTP pass.
+#[derive(Clone, Copy)]
+enum Src {
+    Saved,
+    Main,
+    Draft,
 }
 
 /// A prepared decode pass.
@@ -422,6 +441,7 @@ impl Engine {
             st.alloc_kv(pages)?;
         }
         let recurrent = c.recurrent();
+        let c_ple = c.ple.clone();
         let reach = c
             .attention()
             .filter_map(|a| a.window)
@@ -444,6 +464,7 @@ impl Engine {
             reach,
             restore: Vec::new(),
             lanes: [None; DEEP_LANES],
+            ngram: c_ple.map(|p| HostNgram::open(g, &p)).transpose()?,
             seqs: (0..seqs)
                 .map(|_| Seq {
                     pos: 0,
@@ -452,6 +473,7 @@ impl Engine {
                     marks: Vec::new(),
                     mtp_next: 0,
                     last: None,
+                    tokens: Vec::new(),
                 })
                 .collect(),
         };
@@ -608,10 +630,13 @@ impl Engine {
             }
             st.gpu.submit(&plan.ops)?;
         }
+        let known = self.seqs[donor].tokens.len().min(point);
+        let tokens = self.seqs[donor].tokens[..known].to_vec();
         let s = &mut self.seqs[seq];
         s.pos = point;
         s.mtp_next = point;
         s.snaps[0] = Some(point);
+        s.tokens = tokens;
         Ok(())
     }
 
@@ -673,26 +698,20 @@ impl Engine {
         s.snaps = [None; SNAPSHOTS];
         s.mtp_next = 0;
         s.last = None;
+        s.tokens.clear();
         self.restore.retain(|r| r.0 != seq);
         self.shrink(seq);
         for st in &self.stages {
             if let Some(m) = &st.mtp {
-                let hb = (self.spec.hidden * 4) as u64;
                 st.gpu
                     .device
-                    .write_buffer(m.h, seq as u64 * hb, &vec![0u8; hb as usize])?;
+                    .write_buffer(m.h, seq as u64 * m.hb, &vec![0u8; m.hb as usize])?;
             }
-            for n in st.layers.iter().filter_map(Layer::delta) {
-                let d = &st.gpu.device;
-                d.write_buffer(
-                    n.hist,
-                    seq as u64 * n.hist_bytes,
-                    &vec![0u8; n.hist_bytes as usize],
-                )?;
-                d.write_buffer(
-                    n.state,
-                    seq as u64 * n.state_bytes,
-                    &vec![0u8; n.state_bytes as usize],
+            for r in st.layers.iter().flat_map(Layer::states) {
+                st.gpu.device.write_buffer(
+                    r.live,
+                    seq as u64 * r.bytes,
+                    &vec![0u8; r.bytes as usize],
                 )?;
             }
         }
@@ -759,7 +778,16 @@ impl Engine {
                 Some(e) => Some(e.rows(&ids)?),
                 None => None,
             };
+            let ple = match &mut self.ngram {
+                Some(ng) => {
+                    let mut out = Vec::new();
+                    ng.gather(&mut self.seqs[seq].tokens, start + at, &ids, &mut out)?;
+                    Some(out)
+                }
+                None => None,
+            };
             chunks.push(Chunk {
+                ple,
                 meta: (pos0..pos0 + (end - at) as u32)
                     .flat_map(|p| [p, seq as u32])
                     .collect(),
@@ -861,7 +889,7 @@ impl Engine {
             }
             return Ok(took);
         }
-        let h = self.spec.hidden;
+        let h = self.spec.residual();
         let mut alive = groups.clone().map(|g| !g.is_empty());
         let active = |groups: &[Vec<(usize, u32)>; 2], alive: [bool; 2], g: usize, took: usize| {
             open(took) && (!groups[g].is_empty() || (rest(took).is_some() && alive.contains(&true)))
@@ -996,6 +1024,13 @@ impl Engine {
         }
         let len = runs.iter().map(|&(s, _, m)| self.seqs[s].pos + m).max();
         let mut ids: Vec<u32> = rows.iter().map(|&(_, t)| t).collect();
+        let mut ple = self.ngram.as_ref().map(|_| Vec::new());
+        if let (Some(ng), Some(out)) = (&mut self.ngram, &mut ple) {
+            for &(s, first, m) in &runs {
+                let seq = &mut self.seqs[s];
+                ng.gather(&mut seq.tokens, seq.pos, &ids[first..first + m], out)?;
+            }
+        }
         let mut seqs: Vec<usize> = runs.iter().map(|r| r.0).collect();
         let (mut prefill, mut snap, mut embeds, mut took) = (None, None, None, 0);
         let room = |e: &Self, seq: usize| {
@@ -1015,6 +1050,9 @@ impl Engine {
                 meta.extend([p as u32, f.seq as u32]);
             }
             ids.extend_from_slice(&f.tokens[..end]);
+            if let (Some(ng), Some(out)) = (&mut self.ngram, &mut ple) {
+                ng.gather(&mut self.seqs[f.seq].tokens, start, &f.tokens[..end], out)?;
+            }
             embeds = match &self.embed {
                 Some(e) => Some(e.rows(&f.tokens[..end])?),
                 None => None,
@@ -1048,6 +1086,7 @@ impl Engine {
                     mtp: embeds.is_some(),
                 },
                 embeds,
+                ple,
                 snap,
                 restore,
                 copies: mem::take(&mut self.cow),
@@ -1169,6 +1208,9 @@ impl Engine {
         if let (Some(m), Some(e)) = (&st.mtp, &ch.embeds) {
             d.write_buffer(m.e, 0, e)?;
         }
+        if let (true, Some(rows)) = (st.layers.iter().any(|l| l.ple.is_some()), &ch.ple) {
+            d.write_buffer(st.s.ple, 0, rows)?;
+        }
         let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
         plan.half = st.half;
         st.copy_pages(&mut plan, &ch.copies);
@@ -1242,7 +1284,7 @@ impl Engine {
         if self.embed.is_none() || rows.is_empty() {
             return Ok(out);
         }
-        let hb = (self.spec.hidden * 4) as u64;
+        let hb = (self.spec.residual() * 4) as u64;
         let mut tokens = Vec::new();
         let mut meta = Vec::new();
         let mut prep = Vec::new();
@@ -1264,9 +1306,13 @@ impl Engine {
                 });
                 meta.extend([j as u32, seq as u32]);
                 prep.push(if j > last.pos {
-                    (false, (last.row + j - 1 - last.pos) as u64 * hb, row * hb)
+                    (
+                        Src::Main,
+                        (last.row + j - 1 - last.pos) as u64 * hb,
+                        row * hb,
+                    )
                 } else {
-                    (true, seq as u64 * hb, row * hb)
+                    (Src::Saved, seq as u64 * hb, row * hb)
                 });
             }
             if big_p > last.pos {
@@ -1310,7 +1356,7 @@ impl Engine {
                     continue;
                 }
                 slot[i] = Some(tokens.len());
-                prep.push((false, from as u64 * hb, tokens.len() as u64 * hb));
+                prep.push((Src::Draft, from as u64 * hb, tokens.len() as u64 * hb));
                 tokens.push(d);
                 meta.extend([pos as u32, seq as u32]);
             }
@@ -1329,19 +1375,18 @@ impl Engine {
     }
 
     /// One MTP block pass over `tokens` at `meta`, its hidden inputs copied
-    /// per `(saved, from, to)` byte offsets from each sequence's saved
-    /// hidden state or the last stage's normed rows; `keep_h` saves rows
-    /// as sequences' next saved state. Returns each row's argmax when `head`.
+    /// per `(source, from, to)` byte offsets; `keep_h` saves rows of the
+    /// last decode pass as sequences' next saved state. Returns each row's
+    /// argmax when `head`.
     fn mtp_step(
         &mut self,
         tokens: &[u32],
         meta: &[u32],
-        prep: &[(bool, u64, u64)],
+        prep: &[(Src, u64, u64)],
         keep_h: &[(usize, usize)],
         head: bool,
     ) -> Result<Vec<u32>, GpuModelError> {
         let n = tokens.len();
-        let hb = (self.spec.hidden * 4) as u64;
         let embeds = self
             .embed
             .as_ref()
@@ -1361,14 +1406,17 @@ impl Engine {
         st.gpu.device.write_buffer(m.meta, 0, &bytes(meta))?;
         let mut plan = Plan::new(&st.k, n as u32);
         plan.half = st.half;
-        for &(saved, from, to) in prep {
-            match saved {
-                true => plan.copy_to(m.h, from, m.hin, to, hb),
-                false => plan.copy_to(st.s.normed, from, m.hin, to, hb),
-            }
+        let hb = m.hb;
+        for &(src, from, to) in prep {
+            let buf = match src {
+                Src::Saved => m.h,
+                Src::Main => m.rows,
+                Src::Draft => st.draft_out(cfg),
+            };
+            plan.copy_to(buf, from, m.hin, to, hb);
         }
         for &(seq, from) in keep_h {
-            plan.copy_to(st.s.normed, from as u64 * hb, m.h, seq as u64 * hb, hb);
+            plan.copy_to(m.rows, from as u64 * hb, m.h, seq as u64 * hb, hb);
         }
         st.mtp_block(
             &mut plan,
@@ -1427,7 +1475,7 @@ impl Engine {
     }
 
     fn run(&mut self, chunks: Vec<Chunk>) -> Result<(), GpuModelError> {
-        let h = self.spec.hidden;
+        let h = self.spec.residual();
         self.upload_table()?;
         let mut pending: Vec<Option<Submission>> = self.stages.iter().map(|_| None).collect();
         let finish = |sub: &mut Option<Submission>| -> Result<(), GpuModelError> {

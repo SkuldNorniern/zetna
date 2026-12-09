@@ -2,18 +2,20 @@
 
 pub(super) mod attention;
 pub(super) mod deltanet;
+pub(super) mod hyper;
 
-use zengpu_hal::{BufferHandle, GpuError, PipelineHandle};
+use zengpu_hal::{BufferHandle, GpuError, PipelineHandle, Scalar};
 
 use super::GpuModelError;
 use super::engine::KvFormat;
 use super::kernels;
 use super::plan::{Gpu, Kernels, Plan, Weight};
 use super::stage::Scratch;
-use crate::arch::{Ffn, LayerSpec, Mixer};
+use crate::arch::{ArchSpec, Ffn, LayerSpec, Mixer};
 use crate::gguf::{GgmlType, GgufFile};
 use attention::AttnWeights;
 use deltanet::DeltaWeights;
+use hyper::{Mix, PleWeights};
 
 pub(super) struct MixerKernels {
     pub conv: PipelineHandle,
@@ -24,6 +26,14 @@ pub(super) struct MixerKernels {
     pub sigmoid_gate: PipelineHandle,
     pub delta: PipelineHandle,
     pub mtp_concat: PipelineHandle,
+    pub group_rms: PipelineHandle,
+    pub hc_split: PipelineHandle,
+    pub hc_pre: PipelineHandle,
+    pub hc_post: PipelineHandle,
+    pub hc_spread: PipelineHandle,
+    pub shared_gate: PipelineHandle,
+    pub ple_gate: PipelineHandle,
+    pub ple_conv: PipelineHandle,
 }
 
 impl MixerKernels {
@@ -37,6 +47,14 @@ impl MixerKernels {
             sigmoid_gate: gpu.zsl(&kernels::SIGMOID_GATE, 256)?,
             delta: gpu.pipe(k.hip, "delta_rule_128", 128)?,
             mtp_concat: gpu.zsl(&kernels::MTP_CONCAT, 256)?,
+            group_rms: gpu.zsl(&kernels::GROUP_RMS, 256)?,
+            hc_split: gpu.zsl(&kernels::HC_SPLIT, 256)?,
+            hc_pre: gpu.zsl(&kernels::HC_PRE, 256)?,
+            hc_post: gpu.zsl(&kernels::HC_POST, 256)?,
+            hc_spread: gpu.zsl(&kernels::HC_SPREAD, 256)?,
+            shared_gate: gpu.zsl(&kernels::SHARED_GATE, 256)?,
+            ple_gate: gpu.zsl(&kernels::PLE_GATE, 256)?,
+            ple_conv: gpu.zsl(&kernels::PLE_CONV, 256)?,
         })
     }
 }
@@ -77,7 +95,25 @@ pub(super) enum FfnWeights {
         up: Weight,
         down: Weight,
     },
-    Moe(Moe),
+    Moe(Moe, Option<Shared>),
+}
+
+/// Always-on expert added after the routed ones, scaled by its own gate.
+pub(super) struct Shared {
+    ffn: u32,
+    gate: Weight,
+    up: Weight,
+    down: Weight,
+    /// Gate vector dotted with the normed row.
+    gate_inp: BufferHandle,
+}
+
+/// A per-sequence recurrent buffer, with its draft rollback slots.
+#[derive(Clone, Copy)]
+pub(super) struct State {
+    pub live: BufferHandle,
+    pub spec: BufferHandle,
+    pub bytes: u64,
 }
 
 pub(super) struct Layer {
@@ -89,6 +125,9 @@ pub(super) struct Layer {
     pub mixer: MixerWeights,
     pub ffn: Ffn,
     weights: FfnWeights,
+    /// Hyper-connection mixes before the mixer and before the FFN.
+    pub hyper: Option<[Mix; 2]>,
+    pub ple: Option<PleWeights>,
 }
 
 /// A stacked expert tensor, which the expert gemv reads as Q4_K or Q6_K.
@@ -111,6 +150,7 @@ impl Layer {
     pub fn load(
         gpu: &mut Gpu,
         g: &GgufFile,
+        c: &ArchSpec,
         spec: &LayerSpec,
         i: usize,
         kv: &mut usize,
@@ -144,19 +184,57 @@ impl Layer {
                 up: gpu.upload(g, &name("ffn_up.weight"))?,
                 down: gpu.upload(g, &name("ffn_down.weight"))?,
             },
-            Ffn::Moe { .. } => {
+            Ffn::Moe { shared, .. } => {
                 let router = gpu.upload_f32(g, &name("ffn_gate_inp.weight"))?;
                 let gate = expert_matrix(gpu, g, &name("ffn_gate_exps.weight"))?;
                 let up = expert_matrix(gpu, g, &name("ffn_up_exps.weight"))?;
                 let down = expert_matrix(gpu, g, &name("ffn_down_exps.weight"))?;
-                FfnWeights::Moe(Moe {
-                    experts: spec.ffn.experts() as u32,
-                    router,
-                    gate,
-                    up,
-                    down,
-                })
+                let shared = match shared {
+                    Some(f) => Some(Shared {
+                        ffn: f as u32,
+                        gate: gpu.upload(g, &name("ffn_gate_shexp.weight"))?,
+                        up: gpu.upload(g, &name("ffn_up_shexp.weight"))?,
+                        down: gpu.upload(g, &name("ffn_down_shexp.weight"))?,
+                        gate_inp: gpu.upload_f32(g, &name("ffn_gate_inp_shexp.weight"))?,
+                    }),
+                    None => None,
+                };
+                FfnWeights::Moe(
+                    Moe {
+                        experts: spec.ffn.experts() as u32,
+                        router,
+                        gate,
+                        up,
+                        down,
+                    },
+                    shared,
+                )
             }
+        };
+        let hyper = match &c.hyper {
+            Some(h) => Some([
+                Mix::load(
+                    gpu,
+                    g,
+                    h,
+                    &name("hc_attn_norm.weight"),
+                    &name("hc_attn_down_inject.weight"),
+                    &name("hc_attn_up.weight"),
+                )?,
+                Mix::load(
+                    gpu,
+                    g,
+                    h,
+                    &name("hc_ffn_norm.weight"),
+                    &name("hc_ffn_down_inject.weight"),
+                    &name("hc_ffn_up.weight"),
+                )?,
+            ]),
+            None => None,
+        };
+        let ple = match &c.ple {
+            Some(pl) if pl.layer == i => Some(PleWeights::load(gpu, g, c, pl, &name, seqs)?),
+            _ => None,
         };
         let mut norm = |n: &str| gpu.upload_f32(g, &name(&format!("{n}.weight")));
         Ok(Self {
@@ -172,7 +250,33 @@ impl Layer {
             mixer,
             ffn: spec.ffn.clone(),
             weights,
+            hyper,
+            ple,
         })
+    }
+
+    /// Recurrent buffers the layer keeps per sequence.
+    pub fn states(&self) -> impl Iterator<Item = State> {
+        let delta = self.delta().into_iter().flat_map(|d| {
+            [
+                State {
+                    live: d.hist,
+                    spec: d.spec_hist,
+                    bytes: d.hist_bytes,
+                },
+                State {
+                    live: d.state,
+                    spec: d.spec_state,
+                    bytes: d.state_bytes,
+                },
+            ]
+        });
+        let ple = self.ple.as_ref().map(|p| State {
+            live: p.hist,
+            spec: p.spec_hist,
+            bytes: p.hist_bytes,
+        });
+        delta.chain(ple)
     }
 
     pub fn attention(&self) -> Option<&AttnWeights> {
@@ -190,7 +294,7 @@ impl Layer {
     }
 
     /// FFN of the normed rows into `s.tmp`.
-    pub fn ffn(&self, p: &mut Plan<'_>, s: &Scratch, hidden: u32) {
+    pub fn ffn(&self, p: &mut Plan<'_>, s: &Scratch, mk: &MixerKernels, hidden: u32) {
         match (&self.ffn, &self.weights) {
             (Ffn::Glu { ffn, act }, FfnWeights::Glu { gate, up, down }) => {
                 let ffn = *ffn as u32;
@@ -201,7 +305,7 @@ impl Layer {
                 Ffn::Moe {
                     top_k, ffn, act, ..
                 },
-                FfnWeights::Moe(m),
+                FfnWeights::Moe(m, shared),
             ) => {
                 let Some(sc) = &s.moe else {
                     unreachable!("moe layers have moe scratch")
@@ -216,6 +320,17 @@ impl Layer {
                     *top_k as u32,
                     *act,
                 );
+                if let Some(sh) = shared {
+                    let f = sh.ffn;
+                    p.matmuls(&[(sh.gate, s.gate, f), (sh.up, s.up, f)], s.normed, hidden);
+                    p.down(sh.down, [s.gate, s.up, s.act], s.sh, hidden, f, *act);
+                    p.launch(
+                        mk.shared_gate,
+                        &[s.tmp, s.sh, s.normed, sh.gate_inp],
+                        vec![Scalar::U32(hidden)],
+                        [p.n, 1, 1],
+                    );
+                }
             }
             _ => unreachable!("layer weights follow its ffn spec"),
         }

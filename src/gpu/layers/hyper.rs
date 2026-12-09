@@ -1,0 +1,200 @@
+use zengpu_hal::{BufferHandle, Scalar};
+
+use super::super::GpuModelError;
+use super::super::engine::MAX_DRAFT;
+use super::super::plan::{Gpu, Plan, Weight, flat};
+use super::super::stage::Stage;
+use super::deltanet::spec_slots;
+use crate::arch::{ArchSpec, Hyper, Ple};
+use crate::gguf::GgufFile;
+use crate::model::ModelError;
+
+/// One hyper-connection mix: per-stream norm, a low-rank gate over all
+/// streams and, unless it feeds the head, each stream's injection logit.
+pub(in crate::gpu) struct Mix {
+    norm: BufferHandle,
+    down: Weight,
+    up: Weight,
+    rank: u32,
+    inject: u32,
+}
+
+impl Mix {
+    pub fn load(
+        gpu: &mut Gpu,
+        g: &GgufFile,
+        h: &Hyper,
+        norm: &str,
+        down: &str,
+        up: &str,
+    ) -> Result<Self, GpuModelError> {
+        let rows = g
+            .tensor(down)
+            .and_then(|t| t.dims.get(1).copied())
+            .ok_or_else(|| ModelError::Tensor {
+                name: down.to_string(),
+                expected: Vec::new(),
+            })?;
+        let inject = (rows as usize)
+            .checked_sub(h.rank)
+            .filter(|&k| k == 0 || k == h.streams)
+            .ok_or_else(|| ModelError::Tensor {
+                name: down.to_string(),
+                expected: vec![(h.rank + h.streams) as u64],
+            })?;
+        Ok(Self {
+            norm: gpu.upload_f32(g, norm)?,
+            down: gpu.upload(g, down)?,
+            up: gpu.upload(g, up)?,
+            rank: h.rank as u32,
+            inject: inject as u32,
+        })
+    }
+}
+
+/// Hashed n-gram embedding block: key and value projections, the gate's
+/// norms and the dilated conv with its per-sequence history.
+pub(in crate::gpu) struct PleWeights {
+    key: Weight,
+    value: Weight,
+    norm_key: BufferHandle,
+    norm_query: BufferHandle,
+    norm_conv: BufferHandle,
+    conv: BufferHandle,
+    pub hist: BufferHandle,
+    pub spec_hist: BufferHandle,
+    pub hist_bytes: u64,
+    /// Width of the gathered rows.
+    pub input: u32,
+    seqs: u32,
+}
+
+impl PleWeights {
+    pub fn load(
+        gpu: &mut Gpu,
+        g: &GgufFile,
+        c: &ArchSpec,
+        pl: &Ple,
+        name: &impl Fn(&str) -> String,
+        seqs: usize,
+    ) -> Result<Self, GpuModelError> {
+        let hist_bytes = (pl.kernel - 1) * pl.ngram * c.residual() * 4;
+        Ok(Self {
+            key: gpu.upload(g, &name("ple_key.weight"))?,
+            value: gpu.upload(g, &name("ple_value.weight"))?,
+            norm_key: gpu.upload_f32(g, &name("ple_norm_key.weight"))?,
+            norm_query: gpu.upload_f32(g, &name("ple_norm_query.weight"))?,
+            norm_conv: gpu.upload_f32(g, &name("ple_norm_conv.weight"))?,
+            conv: gpu.upload_decoded(g, &name("ple_conv1d.weight"))?,
+            hist: gpu.buffer(seqs * hist_bytes)?,
+            spec_hist: gpu.buffer(spec_slots(seqs) * hist_bytes)?,
+            hist_bytes: hist_bytes as u64,
+            input: (pl.heads() * pl.dim) as u32,
+            seqs: seqs as u32,
+        })
+    }
+}
+
+fn streams(c: &ArchSpec) -> u32 {
+    c.hyper.as_ref().map_or(1, |h| h.streams) as u32
+}
+
+impl Stage {
+    /// Mix the residual streams in `input` into `s.normed`, leaving the
+    /// injection logits in `s.inj`.
+    pub(in crate::gpu) fn hc_mix(
+        &self,
+        p: &mut Plan<'_>,
+        m: &Mix,
+        c: &ArchSpec,
+        input: BufferHandle,
+    ) {
+        let (s, mk, n) = (&self.s, &self.mk, p.n);
+        let (h, st) = (c.hidden as u32, streams(c));
+        let r = h * st;
+        let wide = m.rank + m.inject;
+        p.launch(
+            mk.group_rms,
+            &[input, m.norm, s.hcn],
+            vec![Scalar::U32(h), Scalar::U32(st), Scalar::F32(c.norm_eps)],
+            [n * st, 1, 1],
+        );
+        p.matmul(m.down, s.hcn, s.hlo, wide, r);
+        p.launch(
+            mk.hc_split,
+            &[s.hlo, s.hlo2, s.inj],
+            vec![
+                Scalar::U32(n * wide),
+                Scalar::U32(m.rank),
+                Scalar::U32(m.inject),
+                Scalar::F32(1.0 / st as f32),
+            ],
+            flat(n * wide),
+        );
+        p.matmul(m.up, s.hlo2, s.hgate, r, m.rank);
+        p.launch(
+            mk.hc_pre,
+            &[s.hcn, s.hgate, s.normed],
+            vec![Scalar::U32(n * h), Scalar::U32(h), Scalar::U32(st)],
+            flat(n * h),
+        );
+    }
+
+    /// Add the block output in `s.tmp` into every residual stream.
+    pub(in crate::gpu) fn hc_post(&self, p: &mut Plan<'_>, c: &ArchSpec) {
+        let (s, n) = (&self.s, p.n);
+        let (h, st) = (c.hidden as u32, streams(c));
+        p.launch(
+            self.mk.hc_post,
+            &[s.x, s.tmp, s.inj],
+            vec![Scalar::U32(n * h * st), Scalar::U32(h), Scalar::U32(st)],
+            flat(n * h * st),
+        );
+    }
+
+    /// Fill every stream of the residual with the embedded rows in `s.tmp`.
+    pub(in crate::gpu) fn hc_spread(&self, p: &mut Plan<'_>, c: &ArchSpec) {
+        let (s, n) = (&self.s, p.n);
+        let (h, st) = (c.hidden as u32, streams(c));
+        p.launch(
+            self.mk.hc_spread,
+            &[s.tmp, s.x],
+            vec![Scalar::U32(n * h * st), Scalar::U32(h), Scalar::U32(st)],
+            flat(n * h * st),
+        );
+    }
+
+    /// Add the gated n-gram embeddings in `s.ple` into the residual.
+    pub(in crate::gpu) fn ple(&self, p: &mut Plan<'_>, w: &PleWeights, c: &ArchSpec, groups: u32) {
+        let (s, mk, n) = (&self.s, &self.mk, p.n);
+        let (h, st) = (c.hidden as u32, streams(c));
+        let r = h * st;
+        p.matmul(w.key, s.ple, s.hgate, r, w.input);
+        p.matmul(w.value, s.ple, s.tmp, h, w.input);
+        p.launch(
+            mk.ple_gate,
+            &[
+                s.hgate,
+                s.x,
+                s.tmp,
+                w.norm_key,
+                w.norm_query,
+                w.norm_conv,
+                s.inj,
+                s.hcn,
+            ],
+            vec![Scalar::U32(h), Scalar::U32(st), Scalar::F32(c.norm_eps)],
+            [n * st, 1, 1],
+        );
+        p.launch(
+            mk.ple_conv,
+            &[s.hcn, w.conv, w.hist, s.x, s.meta, s.groups, w.spec_hist],
+            vec![
+                Scalar::U32(r),
+                Scalar::U32(MAX_DRAFT as u32),
+                Scalar::U32(w.seqs),
+            ],
+            [r.div_ceil(256), groups, 1],
+        );
+    }
+}

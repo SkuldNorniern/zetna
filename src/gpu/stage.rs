@@ -7,6 +7,8 @@ use zengpu_hal::{BufferHandle, GpuDevice, GpuError, Scalar};
 use super::GpuModelError;
 use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};
 use super::layers::attention::MAX_SPLITS;
+use super::layers::deltanet::spec_slot;
+use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
 use super::plan::{ARGMAX_GROUPS, Gpu, Kernels, MAX_ROWS, Plan, Weight};
 use crate::arch::{ArchSpec, Ffn, Mixer};
@@ -38,6 +40,19 @@ pub(super) struct Scratch {
     pub best_at: BufferHandle,
     pub logits: BufferHandle,
     pub moe: Option<MoeScratch>,
+    /// Normed residual streams of a hyper-connection mix.
+    pub hcn: BufferHandle,
+    /// Low-rank mix inputs with injection logits, then without.
+    pub hlo: BufferHandle,
+    pub hlo2: BufferHandle,
+    /// Per-stream gates of a mix.
+    pub hgate: BufferHandle,
+    /// Injection logit of each row and stream.
+    pub inj: BufferHandle,
+    /// Shared expert output.
+    pub sh: BufferHandle,
+    /// Gathered n-gram embedding rows.
+    pub ple: BufferHandle,
 }
 
 /// Output head rows a stage holds; the vocabulary may be split across
@@ -45,6 +60,8 @@ pub(super) struct Scratch {
 pub(super) struct Head {
     /// Final norm, on the last stage.
     out_norm: Option<BufferHandle>,
+    /// Final hyper-connection mix in place of the norm.
+    mix: Option<Mix>,
     /// Rows `first..first + rows` of the output matrix.
     output: Option<Weight>,
     pub first: u32,
@@ -64,8 +81,11 @@ pub(super) struct Mtp {
     enorm: BufferHandle,
     hnorm: BufferHandle,
     head_norm: BufferHandle,
+    head_mix: Option<Mix>,
     /// Last main hidden state of each sequence before its next MTP row.
     pub h: BufferHandle,
+    /// Hidden inputs the last decode pass left for its rows' drafts.
+    pub rows: BufferHandle,
     pub e: BufferHandle,
     pub hin: BufferHandle,
     cat: BufferHandle,
@@ -159,6 +179,7 @@ impl Stage {
             layers.push(Layer::load(
                 &mut gpu,
                 g,
+                c,
                 &c.layers[i],
                 i,
                 &mut kv,
@@ -182,12 +203,31 @@ impl Stage {
             (false, Some(e)) if out_name == "token_embd.weight" && rows.len() == c.vocab => Some(e),
             (false, _) => Some(gpu.upload_rows(g, out_name, Some(rows.clone()))?),
         };
+        let hyper = |gpu: &mut Gpu, prefix: &str| -> Result<Option<Mix>, GpuModelError> {
+            match &c.hyper {
+                Some(h) => Some(Mix::load(
+                    gpu,
+                    g,
+                    h,
+                    &format!("{prefix}norm.weight"),
+                    &format!("{prefix}down.weight"),
+                    &format!("{prefix}up.weight"),
+                ))
+                .transpose(),
+                None => Ok(None),
+            }
+        };
         let head = if last || output.is_some() {
+            let mix = match last {
+                true => hyper(&mut gpu, "output_hc_")?,
+                false => None,
+            };
             Some(Head {
-                out_norm: match last {
-                    true => Some(gpu.upload_f32(g, "output_norm.weight")?),
-                    false => None,
+                out_norm: match (last, &mix) {
+                    (true, None) => Some(gpu.upload_f32(g, "output_norm.weight")?),
+                    _ => None,
                 },
+                mix,
                 output,
                 first: rows.start as u32,
                 rows: rows.len() as u32,
@@ -200,17 +240,23 @@ impl Stage {
             .as_ref()
             .and_then(|h| h.output.filter(|_| h.rows as usize == c.vocab));
         let rows = |n: usize| n.max(1) * 4 * CHUNK;
+        let wide = c.residual();
+        let st = c.hyper.as_ref().map_or(1, |h| h.streams);
+        let rank = c.hyper.as_ref().map_or(0, |h| h.rank);
+        let some = |n: usize| if n == 0 { 4 } else { rows(n) };
         let blocks = c.layers.len();
         let nextn = format!("blk.{blocks}.nextn.eh_proj.weight");
         let mtp = match (last, &c.mtp, g.tensor(&nextn)) {
             (true, Some(spec), Some(_)) => {
                 let name = |n: &str| format!("blk.{blocks}.nextn.{n}.weight");
                 let block = Layer::load(
-                    &mut gpu, g, spec, blocks, &mut kv, seqs, factors, ring, format,
+                    &mut gpu, g, c, spec, blocks, &mut kv, seqs, factors, ring, format,
                 )?;
-                let head_norm = match g.tensor(&name("shared_head_norm")) {
-                    Some(_) => gpu.upload_f32(g, &name("shared_head_norm"))?,
-                    None => gpu.upload_f32(g, "output_norm.weight")?,
+                let head_mix = hyper(&mut gpu, &format!("blk.{blocks}.nextn.hc_head_"))?;
+                let head_norm = match (g.tensor(&name("shared_head_norm")), &head_mix) {
+                    (Some(_), _) => gpu.upload_f32(g, &name("shared_head_norm"))?,
+                    (None, None) => gpu.upload_f32(g, "output_norm.weight")?,
+                    (None, Some(_)) => gpu.buffer(4)?,
                 };
                 let draft = match whole {
                     Some(w) => w,
@@ -223,12 +269,14 @@ impl Stage {
                     enorm: gpu.upload_f32(g, &name("enorm"))?,
                     hnorm: gpu.upload_f32(g, &name("hnorm"))?,
                     head_norm,
-                    h: gpu.buffer(seqs * c.hidden * 4)?,
+                    head_mix,
+                    h: gpu.buffer(seqs * wide * 4)?,
+                    rows: gpu.buffer(MAX_ROWS * wide * 4)?,
                     e: gpu.buffer(rows(c.hidden))?,
-                    hin: gpu.buffer(rows(c.hidden))?,
-                    cat: gpu.buffer(rows(2 * c.hidden))?,
+                    hin: gpu.buffer(rows(wide))?,
+                    cat: gpu.buffer(rows(2 * wide))?,
                     meta: gpu.buffer(rows(2))?,
-                    hb: (c.hidden * 4) as u64,
+                    hb: (wide * 4) as u64,
                 })
             }
             _ => None,
@@ -261,6 +309,18 @@ impl Stage {
             Mixer::Attention(_) => 0,
         });
         let ffn = all.clone().map(|l| l.ffn.width()).max().unwrap_or(0);
+        let shared = match all.clone().any(|l| {
+            matches!(
+                l.ffn,
+                Ffn::Moe {
+                    shared: Some(_),
+                    ..
+                }
+            )
+        }) {
+            true => c.hidden,
+            false => 0,
+        };
         let top = all.clone().find_map(|l| match l.ffn {
             Ffn::Moe { top_k, ffn, .. } => Some((top_k, ffn)),
             Ffn::Glu { .. } => None,
@@ -287,7 +347,7 @@ impl Stage {
         };
         let s = Scratch {
             moe,
-            x: gpu.buffer(rows(c.hidden))?,
+            x: gpu.buffer(rows(wide))?,
             normed: gpu.buffer(rows(c.hidden))?,
             tmp: gpu.buffer(rows(c.hidden))?,
             qg: gpu.buffer(rows(2 * qd))?,
@@ -311,16 +371,19 @@ impl Stage {
             best: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
             best_at: gpu.buffer(MAX_ROWS * ARGMAX_GROUPS as usize * 4)?,
             logits: gpu.buffer(MAX_ROWS * c.vocab * 4)?,
+            hcn: gpu.buffer(some(if st > 1 { wide } else { 0 }))?,
+            hlo: gpu.buffer(some(if st > 1 { rank + st } else { 0 }))?,
+            hlo2: gpu.buffer(some(rank))?,
+            hgate: gpu.buffer(some(if st > 1 { wide } else { 0 }))?,
+            inj: gpu.buffer(some(if st > 1 { st } else { 0 }))?,
+            sh: gpu.buffer(some(shared))?,
+            ple: gpu.buffer(some(c.ple.as_ref().map_or(0, |p| p.heads() * p.dim)))?,
         };
         let half = match gpu.cols {
             0 => None,
-            cols => Some(gpu.buffer(CHUNK * cols * 2)?),
+            cols => Some(gpu.buffer(CHUNK * cols.max(2 * wide) * 2)?),
         };
-        let recurrent: u64 = layers
-            .iter()
-            .filter_map(Layer::delta)
-            .map(|d| d.hist_bytes + d.state_bytes)
-            .sum();
+        let recurrent: u64 = layers.iter().flat_map(Layer::states).map(|r| r.bytes).sum();
         let snap_bytes = match (c.recurrent(), &mtp) {
             (false, _) => 0,
             (true, Some(m)) => recurrent + m.hb,
@@ -389,22 +452,17 @@ impl Stage {
     /// Put back `seq`'s recurrent state as it was after draft row `step`,
     /// saved on deep-draft `lane` past the first row.
     pub fn roll_back(&self, p: &mut Plan<'_>, seq: usize, step: usize, lane: usize) {
-        for n in self.layers.iter().filter_map(Layer::delta) {
-            let at = n.spec_slot(seq, step, lane);
-            p.copy_to(
-                n.spec_hist,
-                at * n.hist_bytes,
-                n.hist,
-                seq as u64 * n.hist_bytes,
-                n.hist_bytes,
-            );
-            p.copy_to(
-                n.spec_state,
-                at * n.state_bytes,
-                n.state,
-                seq as u64 * n.state_bytes,
-                n.state_bytes,
-            );
+        let at = spec_slot(self.seqs, seq, step, lane);
+        for r in self.layers.iter().flat_map(Layer::states) {
+            p.copy_to(r.spec, at * r.bytes, r.live, seq as u64 * r.bytes, r.bytes);
+        }
+    }
+
+    /// Buffer an MTP pass leaves each row's hidden input for the next draft in.
+    pub fn draft_out(&self, c: &ArchSpec) -> BufferHandle {
+        match c.hyper {
+            Some(_) => self.s.x,
+            None => self.s.normed,
         }
     }
 
@@ -418,17 +476,35 @@ impl Stage {
         let (s, n) = (&self.s, p.n);
         let h = c.hidden as u32;
         let eps = c.norm_eps;
+        let st = c.hyper.as_ref().map_or(1, |hy| hy.streams) as u32;
         p.launch(
             self.mk.mtp_concat,
             &[m.e, m.hin, m.enorm, m.hnorm, m.cat],
-            vec![Scalar::U32(h), Scalar::F32(eps)],
-            [n, 1, 1],
+            vec![Scalar::U32(h), Scalar::F32(eps), Scalar::U32(st)],
+            [n * st, 1, 1],
         );
+        p.n = n * st;
         p.matmul(m.eh_proj, m.cat, s.x, h, 2 * h);
+        p.n = n;
+        if let Some([am, fm]) = &m.block.hyper {
+            self.hc_mix(p, am, c, s.x);
+            self.attention(p, a, h, eps, shape, meta);
+            self.hc_post(p, c);
+            self.hc_mix(p, fm, c, s.x);
+            m.block.ffn(p, s, &self.mk, h);
+            self.hc_post(p, c);
+            if let (true, Some(hm)) = (shape.head, &m.head_mix) {
+                self.hc_mix(p, hm, c, s.x);
+                let vocab = c.vocab as u32;
+                p.matmul(m.draft, s.normed, s.logits, vocab, h);
+                p.argmax(s.logits, s.best, s.best_at, vocab, n);
+            }
+            return;
+        }
         p.rms(s.x, m.block.mixer_norm, s.normed, h, n, eps);
         self.attention(p, a, h, eps, shape, meta);
         p.add_rms(s.x, s.tmp, m.block.ffn_norm, s.normed, h, eps);
-        m.block.ffn(p, s, h);
+        m.block.ffn(p, s, &self.mk, h);
         p.add(s.x, s.tmp, n * h);
         if shape.head {
             p.rms(s.x, m.head_norm, s.normed, h, n, eps);
@@ -447,8 +523,8 @@ impl Stage {
         let state = self
             .layers
             .iter()
-            .filter_map(Layer::delta)
-            .map(|n| n.state_bytes.max(n.hist_bytes) as usize)
+            .flat_map(Layer::states)
+            .map(|r| r.bytes as usize)
             .max()
             .unwrap_or(0);
         let hb = self.mtp.as_ref().map_or(0, |m| m.hb as usize);
@@ -495,11 +571,9 @@ impl Stage {
                 None => p.copy_to(sb, so, db, dofs, len),
             }
         };
-        for n in self.layers.iter().filter_map(Layer::delta) {
-            for (buf, len) in [(n.hist, n.hist_bytes), (n.state, n.state_bytes)] {
-                copy(buf, len, at);
-                at += len;
-            }
+        for r in self.layers.iter().flat_map(Layer::states) {
+            copy(r.live, r.bytes, at);
+            at += r.bytes;
         }
         if let Some(m) = &self.mtp {
             copy(m.h, m.hb, at);
@@ -523,68 +597,52 @@ impl Stage {
     }
 
     pub fn plan(&self, p: &mut Plan<'_>, c: &ArchSpec, shape: Shape) {
+        match c.hyper {
+            Some(_) => self.hyper_layers(p, c, shape),
+            None => self.layers_plan(p, c, shape),
+        }
         let (s, n) = (&self.s, p.n);
         let h = c.hidden as u32;
-        let eps = c.norm_eps;
-        if let Some(embed) = self.embed {
-            p.embed(embed, s.ids, s.x, h);
-            if c.embed_scale != 1.0 {
-                p.scale(s.x, c.embed_scale, n * h);
-            }
-        }
-        p.rms(s.x, self.layers[0].mixer_norm, s.normed, h, n, eps);
-        for (li, l) in self.layers.iter().enumerate() {
-            match &l.mixer {
-                MixerWeights::Attention(a) => self.attention(p, a, h, eps, shape, s.meta),
-                MixerWeights::DeltaNet(d) => self.delta_net(p, d, h, eps, shape),
-            }
-            match l.post_mixer {
-                Some(wp) => p.post_add(s.x, s.tmp, wp, None, Some((l.ffn_norm, s.normed)), h, eps),
-                None => p.add_rms(s.x, s.tmp, l.ffn_norm, s.normed, h, eps),
-            }
-            l.ffn(p, s, h);
-            let next = self.layers.get(li + 1).map(|next| next.mixer_norm);
-            match (l.post_ffn, next) {
-                (Some(wp), next) => p.post_add(
-                    s.x,
-                    s.tmp,
-                    wp,
-                    l.out_scale,
-                    next.map(|w| (w, s.normed)),
-                    h,
-                    eps,
-                ),
-                (None, Some(next)) => p.add_rms(s.x, s.tmp, next, s.normed, h, eps),
-                (None, None) => p.add(s.x, s.tmp, n * h),
-            }
-        }
         let nd = shape.decode;
-        let norm = self
+        let head = self
             .head
             .as_ref()
-            .and_then(|hd| hd.out_norm.map(|w| (w, hd.hop)));
-        if let (Some((w, hop)), true, true) = (norm, shape.head, nd > 0) {
+            .filter(|hd| hd.out_norm.is_some() || hd.mix.is_some());
+        if let (Some(hd), true, true) = (head, shape.head, nd > 0) {
             p.n = nd;
-            p.rms(s.x, w, s.normed, h, nd, eps);
+            self.final_norm(p, hd, c);
             if self.whole_head(c) {
                 self.head_plan(p, c, nd, s.normed);
             } else {
-                p.copy_to(s.normed, 0, hop, 0, u64::from(nd * h) * 4);
+                p.copy_to(s.normed, 0, hd.hop, 0, u64::from(nd * h) * 4);
+            }
+            if let Some(m) = &self.mtp {
+                let src = match c.hyper {
+                    Some(_) => s.x,
+                    None => s.normed,
+                };
+                p.copy_to(src, 0, m.rows, 0, u64::from(nd) * m.hb);
             }
             p.n = n;
         }
-        if let (Some((out_norm, _)), Some(m), true, Some((seq, _)), true) =
-            (norm, &self.mtp, shape.mtp, shape.prefill, n > nd)
+        if let (Some(hd), Some(m), true, Some((seq, _)), true) =
+            (head, &self.mtp, shape.mtp, shape.prefill, n > nd)
         {
-            let hb = u64::from(h) * 4;
+            let hb = m.hb;
             let seq = u64::from(seq);
             let (at, rows) = (u64::from(nd) * hb, n - nd);
-            p.rms(s.x, out_norm, s.normed, h, n, eps);
+            let src = match c.hyper {
+                Some(_) => s.x,
+                None => {
+                    self.final_norm(p, hd, c);
+                    s.normed
+                }
+            };
             p.copy_to(m.h, seq * hb, m.hin, 0, hb);
             if rows > 1 {
-                p.copy_to(s.normed, at, m.hin, hb, u64::from(rows - 1) * hb);
+                p.copy_to(src, at, m.hin, hb, u64::from(rows - 1) * hb);
             }
-            p.copy_to(s.normed, u64::from(n - 1) * hb, m.h, seq * hb, hb);
+            p.copy_to(src, u64::from(n - 1) * hb, m.h, seq * hb, hb);
             let meta = match nd {
                 0 => s.meta,
                 _ => {
@@ -604,6 +662,85 @@ impl Stage {
                 meta,
             );
             p.n = n;
+        }
+    }
+
+    /// The final norm or hyper-connection mix of the first `p.n` rows into
+    /// `s.normed`.
+    fn final_norm(&self, p: &mut Plan<'_>, hd: &Head, c: &ArchSpec) {
+        let s = &self.s;
+        match (&hd.mix, hd.out_norm) {
+            (Some(m), _) => self.hc_mix(p, m, c, s.x),
+            (None, Some(w)) => p.rms(s.x, w, s.normed, c.hidden as u32, p.n, c.norm_eps),
+            (None, None) => {}
+        }
+    }
+
+    fn hyper_layers(&self, p: &mut Plan<'_>, c: &ArchSpec, shape: Shape) {
+        let (s, n) = (&self.s, p.n);
+        let h = c.hidden as u32;
+        let eps = c.norm_eps;
+        if let Some(embed) = self.embed {
+            p.embed(embed, s.ids, s.tmp, h);
+            if c.embed_scale != 1.0 {
+                p.scale(s.tmp, c.embed_scale, n * h);
+            }
+            self.hc_spread(p, c);
+        }
+        for l in &self.layers {
+            let Some([am, fm]) = &l.hyper else {
+                unreachable!("hyper-connection models load every layer's mixes")
+            };
+            if let Some(w) = &l.ple {
+                self.ple(p, w, c, shape.groups);
+            }
+            self.hc_mix(p, am, c, s.x);
+            match &l.mixer {
+                MixerWeights::Attention(a) => self.attention(p, a, h, eps, shape, s.meta),
+                MixerWeights::DeltaNet(d) => self.delta_net(p, d, h, eps, shape),
+            }
+            self.hc_post(p, c);
+            self.hc_mix(p, fm, c, s.x);
+            l.ffn(p, s, &self.mk, h);
+            self.hc_post(p, c);
+        }
+    }
+
+    fn layers_plan(&self, p: &mut Plan<'_>, c: &ArchSpec, shape: Shape) {
+        let (s, n) = (&self.s, p.n);
+        let h = c.hidden as u32;
+        let eps = c.norm_eps;
+        if let Some(embed) = self.embed {
+            p.embed(embed, s.ids, s.x, h);
+            if c.embed_scale != 1.0 {
+                p.scale(s.x, c.embed_scale, n * h);
+            }
+        }
+        p.rms(s.x, self.layers[0].mixer_norm, s.normed, h, n, eps);
+        for (li, l) in self.layers.iter().enumerate() {
+            match &l.mixer {
+                MixerWeights::Attention(a) => self.attention(p, a, h, eps, shape, s.meta),
+                MixerWeights::DeltaNet(d) => self.delta_net(p, d, h, eps, shape),
+            }
+            match l.post_mixer {
+                Some(wp) => p.post_add(s.x, s.tmp, wp, None, Some((l.ffn_norm, s.normed)), h, eps),
+                None => p.add_rms(s.x, s.tmp, l.ffn_norm, s.normed, h, eps),
+            }
+            l.ffn(p, s, &self.mk, h);
+            let next = self.layers.get(li + 1).map(|next| next.mixer_norm);
+            match (l.post_ffn, next) {
+                (Some(wp), next) => p.post_add(
+                    s.x,
+                    s.tmp,
+                    wp,
+                    l.out_scale,
+                    next.map(|w| (w, s.normed)),
+                    h,
+                    eps,
+                ),
+                (None, Some(next)) => p.add_rms(s.x, s.tmp, next, s.normed, h, eps),
+                (None, None) => p.add(s.x, s.tmp, n * h),
+            }
         }
     }
 }

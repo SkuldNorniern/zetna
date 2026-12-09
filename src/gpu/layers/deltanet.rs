@@ -4,7 +4,7 @@ use super::super::GpuModelError;
 use super::super::engine::{DEEP_LANES, MAX_DRAFT};
 use super::super::plan::{Gpu, Plan, Weight, flat};
 use super::super::stage::{Shape, Stage};
-use crate::arch::DeltaNet;
+use crate::arch::{DeltaNet, Gate};
 use crate::gguf::GgufFile;
 
 pub(in crate::gpu) struct DeltaWeights {
@@ -32,17 +32,15 @@ pub(in crate::gpu) struct DeltaWeights {
 
 /// Rollback slots of `seqs` sequences: one each after the first row, and
 /// one per lane and later draft row.
-fn spec_slots(seqs: usize) -> usize {
+pub(in crate::gpu) fn spec_slots(seqs: usize) -> usize {
     seqs + DEEP_LANES * (MAX_DRAFT - 1)
 }
 
-impl DeltaWeights {
-    /// Slot holding the state after draft row `step` of `seq` on `lane`.
-    pub fn spec_slot(&self, seq: usize, step: usize, lane: usize) -> u64 {
-        match step {
-            0 => seq as u64,
-            _ => (self.seqs as usize + lane * (MAX_DRAFT - 1) + step - 1) as u64,
-        }
+/// Slot holding the state after draft row `step` of `seq` on `lane`.
+pub(in crate::gpu) fn spec_slot(seqs: usize, seq: usize, step: usize, lane: usize) -> u64 {
+    match step {
+        0 => seq as u64,
+        _ => (seqs + lane * (MAX_DRAFT - 1) + step - 1) as u64,
     }
 }
 
@@ -56,12 +54,32 @@ impl DeltaWeights {
     ) -> Result<Self, GpuModelError> {
         let hist_bytes = (spec.conv_kernel - 1) * spec.channels() * 4;
         let state_bytes = spec.v_heads * spec.k_dim * spec.v_dim * 4;
+        let (channels, vd, vh) = (spec.channels(), spec.v_heads * spec.v_dim, spec.v_heads);
+        let merged = g.tensor(&name("attn_qkv_gate.weight")).is_some();
+        let (qkv, z, alpha, beta) = match merged {
+            true => {
+                let qz = name("attn_qkv_gate.weight");
+                let ba = name("ssm_beta_alpha.weight");
+                (
+                    gpu.upload_rows(g, &qz, Some(0..channels))?,
+                    gpu.upload_rows(g, &qz, Some(channels..channels + vd))?,
+                    gpu.upload_rows(g, &ba, Some(vh..2 * vh))?,
+                    gpu.upload_rows(g, &ba, Some(0..vh))?,
+                )
+            }
+            false => (
+                gpu.upload(g, &name("attn_qkv.weight"))?,
+                gpu.upload(g, &name("attn_gate.weight"))?,
+                gpu.upload(g, &name("ssm_alpha.weight"))?,
+                gpu.upload(g, &name("ssm_beta.weight"))?,
+            ),
+        };
         Ok(Self {
             spec: spec.clone(),
-            qkv: gpu.upload(g, &name("attn_qkv.weight"))?,
-            z: gpu.upload(g, &name("attn_gate.weight"))?,
-            alpha: gpu.upload(g, &name("ssm_alpha.weight"))?,
-            beta: gpu.upload(g, &name("ssm_beta.weight"))?,
+            qkv,
+            z,
+            alpha,
+            beta,
             out: gpu.upload(g, &name("ssm_out.weight"))?,
             a: gpu.upload_f32(g, &name("ssm_a"))?,
             dt: gpu.upload_f32(g, &name("ssm_dt.bias"))?,
@@ -165,7 +183,11 @@ impl Stage {
         p.launch(
             mk.gated_rms,
             &[s.o, s.z, d.norm],
-            vec![Scalar::U32(c.v_dim as u32), Scalar::F32(eps)],
+            vec![
+                Scalar::U32(c.v_dim as u32),
+                Scalar::F32(eps),
+                Scalar::U32(u32::from(c.out_gate == Gate::Sigmoid)),
+            ],
             [n * vh, 1, 1],
         );
         p.matmul(d.out, s.o, s.tmp, hidden, vd);

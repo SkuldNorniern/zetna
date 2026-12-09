@@ -126,6 +126,9 @@ fn ple(g: &GgufFile, m: &Meta<'_>, blocks: usize) -> Result<Option<Ple>, ModelEr
         sizes: m.u64s("ple.head_vocab_sizes")?,
     };
     let heads = p.heads();
+    if p.kernel != 4 || p.ngram != 3 {
+        return Err(bad("n-gram conv other than four taps three apart"));
+    }
     if p.ngram < 2
         || heads == 0
         || p.multipliers.len() < p.ngram

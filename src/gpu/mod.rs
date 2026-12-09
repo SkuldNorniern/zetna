@@ -1,6 +1,7 @@
 mod engine;
 mod kernels;
 mod layers;
+mod ngram;
 mod plan;
 mod stage;
 
@@ -19,6 +20,8 @@ use std::sync::{Mutex, MutexGuard};
 use zengpu_hal::GpuInstance;
 use zengpu_hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 
+#[cfg(test)]
+use crate::gguf::test_models;
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 
@@ -267,10 +270,7 @@ pub(crate) type TestGpu = (PathBuf, Vec<Arc<dyn GpuDevice>>, MutexGuard<'static,
 pub(crate) fn test_setup(model: &str) -> Option<TestGpu> {
     static GPU: Mutex<()> = Mutex::new(());
     let require = env::var_os("ZETNA_REQUIRE_GPU").is_some();
-    let root = env::var_os("ZETNA_MODELS")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".lmstudio/models")));
-    let path = root.map(|r| r.join(model)).filter(|p| p.exists());
+    let path = test_models().map(|r| r.join(model)).filter(|p| p.exists());
     let lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let devices = open_devices().unwrap_or_default();
     match path {
