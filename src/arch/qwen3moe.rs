@@ -2,11 +2,6 @@ use super::{Act, ArchSpec, Attention, Ffn, LayerSpec, Meta, Mixer, Norms};
 use crate::gguf::GgufFile;
 use crate::model::ModelError;
 
-/// Experts per MoE layer the gpu router is built for.
-pub const EXPERTS: usize = 128;
-/// Largest `expert_used_count` the gpu router is built for.
-pub const TOP_K: usize = 8;
-
 pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
     let m = Meta::new(g);
     let hidden = m.int("embedding_length")?;
@@ -14,11 +9,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
     let head_dim = m.int("attention.key_length")?;
     let experts = m.int("expert_count")?;
     let top_k = m.int("expert_used_count")?;
-    if experts != EXPERTS || top_k > TOP_K {
-        return Err(ModelError::UnsupportedArchitecture(format!(
-            "qwen3moe with {experts} experts, {top_k} used"
-        )));
-    }
+    super::check_moe("qwen3moe", experts, top_k)?;
     let layer = LayerSpec {
         mixer: Mixer::Attention(Attention {
             heads,

@@ -11,7 +11,7 @@ use zengpu_hal::{
 use zengpu_shader::ZslShader;
 
 use super::engine::KvFormat;
-use super::layers::{Moe, MoeScratch};
+use super::layers::{Moe, MoeKernels, MoeScratch};
 use super::{GpuModelError, kernels};
 use crate::arch::Act;
 use crate::gguf::{GgmlType, GgufFile};
@@ -339,8 +339,7 @@ pub(super) struct Kernels {
     pub argmax: PipelineHandle,
     /// Router and pair sort for 128 and for 256 experts.
     moe_logits: PipelineHandle,
-    moe_route: [PipelineHandle; 2],
-    moe_group: [PipelineHandle; 2],
+
     moe_gather: PipelineHandle,
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
@@ -418,14 +417,6 @@ impl Kernels {
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
-            moe_route: [
-                gpu.pipe(hip, "moe_route_128", 128)?,
-                gpu.pipe(hip, "moe_route_256", 256)?,
-            ],
-            moe_group: [
-                gpu.pipe(hip, "moe_group_128", 128)?,
-                gpu.pipe(hip, "moe_group_256", 256)?,
-            ],
             moe_gather: gpu.pipe(hip, "moe_gather", 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
@@ -679,6 +670,7 @@ impl<'a> Plan<'a> {
     pub fn moe(
         &mut self,
         m: &Moe,
+        mo: MoeKernels,
         sc: &MoeScratch,
         x: BufferHandle,
         out: BufferHandle,
@@ -690,7 +682,6 @@ impl<'a> Plan<'a> {
         let (n, pairs) = (self.n, self.n * top_k);
         let act = Scalar::U32(u32::from(func == Act::GeluTanh));
         let (rows_in, rows_ffn) = (hidden, ffn);
-        let wide = usize::from(m.experts > 128);
         self.launch(
             self.k.moe_logits,
             &[x, m.router, sc.gate],
@@ -698,15 +689,15 @@ impl<'a> Plan<'a> {
             [m.experts.div_ceil(8), n, 1],
         );
         self.launch(
-            self.k.moe_route[wide],
+            mo.route,
             &[sc.gate, sc.ids, sc.wts],
-            vec![Scalar::U32(top_k)],
+            vec![Scalar::U32(top_k), Scalar::U32(m.experts)],
             [n, 1, 1],
         );
         self.launch(
-            self.k.moe_group[wide],
+            mo.group,
             &[sc.ids, sc.order, sc.pos, sc.start],
-            vec![Scalar::U32(pairs)],
+            vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
             [1, 1, 1],
         );
         self.launch(

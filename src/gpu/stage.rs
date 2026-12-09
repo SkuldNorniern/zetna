@@ -181,7 +181,8 @@ impl Stage {
         {
             return Err(GpuModelError::KvPrefill(format, a.head_dim));
         }
-        let mk = MixerKernels::new(&mut gpu, &k)?;
+        let experts = c.layers.iter().map(|l| l.ffn.experts()).max().unwrap_or(0);
+        let mk = MixerKernels::new(&mut gpu, &k, experts)?;
         let factors = if c.attention().any(|a| a.rope_factors) {
             Some(gpu.upload_f32(g, "rope_freqs.weight")?)
         } else {

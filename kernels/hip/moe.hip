@@ -1,3 +1,5 @@
+#define MOE_TOP_K 16
+
 /// Router logits: one wave per expert (8 per block, `blockIdx.y` the row),
 /// lanes across `h`.
 extern "C" __global__ __launch_bounds__(256) void moe_logits(
@@ -22,34 +24,35 @@ extern "C" __global__ __launch_bounds__(256) void moe_logits(
     if (lane == 0) logits[(size_t)row * experts + ex] = s;
 }
 
-/// Softmax over the `E` router logits of each row (`blockIdx.x`), then the
-/// `k` largest picks in order, with their weights renormalized over the
-/// picks.
-template <int E>
-__device__ void moe_route(const float* logits, unsigned int* ids, float* wts, unsigned int k) {
-    constexpr int WAVES = E / 32;
-    __shared__ float wv[WAVES];
-    __shared__ unsigned int wi[WAVES];
+/// Softmax over the `experts` router logits of each row (`blockIdx.x`), then
+/// the `k` largest picks in order, with their weights renormalized over the
+/// picks. A thread per expert; the block may be wider than `experts`.
+extern "C" __global__ __launch_bounds__(1024) void moe_route(
+    const float* logits, unsigned int* ids, float* wts, unsigned int k, unsigned int experts) {
+    __shared__ float wv[32];
+    __shared__ unsigned int wi[32];
+    unsigned int waves = blockDim.x / 32;
     unsigned int row = blockIdx.x, e = threadIdx.x, lane = e & 31, wave = e >> 5;
-    float s = logits[(size_t)row * E + e];
+    bool real = e < experts;
+    float s = real ? logits[(size_t)row * experts + e] : -ZINF;
     float m = s;
     for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, SHFL_XOR(m, off, 32));
     if (lane == 0) wv[wave] = m;
     __syncthreads();
     float mx = wv[0];
-    for (int w = 1; w < WAVES; ++w) mx = fmaxf(mx, wv[w]);
+    for (unsigned int w = 1; w < waves; ++w) mx = fmaxf(mx, wv[w]);
     __syncthreads();
-    float ex = __expf(s - mx), t = ex;
+    float ex = real ? __expf(s - mx) : 0.f, t = ex;
     for (int off = 16; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
     if (lane == 0) wv[wave] = t;
     __syncthreads();
     float sum = 0.f;
-    for (int w = 0; w < WAVES; ++w) sum += wv[w];
-    float p = ex / sum;
+    for (unsigned int w = 0; w < waves; ++w) sum += wv[w];
+    float p = real ? ex / sum : -2.f;
     __syncthreads();
     bool taken = false;
-    float vals[8];
-    unsigned int picks[8];
+    float vals[MOE_TOP_K];
+    unsigned int picks[MOE_TOP_K];
     for (unsigned int j = 0; j < k; ++j) {
         float v = taken ? -1.f : p;
         unsigned int vi = e;
@@ -68,7 +71,7 @@ __device__ void moe_route(const float* logits, unsigned int* ids, float* wts, un
         __syncthreads();
         float bv = wv[0];
         unsigned int bi = wi[0];
-        for (int w = 1; w < WAVES; ++w)
+        for (unsigned int w = 1; w < waves; ++w)
             if (wv[w] > bv || (wv[w] == bv && wi[w] < bi)) {
                 bv = wv[w];
                 bi = wi[w];
@@ -91,20 +94,21 @@ __device__ void moe_route(const float* logits, unsigned int* ids, float* wts, un
 /// Sorts the `p` pairs by expert: `order` lists pair indices expert by
 /// expert, `pos` gives each pair its slot in `order`, and `start[e]` is the
 /// first slot of expert `e` (`start[E]` is `p`); `start[E + 1]` counts the
-/// experts with pairs and `start[E + 2..]` lists them. One block of `E`
-/// threads.
-template <int E>
-__device__ void moe_group(const unsigned int* ids, unsigned int* order, unsigned int* pos,
-                          unsigned int* start, unsigned int p) {
-    __shared__ unsigned int sc[E];
-    __shared__ unsigned int ac[E];
-    unsigned int e = threadIdx.x;
+/// experts with pairs and `start[E + 2..]` lists them, for `E` experts. A
+/// thread per expert; the block may be wider than `E`.
+extern "C" __global__ __launch_bounds__(1024) void moe_group(
+    const unsigned int* ids, unsigned int* order, unsigned int* pos, unsigned int* start,
+    unsigned int p, unsigned int E) {
+    __shared__ unsigned int sc[1024];
+    __shared__ unsigned int ac[1024];
+    unsigned int e = threadIdx.x, width = blockDim.x;
     unsigned int c = 0;
-    for (unsigned int i = 0; i < p; ++i) c += ids[i] == e;
+    if (e < E)
+        for (unsigned int i = 0; i < p; ++i) c += ids[i] == e;
     sc[e] = c;
     ac[e] = c > 0;
     __syncthreads();
-    for (unsigned int off = 1; off < E; off <<= 1) {
+    for (unsigned int off = 1; off < width; off <<= 1) {
         unsigned int v = e >= off ? sc[e - off] : 0;
         unsigned int a = e >= off ? ac[e - off] : 0;
         __syncthreads();
@@ -112,6 +116,7 @@ __device__ void moe_group(const unsigned int* ids, unsigned int* order, unsigned
         ac[e] += a;
         __syncthreads();
     }
+    if (e >= E) return;
     unsigned int s0 = sc[e] - c;
     start[e] = s0;
     if (e == 0) start[E] = p;
@@ -125,28 +130,6 @@ __device__ void moe_group(const unsigned int* ids, unsigned int* order, unsigned
             ++j;
         }
     }
-}
-
-extern "C" __global__ __launch_bounds__(128) void moe_route_128(
-    const float* logits, unsigned int* ids, float* wts, unsigned int k) {
-    moe_route<128>(logits, ids, wts, k);
-}
-
-extern "C" __global__ __launch_bounds__(128) void moe_group_128(
-    const unsigned int* ids, unsigned int* order, unsigned int* pos, unsigned int* start,
-    unsigned int p) {
-    moe_group<128>(ids, order, pos, start, p);
-}
-
-extern "C" __global__ __launch_bounds__(256) void moe_route_256(
-    const float* logits, unsigned int* ids, float* wts, unsigned int k) {
-    moe_route<256>(logits, ids, wts, k);
-}
-
-extern "C" __global__ __launch_bounds__(256) void moe_group_256(
-    const unsigned int* ids, unsigned int* order, unsigned int* pos, unsigned int* start,
-    unsigned int p) {
-    moe_group<256>(ids, order, pos, start, p);
 }
 
 /// Copies the normalized row of each sorted pair: `y[s]` is row `order[s] / k`.

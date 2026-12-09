@@ -9,6 +9,22 @@ mod qwen4;
 use crate::gguf::{Array, GgufFile, Value};
 use crate::model::ModelError;
 
+/// Most experts a MoE layer may have: the gpu router runs one block with a
+/// thread per expert.
+pub const MAX_EXPERTS: usize = 1024;
+/// Largest `expert_used_count` the gpu router keeps per row (`MOE_TOP_K` in
+/// moe.hip).
+pub const MAX_TOP_K: usize = 16;
+
+fn check_moe(arch: &str, experts: usize, top_k: usize) -> Result<(), ModelError> {
+    if experts == 0 || experts > MAX_EXPERTS || top_k == 0 || top_k > MAX_TOP_K.min(experts) {
+        return Err(ModelError::UnsupportedArchitecture(format!(
+            "{arch} with {experts} experts, {top_k} used"
+        )));
+    }
+    Ok(())
+}
+
 /// Everything the engine needs to build and run one model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchSpec {

@@ -39,11 +39,28 @@ pub(super) struct MixerKernels {
     pub qsa_store: PipelineHandle,
     pub qsa_score: PipelineHandle,
     pub qsa_select: PipelineHandle,
+    /// Router top-k and expert grouping, a thread per expert of the model.
+    pub moe: Option<MoeKernels>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct MoeKernels {
+    pub route: PipelineHandle,
+    pub group: PipelineHandle,
 }
 
 impl MixerKernels {
-    pub fn new(gpu: &mut Gpu, k: &Kernels) -> Result<Self, GpuError> {
+    pub fn new(gpu: &mut Gpu, k: &Kernels, experts: usize) -> Result<Self, GpuError> {
+        let threads = experts.next_multiple_of(32) as u32;
+        let moe = match experts {
+            0 => None,
+            _ => Some(MoeKernels {
+                route: gpu.pipe(k.hip, "moe_route", threads)?,
+                group: gpu.pipe(k.hip, "moe_group", threads)?,
+            }),
+        };
         Ok(Self {
+            moe,
             conv: gpu.zsl(&kernels::CONV_SILU, 256)?,
             l2: gpu.zsl(&kernels::L2_HEADS, 64)?,
             gates: gpu.zsl(&kernels::GDN_GATES, 256)?,
@@ -318,8 +335,12 @@ impl Layer {
                 let Some(sc) = &s.moe else {
                     unreachable!("moe layers have moe scratch")
                 };
+                let Some(mo) = mk.moe else {
+                    unreachable!("moe layers have moe kernels")
+                };
                 p.moe(
                     m,
+                    mo,
                     sc,
                     s.normed,
                     s.tmp,
