@@ -175,12 +175,6 @@ impl Stage {
     ) -> Result<Self, GpuModelError> {
         let mut gpu = Gpu::new(device);
         let k = Kernels::new(&mut gpu)?;
-        if let Some(a) = c
-            .attention()
-            .find(|a| format != KvFormat::F16 && k.prefill(a.head_dim as u32, format).is_none())
-        {
-            return Err(GpuModelError::KvPrefill(format, a.head_dim));
-        }
         let experts = c.layers.iter().map(|l| l.ffn.experts()).max().unwrap_or(0);
         let mk = MixerKernels::new(&mut gpu, &k, experts)?;
         let factors = if c.attention().any(|a| a.rope_factors) {

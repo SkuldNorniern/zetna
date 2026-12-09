@@ -2,7 +2,7 @@ use zengpu_hal::{BufferHandle, Scalar};
 
 use super::super::GpuModelError;
 use super::super::engine::KvFormat;
-use super::super::plan::{Gpu, Plan, Weight, flat};
+use super::super::plan::{Gpu, MAX_ROWS, Plan, Weight, flat};
 use super::super::stage::{Shape, Stage};
 use crate::arch::Attention;
 use crate::gguf::{GgmlType, GgufFile};
@@ -369,13 +369,19 @@ pub(in crate::gpu) fn attention(
     let tail = [Scalar::U32(a.window), Scalar::U32(a.ring)];
     let (keep, words, top) = a.sparse.unwrap_or((table, 0, u32::MAX));
     let sel = [Scalar::U32(words), Scalar::U32(top)];
-    if a.decode > 0 {
-        let span = if a.window > 0 {
-            a.len.min(a.window)
-        } else {
-            a.len
-        };
-        let split = span.div_ceil(MAX_SPLITS).next_multiple_of(32).max(32);
+    let prefill_rows = p.n - a.decode;
+    let by_row = a.format != KvFormat::F16
+        && prefill_rows > 0
+        && a.prefill.is_some()
+        && k.prefill(a.d, a.format).is_none();
+    let (rows, len) = match (by_row, a.prefill) {
+        (true, Some((_, pos))) => (p.n, a.len.max(pos + prefill_rows)),
+        _ => (a.decode, a.len),
+    };
+    if rows > 0 {
+        let span = if a.window > 0 { len.min(a.window) } else { len };
+        let most = (MAX_SPLITS * MAX_ROWS as u32 / rows).clamp(1, MAX_SPLITS);
+        let split = span.div_ceil(most).next_multiple_of(32).max(32);
         let splits = span.div_ceil(split);
         let (pipe, g) = k.decode(a.d, a.group, a.format);
         let mut scalars = vec![
@@ -392,19 +398,19 @@ pub(in crate::gpu) fn attention(
             pipe,
             &[q, keys, values, out, part, meta, table, keep],
             scalars,
-            [a.kv_heads * a.group.div_ceil(g), a.decode, splits],
+            [a.kv_heads * a.group.div_ceil(g), rows, splits],
         );
         if splits > 1 {
             p.launch(
                 k.combine,
                 &[part, out],
                 vec![Scalar::U32(a.d), Scalar::U32(a.heads), Scalar::U32(splits)],
-                [a.heads, a.decode, 1],
+                [a.heads, rows, 1],
             );
         }
     }
-    let n = p.n - a.decode;
-    let Some((toff, pos)) = a.prefill.filter(|_| n > 0) else {
+    let n = prefill_rows;
+    let Some((toff, pos)) = a.prefill.filter(|_| n > 0 && !by_row) else {
         return;
     };
     let first = Scalar::U32(a.decode);

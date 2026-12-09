@@ -33,15 +33,9 @@ pub enum GpuModelError {
     Model(ModelError),
     Gguf(GgufError),
     Gpu(GpuError),
-    Tensor {
-        name: String,
-        ty: GgmlType,
-    },
+    Tensor { name: String, ty: GgmlType },
     ContextFull(usize),
     KvFull,
-    /// A quantized cache of this format needs the wmma prefill kernels for
-    /// this head dim.
-    KvPrefill(KvFormat, usize),
 }
 
 impl fmt::Display for GpuModelError {
@@ -55,9 +49,6 @@ impl fmt::Display for GpuModelError {
             }
             GpuModelError::ContextFull(n) => write!(f, "context of {n} tokens is full"),
             GpuModelError::KvFull => write!(f, "kv cache pool is full"),
-            GpuModelError::KvPrefill(format, d) => {
-                write!(f, "kv {format} needs gfx12 wmma prefill at head dim {d}")
-            }
         }
     }
 }
