@@ -405,14 +405,11 @@ mod tests {
 
     #[test]
     fn renders_like_llama_cpp() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some(path) =
+            crate::gguf::test_model("lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf")
+        else {
             return;
         };
-        let path = PathBuf::from(home)
-            .join(".lmstudio/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q5_K_M.gguf");
-        if !path.exists() {
-            return;
-        }
         let t = ChatTemplate::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat");
         for line in fs::read_to_string(dir.join("qwen35.jsonl"))

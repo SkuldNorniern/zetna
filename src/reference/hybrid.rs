@@ -308,14 +308,11 @@ mod tests {
 
     #[test]
     fn matches_llama_cpp_on_qwen35() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some(path) =
+            crate::gguf::test_model("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
+        else {
             return;
         };
-        let path = PathBuf::from(home)
-            .join(".lmstudio/models/lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf");
-        if !path.exists() {
-            return;
-        }
         let mut model = HybridCpuModel::load(&GgufFile::open(&path).unwrap()).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();

@@ -178,6 +178,25 @@ impl GgufFile {
     }
 }
 
+/// Root of the test models, `$ZETNA_MODELS` or `~/.lmstudio/models`.
+#[cfg(test)]
+pub(crate) fn test_models() -> Option<std::path::PathBuf> {
+    std::env::var_os("ZETNA_MODELS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".lmstudio/models")))
+}
+
+/// A test model under `test_models()`, or `None` to skip; with
+/// `ZETNA_REQUIRE_MODELS` set a missing one fails the test instead.
+#[cfg(test)]
+pub(crate) fn test_model(rel: &str) -> Option<std::path::PathBuf> {
+    let path = test_models().map(|r| r.join(rel)).filter(|p| p.exists());
+    if path.is_none() && std::env::var_os("ZETNA_REQUIRE_MODELS").is_some() {
+        panic!("ZETNA_REQUIRE_MODELS: no model {rel}");
+    }
+    path
+}
+
 fn validate_tensors(
     raw: Vec<(String, Vec<u64>, u32, u64)>,
     alignment: u64,
@@ -403,10 +422,9 @@ mod tests {
 
     #[test]
     fn reads_local_lmstudio_models() {
-        let Some(home) = env::var_os("HOME") else {
+        let Some(root) = test_models() else {
             return;
         };
-        let root = PathBuf::from(home).join(".lmstudio/models");
         let Ok(orgs) = fs::read_dir(&root) else {
             return;
         };
