@@ -108,18 +108,29 @@ extern "C" __global__ __launch_bounds__(256) void softcap(float* x, float cap, u
 
 /// Per group of `n` (`blockIdx.x`): rms norm times row `group % wrap` of
 /// `w` into `out`, and the same values quantized like `quantize_q8` into
-/// `xq` over `total` elements.
+/// `xq` over `total` elements. With `streams` > 0 the group first adds
+/// row `group / streams` of `b`, gated by 2 sigmoid(`inj[group]`), into `x`.
 extern "C" __global__ __launch_bounds__(1024) void group_rms_q8(
-    const float* x, const float* w, float* out, signed char* xq, unsigned int n,
-    unsigned int wrap, float eps, unsigned int total) {
+    float* x, const float* b, const float* inj, const float* w, float* out, signed char* xq,
+    unsigned int n, unsigned int wrap, float eps, unsigned int total, unsigned int streams) {
     __shared__ float part[32];
     unsigned int g = blockIdx.x, tid = threadIdx.x;
     size_t base = (size_t)g * n;
     const float* wr = w + (size_t)(g % wrap) * n;
     float ss = 0.f;
-    for (unsigned int i = tid; i < n; i += blockDim.x) {
-        float v = x[base + i];
-        ss += v * v;
+    if (streams > 0) {
+        const float* br = b + (size_t)(g / streams) * n;
+        float gate = 2.f / (1.f + __expf(-inj[g]));
+        for (unsigned int i = tid; i < n; i += blockDim.x) {
+            float v = x[base + i] + gate * br[i];
+            x[base + i] = v;
+            ss += v * v;
+        }
+    } else {
+        for (unsigned int i = tid; i < n; i += blockDim.x) {
+            float v = x[base + i];
+            ss += v * v;
+        }
     }
     for (int off = 16; off > 0; off >>= 1) ss += SHFL_XOR(ss, off, 32);
     if ((tid & 31) == 0) part[tid / 32] = ss;

@@ -108,6 +108,7 @@ impl Stage {
         m: &Mix,
         c: &ArchSpec,
         input: BufferHandle,
+        post: bool,
     ) {
         let (s, mk, n) = (&self.s, &self.mk, p.n);
         let (h, st) = (c.hidden as u32, streams(c));
@@ -117,23 +118,29 @@ impl Stage {
             Some(xq) => {
                 p.launch(
                     p.k.group_rms_q8,
-                    &[input, m.norm, s.hcn, xq],
+                    &[input, s.tmp, s.inj, m.norm, s.hcn, xq],
                     vec![
                         Scalar::U32(h),
                         Scalar::U32(st),
                         Scalar::F32(c.norm_eps),
                         Scalar::U32(n * r),
+                        Scalar::U32(if post { st } else { 0 }),
                     ],
                     [n * st, 1, 1],
                 );
                 p.set_q8(s.hcn, r);
             }
-            None => p.launch(
-                mk.group_rms,
-                &[input, m.norm, s.hcn],
-                vec![Scalar::U32(h), Scalar::U32(st), Scalar::F32(c.norm_eps)],
-                [n * st, 1, 1],
-            ),
+            None => {
+                if post {
+                    self.hc_post(p, c);
+                }
+                p.launch(
+                    mk.group_rms,
+                    &[input, m.norm, s.hcn],
+                    vec![Scalar::U32(h), Scalar::U32(st), Scalar::F32(c.norm_eps)],
+                    [n * st, 1, 1],
+                );
+            }
         }
         p.matmul(m.down, s.hcn, s.hlo, wide, r);
         let scale = 1.0 / st as f32;

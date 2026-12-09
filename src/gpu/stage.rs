@@ -500,14 +500,16 @@ impl Stage {
         p.matmul(m.eh_proj, m.cat, s.x, h, 2 * h);
         p.n = n;
         if let Some([am, fm]) = &m.block.hyper {
-            self.hc_mix(p, am, c, s.x);
+            self.hc_mix(p, am, c, s.x, false);
             self.attention(p, a, h, eps, shape, meta);
-            self.hc_post(p, c);
-            self.hc_mix(p, fm, c, s.x);
+            self.hc_mix(p, fm, c, s.x, true);
             m.block.ffn(p, s, &self.mk, h);
-            self.hc_post(p, c);
             if let (true, Some(hm)) = (shape.head, &m.head_mix) {
-                self.hc_mix(p, hm, c, s.x);
+                self.hc_mix(p, hm, c, s.x, true);
+            } else {
+                self.hc_post(p, c);
+            }
+            if let (true, Some(_)) = (shape.head, &m.head_mix) {
                 let vocab = c.vocab as u32;
                 p.matmul(m.draft, s.normed, s.logits, vocab, h);
                 p.argmax(s.logits, s.best, s.best_at, vocab, n);
@@ -713,7 +715,7 @@ impl Stage {
     fn final_norm(&self, p: &mut Plan<'_>, hd: &Head, c: &ArchSpec) {
         let s = &self.s;
         match (&hd.mix, hd.out_norm) {
-            (Some(m), _) => self.hc_mix(p, m, c, s.x),
+            (Some(m), _) => self.hc_mix(p, m, c, s.x, false),
             (None, Some(w)) => p.rms(s.x, w, s.normed, c.hidden as u32, p.n, c.norm_eps),
             (None, None) => {}
         }
@@ -730,21 +732,28 @@ impl Stage {
             }
             self.hc_spread(p, c);
         }
+        let mut pending = false;
         for l in &self.layers {
             let Some([am, fm]) = &l.hyper else {
                 unreachable!("hyper-connection models load every layer's mixes")
             };
             if let Some(w) = &l.ple {
+                if pending {
+                    self.hc_post(p, c);
+                    pending = false;
+                }
                 self.ple(p, w, c, shape.groups);
             }
-            self.hc_mix(p, am, c, s.x);
+            self.hc_mix(p, am, c, s.x, pending);
             match &l.mixer {
                 MixerWeights::Attention(a) => self.attention(p, a, h, eps, shape, s.meta),
                 MixerWeights::DeltaNet(d) => self.delta_net(p, d, h, eps, shape),
             }
-            self.hc_post(p, c);
-            self.hc_mix(p, fm, c, s.x);
+            self.hc_mix(p, fm, c, s.x, true);
             l.ffn(p, s, &self.mk, h);
+            pending = true;
+        }
+        if pending {
             self.hc_post(p, c);
         }
     }
