@@ -102,15 +102,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "cuda-oxide"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "311ff2c282d84828ff1b9cc610fcdf5e1a6ef987889f28e1554997b89e03cb66"
-dependencies = [
- "num_enum",
-]
-
-[[package]]
 name = "derivre"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -281,27 +272,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num_enum"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f646caf906c20226733ed5b1374287eb97e3c2a5c227ce668c1f2ce20ae57c9"
-dependencies = [
- "num_enum_derive",
-]
-
-[[package]]
-name = "num_enum_derive"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcbff9bc912032c62bf65ef1d5aea88983b420f4f839db1e9b0c281a25c9c799"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "objc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -344,16 +314,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "proc-macro-crate"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f4c021e1093a56626774e81216a4ce732a735e5bad4868a03f3ed65ca0c3919"
-dependencies = [
- "once_cell",
- "toml_edit",
-]
 
 [[package]]
 name = "proc-macro2"
@@ -534,17 +494,6 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "1.0.109"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
@@ -579,23 +528,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-
-[[package]]
-name = "toml_edit"
-version = "0.19.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5bb770da30e5cbfde35a2d7b9b8a2c4b8ef89548a7a6aeab5c9a576e3e7421"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "winnow",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -623,15 +555,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
-name = "winnow"
-version = "0.5.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f593a95398737aeed53e489c785df13f3618e41dbcd6718c6addbf1395aa6876"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -640,15 +563,14 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "zen-window-handle"
 version = "0.1.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 
 [[package]]
 name = "zengpu-cuda"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 dependencies = [
  "cc",
- "cuda-oxide",
  "log",
  "zengpu-hal",
 ]
@@ -656,7 +578,7 @@ dependencies = [
 [[package]]
 name = "zengpu-hal"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 dependencies = [
  "zen-window-handle",
 ]
@@ -664,7 +586,7 @@ dependencies = [
 [[package]]
 name = "zengpu-hip"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 dependencies = [
  "log",
  "zengpu-hal",
@@ -673,7 +595,7 @@ dependencies = [
 [[package]]
 name = "zengpu-shader"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 dependencies = [
  "zengpu-hal",
  "zengpu-zsl",
@@ -682,12 +604,12 @@ dependencies = [
 [[package]]
 name = "zengpu-spv"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 
 [[package]]
 name = "zengpu-vulkan"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 dependencies = [
  "ash",
  "log",
@@ -700,7 +622,7 @@ dependencies = [
 [[package]]
 name = "zengpu-zsl"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 dependencies = [
  "zengpu-zslc",
 ]
@@ -708,7 +630,7 @@ dependencies = [
 [[package]]
 name = "zengpu-zslc"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a8cf1261056d4ff8a357c07fa00991f3524f3ac2#a8cf1261056d4ff8a357c07fa00991f3524f3ac2"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=a0d8936d591df66ac3aa7eccafcc2245fbea939b#a0d8936d591df66ac3aa7eccafcc2245fbea939b"
 
 [[package]]
 name = "zerocopy"

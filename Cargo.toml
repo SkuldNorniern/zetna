@@ -20,11 +20,11 @@ llguidance = "1.9.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "serde"] }
 serde_json = "1.0.154"
 toktrie = "1.9.1"
-zengpu-hal = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a8cf1261056d4ff8a357c07fa00991f3524f3ac2" }
-zengpu-cuda = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a8cf1261056d4ff8a357c07fa00991f3524f3ac2", optional = true }
-zengpu-hip = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a8cf1261056d4ff8a357c07fa00991f3524f3ac2", optional = true }
-zengpu-vulkan = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a8cf1261056d4ff8a357c07fa00991f3524f3ac2", optional = true }
-zengpu-shader = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a8cf1261056d4ff8a357c07fa00991f3524f3ac2", default-features = false, optional = true }
+zengpu-hal = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a0d8936d591df66ac3aa7eccafcc2245fbea939b" }
+zengpu-cuda = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a0d8936d591df66ac3aa7eccafcc2245fbea939b", optional = true }
+zengpu-hip = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a0d8936d591df66ac3aa7eccafcc2245fbea939b", optional = true }
+zengpu-vulkan = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a0d8936d591df66ac3aa7eccafcc2245fbea939b", optional = true }
+zengpu-shader = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "a0d8936d591df66ac3aa7eccafcc2245fbea939b", default-features = false, optional = true }
 
 [lints.clippy]
 absolute_paths = "deny"
