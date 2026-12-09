@@ -338,6 +338,7 @@ pub(super) struct Kernels {
     pub store_kv: PipelineHandle,
     pub argmax: PipelineHandle,
     /// Router and pair sort for 128 and for 256 experts.
+    moe_logits: PipelineHandle,
     moe_route: [PipelineHandle; 2],
     moe_group: [PipelineHandle; 2],
     moe_gather: PipelineHandle,
@@ -416,6 +417,7 @@ impl Kernels {
             rms: gpu.zsl(&kernels::RMS_NORM, 256)?,
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
+            moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
             moe_route: [
                 gpu.pipe(hip, "moe_route_128", 128)?,
                 gpu.pipe(hip, "moe_route_256", 256)?,
@@ -683,9 +685,15 @@ impl<'a> Plan<'a> {
         let (rows_in, rows_ffn) = (hidden, ffn);
         let wide = usize::from(m.experts > 128);
         self.launch(
+            self.k.moe_logits,
+            &[x, m.router, sc.gate],
+            vec![Scalar::U32(hidden), Scalar::U32(m.experts)],
+            [m.experts.div_ceil(8), n, 1],
+        );
+        self.launch(
             self.k.moe_route[wide],
-            &[x, m.router, sc.ids, sc.wts],
-            vec![Scalar::U32(hidden), Scalar::U32(top_k)],
+            &[sc.gate, sc.ids, sc.wts],
+            vec![Scalar::U32(top_k)],
             [n, 1, 1],
         );
         self.launch(

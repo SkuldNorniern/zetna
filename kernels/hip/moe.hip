@@ -1,54 +1,81 @@
-/// Router logits of one row over `E` experts (one thread each), softmax,
-/// then the `k` largest picks in order, with their weights renormalized over
-/// the picks.
-template <int E>
-__device__ void moe_route(const float* x, const float* router, unsigned int* ids, float* wts,
-                          unsigned int h, unsigned int k) {
-    __shared__ float red[E];
-    __shared__ unsigned int ri[E];
-    unsigned int row = blockIdx.x, e = threadIdx.x;
+/// Router logits: one wave per expert (8 per block, `blockIdx.y` the row),
+/// lanes across `h`.
+extern "C" __global__ __launch_bounds__(256) void moe_logits(
+    const float* x, const float* router, float* logits, unsigned int h, unsigned int experts) {
+    unsigned int lane = threadIdx.x & 31, ex = blockIdx.x * 8 + (threadIdx.x >> 5);
+    unsigned int row = blockIdx.y;
+    if (ex >= experts) return;
     const float* xr = x + (size_t)row * h;
-    const float* w = router + (size_t)e * h;
+    const float* w = router + (size_t)ex * h;
     float s = 0.f;
-    for (unsigned int i = 0; i < h; ++i) s += w[i] * xr[i];
-    red[e] = s;
-    __syncthreads();
-    for (unsigned int st = E / 2; st > 0; st >>= 1) {
-        if (e < st) red[e] = fmaxf(red[e], red[e + st]);
-        __syncthreads();
+    if ((h & 3) == 0) {
+        const float4* w4 = (const float4*)w;
+        const float4* x4 = (const float4*)xr;
+        for (unsigned int i = lane; i < h / 4; i += 32) {
+            float4 a = w4[i], b = x4[i];
+            s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    } else {
+        for (unsigned int i = lane; i < h; i += 32) s += w[i] * xr[i];
     }
-    float mx = red[0];
+    for (int off = 16; off > 0; off >>= 1) s += SHFL_XOR(s, off, 32);
+    if (lane == 0) logits[(size_t)row * experts + ex] = s;
+}
+
+/// Softmax over the `E` router logits of each row (`blockIdx.x`), then the
+/// `k` largest picks in order, with their weights renormalized over the
+/// picks.
+template <int E>
+__device__ void moe_route(const float* logits, unsigned int* ids, float* wts, unsigned int k) {
+    constexpr int WAVES = E / 32;
+    __shared__ float wv[WAVES];
+    __shared__ unsigned int wi[WAVES];
+    unsigned int row = blockIdx.x, e = threadIdx.x, lane = e & 31, wave = e >> 5;
+    float s = logits[(size_t)row * E + e];
+    float m = s;
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, SHFL_XOR(m, off, 32));
+    if (lane == 0) wv[wave] = m;
     __syncthreads();
-    float ex = __expf(s - mx);
-    red[e] = ex;
+    float mx = wv[0];
+    for (int w = 1; w < WAVES; ++w) mx = fmaxf(mx, wv[w]);
     __syncthreads();
-    for (unsigned int st = E / 2; st > 0; st >>= 1) {
-        if (e < st) red[e] += red[e + st];
-        __syncthreads();
-    }
-    float p = ex / red[0];
+    float ex = __expf(s - mx), t = ex;
+    for (int off = 16; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
+    if (lane == 0) wv[wave] = t;
+    __syncthreads();
+    float sum = 0.f;
+    for (int w = 0; w < WAVES; ++w) sum += wv[w];
+    float p = ex / sum;
     __syncthreads();
     bool taken = false;
     float vals[8];
     unsigned int picks[8];
     for (unsigned int j = 0; j < k; ++j) {
-        red[e] = taken ? -1.f : p;
-        ri[e] = e;
-        __syncthreads();
-        for (unsigned int st = E / 2; st > 0; st >>= 1) {
-            if (e < st) {
-                float ov = red[e + st];
-                unsigned int oi = ri[e + st];
-                if (ov > red[e] || (ov == red[e] && oi < ri[e])) {
-                    red[e] = ov;
-                    ri[e] = oi;
-                }
+        float v = taken ? -1.f : p;
+        unsigned int vi = e;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = SHFL_XOR(v, off, 32);
+            unsigned int oi = SHFL_XOR(vi, off, 32);
+            if (ov > v || (ov == v && oi < vi)) {
+                v = ov;
+                vi = oi;
             }
-            __syncthreads();
         }
-        vals[j] = red[0];
-        picks[j] = ri[0];
-        if (e == picks[j]) taken = true;
+        if (lane == 0) {
+            wv[wave] = v;
+            wi[wave] = vi;
+        }
+        __syncthreads();
+        float bv = wv[0];
+        unsigned int bi = wi[0];
+        for (int w = 1; w < WAVES; ++w)
+            if (wv[w] > bv || (wv[w] == bv && wi[w] < bi)) {
+                bv = wv[w];
+                bi = wi[w];
+            }
+        vals[j] = bv;
+        picks[j] = bi;
+        if (e == bi) taken = true;
         __syncthreads();
     }
     if (e == 0) {
@@ -93,9 +120,8 @@ __device__ void moe_group(const unsigned int* ids, unsigned int* order, unsigned
 }
 
 extern "C" __global__ __launch_bounds__(128) void moe_route_128(
-    const float* x, const float* router, unsigned int* ids, float* wts, unsigned int h,
-    unsigned int k) {
-    moe_route<128>(x, router, ids, wts, h, k);
+    const float* logits, unsigned int* ids, float* wts, unsigned int k) {
+    moe_route<128>(logits, ids, wts, k);
 }
 
 extern "C" __global__ __launch_bounds__(128) void moe_group_128(
@@ -105,9 +131,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_group_128(
 }
 
 extern "C" __global__ __launch_bounds__(256) void moe_route_256(
-    const float* x, const float* router, unsigned int* ids, float* wts, unsigned int h,
-    unsigned int k) {
-    moe_route<256>(x, router, ids, wts, h, k);
+    const float* logits, unsigned int* ids, float* wts, unsigned int k) {
+    moe_route<256>(logits, ids, wts, k);
 }
 
 extern "C" __global__ __launch_bounds__(256) void moe_group_256(
