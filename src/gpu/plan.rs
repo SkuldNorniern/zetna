@@ -408,7 +408,7 @@ impl Kernels {
             glu: gpu.pipe(hip, "glu", 256)?,
             glu_f16: gpu.pipe(hip, "glu_f16", 256)?,
             glu_q8: gpu.pipe(hip, "glu_q8", 256)?,
-            group_rms_q8: gpu.pipe(hip, "group_rms_q8", 256)?,
+            group_rms_q8: gpu.pipe(hip, "group_rms_q8", 1024)?,
             hc_split_q8: gpu.pipe(hip, "hc_split_q8", 256)?,
             moe_gather_q8: gpu.pipe(hip, "moe_gather_q8", 256)?,
             norm_rope: gpu.pipe(hip, "norm_rope", 128)?,

@@ -109,20 +109,25 @@ extern "C" __global__ __launch_bounds__(256) void softcap(float* x, float cap, u
 /// Per group of `n` (`blockIdx.x`): rms norm times row `group % wrap` of
 /// `w` into `out`, and the same values quantized like `quantize_q8` into
 /// `xq` over `total` elements.
-extern "C" __global__ __launch_bounds__(256) void group_rms_q8(
+extern "C" __global__ __launch_bounds__(1024) void group_rms_q8(
     const float* x, const float* w, float* out, signed char* xq, unsigned int n,
     unsigned int wrap, float eps, unsigned int total) {
-    __shared__ float red[256];
+    __shared__ float part[32];
     unsigned int g = blockIdx.x, tid = threadIdx.x;
     size_t base = (size_t)g * n;
     const float* wr = w + (size_t)(g % wrap) * n;
     float ss = 0.f;
-    for (unsigned int i = tid; i < n; i += 256) {
+    for (unsigned int i = tid; i < n; i += blockDim.x) {
         float v = x[base + i];
         ss += v * v;
     }
-    float inv = rsqrtf(block_reduce(ss, red, false) / (float)n + eps);
-    for (unsigned int i = tid; i < n; i += 256) {
+    for (int off = 16; off > 0; off >>= 1) ss += SHFL_XOR(ss, off, 32);
+    if ((tid & 31) == 0) part[tid / 32] = ss;
+    __syncthreads();
+    float t = 0.f;
+    for (unsigned int j = 0; j < blockDim.x / 32; j++) t += part[j];
+    float inv = rsqrtf(t / (float)n + eps);
+    for (unsigned int i = tid; i < n; i += blockDim.x) {
         float v = x[base + i] * inv * wr[i];
         out[base + i] = v;
         q8_store(v, (unsigned int)(base + i), xq, total);
