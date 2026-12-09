@@ -279,8 +279,9 @@ pub(super) struct Kernels {
     pub add: PipelineHandle,
     pub store_kv: PipelineHandle,
     pub argmax: PipelineHandle,
-    moe_route: PipelineHandle,
-    moe_group: PipelineHandle,
+    /// Router and pair sort for 128 and for 256 experts.
+    moe_route: [PipelineHandle; 2],
+    moe_group: [PipelineHandle; 2],
     moe_gather: PipelineHandle,
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
@@ -357,8 +358,14 @@ impl Kernels {
             rms: gpu.zsl(&kernels::RMS_NORM, 256)?,
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
-            moe_route: gpu.pipe(hip, "moe_route", 128)?,
-            moe_group: gpu.pipe(hip, "moe_group", 128)?,
+            moe_route: [
+                gpu.pipe(hip, "moe_route_128", 128)?,
+                gpu.pipe(hip, "moe_route_256", 256)?,
+            ],
+            moe_group: [
+                gpu.pipe(hip, "moe_group_128", 128)?,
+                gpu.pipe(hip, "moe_group_256", 256)?,
+            ],
             moe_gather: gpu.pipe(hip, "moe_gather", 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
@@ -616,14 +623,15 @@ impl<'a> Plan<'a> {
         let (n, pairs) = (self.n, self.n * top_k);
         let act = Scalar::U32(u32::from(func == Act::GeluTanh));
         let (rows_in, rows_ffn) = (hidden, ffn);
+        let wide = usize::from(m.experts > 128);
         self.launch(
-            self.k.moe_route,
+            self.k.moe_route[wide],
             &[x, m.router, sc.ids, sc.wts],
             vec![Scalar::U32(hidden), Scalar::U32(top_k)],
             [n, 1, 1],
         );
         self.launch(
-            self.k.moe_group,
+            self.k.moe_group[wide],
             &[sc.ids, sc.order, sc.pos, sc.start],
             vec![Scalar::U32(pairs)],
             [1, 1, 1],
@@ -640,8 +648,8 @@ impl<'a> Plan<'a> {
             vec![Scalar::U32(pairs), Scalar::U32(rows_in)],
             flat(pairs * hidden),
         );
-        self.moe_matmul(m.gate, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
-        self.moe_matmul(m.up, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
+        self.moe_matmul(m, m.gate, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
+        self.moe_matmul(m, m.up, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
         self.launch(
             self.k.glu,
             &[sc.gate, sc.up, sc.gate],
@@ -654,7 +662,7 @@ impl<'a> Plan<'a> {
             vec![Scalar::U32(pairs), Scalar::U32(rows_ffn)],
             flat(pairs * ffn),
         );
-        self.moe_matmul(m.down, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
+        self.moe_matmul(m, m.down, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
         self.launch(
             self.k.moe_combine,
             &[sc.dn, sc.wts, sc.pos, out],
@@ -667,6 +675,7 @@ impl<'a> Plan<'a> {
     #[allow(clippy::too_many_arguments)]
     fn moe_matmul(
         &mut self,
+        m: &Moe,
         w: Weight,
         xq: BufferHandle,
         y: BufferHandle,
@@ -688,7 +697,7 @@ impl<'a> Plan<'a> {
                 Scalar::U32(pairs),
                 Scalar::U32(blocks),
             ],
-            [rows.div_ceil(16), 128, 1],
+            [rows.div_ceil(16), m.experts, 1],
         );
     }
 

@@ -48,6 +48,7 @@ pub(super) enum MixerWeights {
 
 /// Router and stacked expert matrices of a mixture-of-experts FFN.
 pub(super) struct Moe {
+    pub experts: u32,
     pub router: BufferHandle,
     pub gate: Weight,
     pub up: Weight,
@@ -149,6 +150,7 @@ impl Layer {
                 let up = expert_matrix(gpu, g, &name("ffn_up_exps.weight"))?;
                 let down = expert_matrix(gpu, g, &name("ffn_down_exps.weight"))?;
                 FfnWeights::Moe(Moe {
+                    experts: spec.ffn.experts() as u32,
                     router,
                     gate,
                     up,

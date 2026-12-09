@@ -53,11 +53,17 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         out_gate: Gate::Sigmoid,
     });
     let shared = m.int("expert_shared_feed_forward_length").ok();
+    let (experts, top_k) = (m.int("expert_count")?, m.int("expert_used_count")?);
+    if !matches!(experts, 128 | 256) || top_k > super::qwen3moe::TOP_K {
+        return Err(ModelError::UnsupportedArchitecture(format!(
+            "qwen4exp with {experts} experts, {top_k} used"
+        )));
+    }
     let layer = |mixer: Mixer| LayerSpec {
         mixer,
         ffn: Ffn::Moe {
-            experts: m.int("expert_count").unwrap_or(0),
-            top_k: m.int("expert_used_count").unwrap_or(0),
+            experts,
+            top_k,
             ffn: m.int("expert_feed_forward_length").unwrap_or(0),
             act: Act::Silu,
             shared,

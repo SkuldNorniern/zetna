@@ -189,6 +189,13 @@ pub enum Ffn {
 }
 
 impl Ffn {
+    pub fn experts(&self) -> usize {
+        match self {
+            Ffn::Moe { experts, .. } => *experts,
+            Ffn::Glu { .. } => 0,
+        }
+    }
+
     pub fn width(&self) -> usize {
         match self {
             Ffn::Glu { ffn, .. } | Ffn::Moe { ffn, .. } => *ffn,
