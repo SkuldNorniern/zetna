@@ -514,10 +514,11 @@ mod tests {
         };
         let g = GgufFile::open(&path).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
-        let src =
-            fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/gguf/mod.rs"))
-                .unwrap();
-        let text: String = src.chars().take(6000).collect();
+        let text = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/prompts/rust-module.txt"),
+        )
+        .unwrap();
         let ids = tok.encode(
             &format!("{text}\n\nIn one sentence, this Rust module"),
             false,
