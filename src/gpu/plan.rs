@@ -321,6 +321,8 @@ pub(super) struct Kernels {
     glu: PipelineHandle,
     glu_f16: PipelineHandle,
     glu_q8: PipelineHandle,
+    pub group_rms_q8: PipelineHandle,
+    pub hc_split_q8: PipelineHandle,
     moe_gather_q8: PipelineHandle,
     norm_rope: PipelineHandle,
     post_add: PipelineHandle,
@@ -406,6 +408,8 @@ impl Kernels {
             glu: gpu.pipe(hip, "glu", 256)?,
             glu_f16: gpu.pipe(hip, "glu_f16", 256)?,
             glu_q8: gpu.pipe(hip, "glu_q8", 256)?,
+            group_rms_q8: gpu.pipe(hip, "group_rms_q8", 256)?,
+            hc_split_q8: gpu.pipe(hip, "hc_split_q8", 256)?,
             moe_gather_q8: gpu.pipe(hip, "moe_gather_q8", 256)?,
             norm_rope: gpu.pipe(hip, "norm_rope", 128)?,
             post_add: gpu.pipe(hip, "post_add", 256)?,
@@ -559,6 +563,22 @@ impl<'a> Plan<'a> {
             }
             self.matmul_group(&group, x, cols);
         }
+    }
+
+    /// Where a producer may leave its output quantized for a following
+    /// matmul by `w` over `cols`, when that matmul takes the int8 path.
+    pub fn q8_slot(&self, w: Weight, cols: u32) -> Option<BufferHandle> {
+        self.half.filter(|_| {
+            self.k.mm(w.ty).gemv_q8.is_some()
+                && self.n <= Q8_ROWS[4]
+                && cols % 32 == 0
+                && self.wide(w.ty).is_none()
+        })
+    }
+
+    /// The last op left `x` quantized in the `q8_slot`.
+    pub fn set_q8(&mut self, x: BufferHandle, cols: u32) {
+        self.q8 = Some((x, cols, self.n, self.ops.len()));
     }
 
     pub fn matmul(&mut self, w: Weight, x: BufferHandle, y: BufferHandle, rows: u32, cols: u32) {

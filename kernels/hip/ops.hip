@@ -105,3 +105,45 @@ extern "C" __global__ __launch_bounds__(256) void softcap(float* x, float cap, u
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = tanhf(x[i] / cap) * cap;
 }
+
+/// Per group of `n` (`blockIdx.x`): rms norm times row `group % wrap` of
+/// `w` into `out`, and the same values quantized like `quantize_q8` into
+/// `xq` over `total` elements.
+extern "C" __global__ __launch_bounds__(256) void group_rms_q8(
+    const float* x, const float* w, float* out, signed char* xq, unsigned int n,
+    unsigned int wrap, float eps, unsigned int total) {
+    __shared__ float red[256];
+    unsigned int g = blockIdx.x, tid = threadIdx.x;
+    size_t base = (size_t)g * n;
+    const float* wr = w + (size_t)(g % wrap) * n;
+    float ss = 0.f;
+    for (unsigned int i = tid; i < n; i += 256) {
+        float v = x[base + i];
+        ss += v * v;
+    }
+    float inv = rsqrtf(block_reduce(ss, red, false) / (float)n + eps);
+    for (unsigned int i = tid; i < n; i += 256) {
+        float v = x[base + i] * inv * wr[i];
+        out[base + i] = v;
+        q8_store(v, (unsigned int)(base + i), xq, total);
+    }
+}
+
+/// Splits each row of `rank + k` mix inputs, scaled: silu of the first
+/// `rank` into `lo`, also quantized like `quantize_q8` into `xq`, and the
+/// last `k` into `inj`. `rank` is a multiple of 32.
+extern "C" __global__ __launch_bounds__(256) void hc_split_q8(
+    const float* x, float* lo, float* inj, signed char* xq, unsigned int rows, unsigned int rank,
+    unsigned int k, float scale) {
+    unsigned int i = blockIdx.x * 256 + threadIdx.x, w = rank + k, low = rows * rank;
+    if (i < low) {
+        unsigned int row = i / rank, j = i % rank;
+        float v = x[(size_t)row * w + j] * scale;
+        v = v / (1.f + __expf(-v));
+        lo[i] = v;
+        q8_store(v, i, xq, low);
+    } else if (i < low + rows * k) {
+        unsigned int t = i - low, row = t / k, j = t % k;
+        inj[t] = x[(size_t)row * w + rank + j] * scale;
+    }
+}

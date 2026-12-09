@@ -113,24 +113,57 @@ impl Stage {
         let (h, st) = (c.hidden as u32, streams(c));
         let r = h * st;
         let wide = m.rank + m.inject;
-        p.launch(
-            mk.group_rms,
-            &[input, m.norm, s.hcn],
-            vec![Scalar::U32(h), Scalar::U32(st), Scalar::F32(c.norm_eps)],
-            [n * st, 1, 1],
-        );
+        match p.q8_slot(m.down, r).filter(|_| h % 32 == 0) {
+            Some(xq) => {
+                p.launch(
+                    p.k.group_rms_q8,
+                    &[input, m.norm, s.hcn, xq],
+                    vec![
+                        Scalar::U32(h),
+                        Scalar::U32(st),
+                        Scalar::F32(c.norm_eps),
+                        Scalar::U32(n * r),
+                    ],
+                    [n * st, 1, 1],
+                );
+                p.set_q8(s.hcn, r);
+            }
+            None => p.launch(
+                mk.group_rms,
+                &[input, m.norm, s.hcn],
+                vec![Scalar::U32(h), Scalar::U32(st), Scalar::F32(c.norm_eps)],
+                [n * st, 1, 1],
+            ),
+        }
         p.matmul(m.down, s.hcn, s.hlo, wide, r);
-        p.launch(
-            mk.hc_split,
-            &[s.hlo, s.hlo2, s.inj],
-            vec![
-                Scalar::U32(n * wide),
-                Scalar::U32(m.rank),
-                Scalar::U32(m.inject),
-                Scalar::F32(1.0 / st as f32),
-            ],
-            flat(n * wide),
-        );
+        let scale = 1.0 / st as f32;
+        match p.q8_slot(m.up, m.rank).filter(|_| m.rank % 32 == 0) {
+            Some(xq) => {
+                p.launch(
+                    p.k.hc_split_q8,
+                    &[s.hlo, s.hlo2, s.inj, xq],
+                    vec![
+                        Scalar::U32(n),
+                        Scalar::U32(m.rank),
+                        Scalar::U32(m.inject),
+                        Scalar::F32(scale),
+                    ],
+                    flat(n * wide),
+                );
+                p.set_q8(s.hlo2, m.rank);
+            }
+            None => p.launch(
+                mk.hc_split,
+                &[s.hlo, s.hlo2, s.inj],
+                vec![
+                    Scalar::U32(n * wide),
+                    Scalar::U32(m.rank),
+                    Scalar::U32(m.inject),
+                    Scalar::F32(scale),
+                ],
+                flat(n * wide),
+            ),
+        }
         p.matmul(m.up, s.hlo2, s.hgate, r, m.rank);
         p.launch(
             mk.hc_pre,
