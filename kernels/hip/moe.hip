@@ -151,11 +151,6 @@ extern "C" __global__ __launch_bounds__(256) void moe_gather(
     y[i] = x[(size_t)(order[s] / k) * h + j];
 }
 
-/// Lanes that share one row: as many as the row has units, from 4 to 32.
-__device__ __forceinline__ unsigned int moe_span(unsigned int units) {
-    return units >= 32 ? 32 : units >= 16 ? 16 : units >= 8 ? 8 : 4;
-}
-
 /// Expert `blockIdx.y` over its run of sorted pairs in `xq` (`total` pairs of
 /// `cols` int8 values, then their block scales), `R` pairs per pass.
 template <int T, int R, int W>
@@ -167,7 +162,7 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
     if (c == 0) return;
     const unsigned char* we = w + (size_t)e * expert_bytes;
     unsigned int units = cols / Q8Unit<T>::ELEMS;
-    unsigned int span = moe_span(units), per = 32 / span;
+    unsigned int span = lane_span(units), per = 32 / span;
     unsigned int lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
     unsigned int row0 = ((blockIdx.x * 8 + g) * per + sub) * W;
     if (row0 >= rows) return;

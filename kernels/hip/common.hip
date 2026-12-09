@@ -51,6 +51,12 @@ struct Pick {
     unsigned int block;
 };
 
+/// Lanes of a wave that share one weight row of `units` dot units, from 4
+/// to 32, so short rows still keep every lane busy.
+__device__ __forceinline__ unsigned int lane_span(unsigned int units) {
+    return units >= 32 ? 32 : units >= 16 ? 16 : units >= 8 ? 8 : 4;
+}
+
 __device__ Pick pick(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
                      float* y0, float* y1, float* y2, unsigned int r0, unsigned int r1,
                      unsigned int r2, unsigned int per) {

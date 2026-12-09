@@ -595,7 +595,14 @@ impl<'a> Plan<'a> {
         let class = ROWS.iter().position(|&(cap, _)| n <= cap).unwrap_or(3);
         let wmma = m.gemv_wmma.filter(|_| rows_gemv && n > ROWS[2].0);
         let per = match n {
-            _ if q8.is_some() => 16,
+            _ if q8.is_some() => {
+                let elems = if mats[0].0.ty == GgmlType::Q8_0 {
+                    32
+                } else {
+                    64
+                };
+                16 * lane_rows(cols / elems)
+            }
             _ if wmma.is_some() => 64,
             1 => 8,
             _ if rows_gemv => 8 * ROWS[class].1,
@@ -949,10 +956,14 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Rows one wave of `moe_gemv` covers per output row pair, matching
-/// `moe_span` in `moe.hip` for 64-value units.
+/// Rows one wave of `moe_gemv` covers per output row pair.
 fn moe_rows_per_wave(cols: u32) -> u32 {
-    let units = cols / 64;
+    lane_rows(cols / 64)
+}
+
+/// Weight rows that share one wave's lanes for rows of `units` dot units,
+/// matching `lane_span` in `common.hip`.
+fn lane_rows(units: u32) -> u32 {
     32 / match units {
         32.. => 32,
         16.. => 16,

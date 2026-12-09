@@ -291,14 +291,15 @@ template <int T, int R, int W>
 __device__ void gemv_q8(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
                         const signed char* xq, float* y0, float* y1, float* y2, unsigned int r0,
                         unsigned int r1, unsigned int r2, unsigned int n, unsigned int cols) {
-    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8 * W);
-    unsigned int g = threadIdx.x / 32, lane = threadIdx.x & 31;
-    unsigned int row0 = m.block * 8 * W + g * W;
+    unsigned int units = cols / Q8Unit<T>::ELEMS;
+    unsigned int span = lane_span(units), per = 32 / span;
+    Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8 * W * per);
+    unsigned int g = threadIdx.x / 32, lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
+    unsigned int row0 = ((m.block * 8 + g) * per + sub) * W;
     if (row0 >= m.rows) return;
     const float2* xd = (const float2*)(xq + (size_t)n * cols);
-    unsigned int units = cols / Q8Unit<T>::ELEMS;
     float acc[W][R] = {};
-    for (unsigned int u = lane; u < units; u += 32) {
+    for (unsigned int u = lane; u < units; u += span) {
         Q8Unit<T> wv[W];
         for (int w = 0; w < W; ++w) wv[w].load(row_ptr<T>(m.w, min(row0 + w, m.rows - 1), cols), u);
         for (int i = 0; i < R; ++i) {
@@ -311,7 +312,7 @@ __device__ void gemv_q8(const unsigned char* w0, const unsigned char* w1, const 
         if (i >= (int)n) break;
         for (int w = 0; w < W; ++w) {
             float t = acc[w][i];
-            for (int off = 16; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
+            for (unsigned int off = span / 2; off > 0; off >>= 1) t += SHFL_XOR(t, off, 32);
             if (lane == 0 && row0 + w < m.rows) m.y[(size_t)i * m.rows + row0 + w] = t;
         }
     }
