@@ -12,6 +12,17 @@ extern "C" __global__ __launch_bounds__(256) void glu(const float* gate, const f
     if (i < n) y[i] = glu_act(gate[i], act) * up[i];
 }
 
+/// `glu` that also leaves its output quantized like `quantize_q8`.
+extern "C" __global__ __launch_bounds__(256) void glu_q8(const float* gate, const float* up, float* y,
+                                                         signed char* xq, unsigned int count,
+                                                         unsigned int act) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float v = glu_act(gate[i], act) * up[i];
+    y[i] = v;
+    q8_store(v, i, xq, count);
+}
+
 extern "C" __global__ __launch_bounds__(256) void glu_f16(const float* gate, const float* up, f16* y,
                                                           unsigned int n, unsigned int act) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;

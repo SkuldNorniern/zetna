@@ -157,20 +157,26 @@ __device__ __forceinline__ int dot4(int a, int b, int c) {
 #endif
 }
 
-/// `x` rows as int8 blocks of 32 at `xq`, then each block's (scale, scale * sum) after
-/// the `n * cols` bytes.
-extern "C" __global__ __launch_bounds__(256) void quantize_q8(const float* x, signed char* xq, unsigned int n,
-                                                              unsigned int cols) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * cols) return;
-    float v = x[i], a = fabsf(v);
+/// Element `i` of `total` into the int8 layout of `quantize_q8`; each wave
+/// holds one block of 32 consecutive elements.
+__device__ __forceinline__ void q8_store(float v, unsigned int i, signed char* xq, unsigned int total) {
+    float a = fabsf(v);
     for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, SHFL_XOR(a, off, 32));
     float d = a / 127.f;
     int q = d > 0.f ? __float2int_rn(v / d) : 0;
     xq[i] = (signed char)q;
     int s = q;
     for (int off = 16; off > 0; off >>= 1) s += SHFL_XOR(s, off, 32);
-    if ((threadIdx.x & 31) == 0) ((float2*)(xq + (size_t)n * cols))[i / 32] = make_float2(d, d * (float)s);
+    if ((threadIdx.x & 31) == 0) ((float2*)(xq + total))[i / 32] = make_float2(d, d * (float)s);
+}
+
+/// `x` rows as int8 blocks of 32 at `xq`, then each block's (scale, scale * sum) after
+/// the `n * cols` bytes.
+extern "C" __global__ __launch_bounds__(256) void quantize_q8(const float* x, signed char* xq, unsigned int n,
+                                                              unsigned int cols) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * cols) return;
+    q8_store(x[i], i, xq, n * cols);
 }
 
 template <int T> struct Q8Unit;

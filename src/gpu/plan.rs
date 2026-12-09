@@ -320,6 +320,8 @@ pub(super) struct Kernels {
     quantize_q8: PipelineHandle,
     glu: PipelineHandle,
     glu_f16: PipelineHandle,
+    glu_q8: PipelineHandle,
+    moe_gather_q8: PipelineHandle,
     norm_rope: PipelineHandle,
     post_add: PipelineHandle,
     scale: PipelineHandle,
@@ -340,7 +342,6 @@ pub(super) struct Kernels {
     /// Router and pair sort for 128 and for 256 experts.
     moe_logits: PipelineHandle,
 
-    moe_gather: PipelineHandle,
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
     moe_q6k: PipelineHandle,
@@ -404,6 +405,8 @@ impl Kernels {
             quantize_q8: gpu.pipe(hip, "quantize_q8", 256)?,
             glu: gpu.pipe(hip, "glu", 256)?,
             glu_f16: gpu.pipe(hip, "glu_f16", 256)?,
+            glu_q8: gpu.pipe(hip, "glu_q8", 256)?,
+            moe_gather_q8: gpu.pipe(hip, "moe_gather_q8", 256)?,
             norm_rope: gpu.pipe(hip, "norm_rope", 128)?,
             post_add: gpu.pipe(hip, "post_add", 256)?,
             scale: gpu.pipe(hip, "scale", 256)?,
@@ -417,7 +420,6 @@ impl Kernels {
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
-            moe_gather: gpu.pipe(hip, "moe_gather", 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
             moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
@@ -482,6 +484,10 @@ pub(super) struct Plan<'a> {
     pub ops: Vec<Op>,
     /// f16 scratch holding the prefill gemm input.
     pub half: Option<BufferHandle>,
+    /// Input whose int8 form `half` holds, with its width, row count, and
+    /// the op count right after it was written; valid only while no other
+    /// op has run since.
+    q8: Option<(BufferHandle, u32, u32, usize)>,
 }
 
 /// Bytes of one expert's `rows x cols` k-quant matrix.
@@ -504,6 +510,7 @@ impl<'a> Plan<'a> {
             n,
             ops: Vec::new(),
             half: None,
+            q8: None,
         }
     }
 
@@ -606,12 +613,14 @@ impl<'a> Plan<'a> {
         }
         scalars.push(Scalar::U32(cols));
         if let Some((pipes, xq)) = q8 {
-            self.launch(
-                self.k.quantize_q8,
-                &[x, xq],
-                vec![Scalar::U32(n), Scalar::U32(cols)],
-                flat(n * cols),
-            );
+            if self.q8 != Some((x, cols, n, self.ops.len())) {
+                self.launch(
+                    self.k.quantize_q8,
+                    &[x, xq],
+                    vec![Scalar::U32(n), Scalar::U32(cols)],
+                    flat(n * cols),
+                );
+            }
             if n == 1 {
                 scalars.insert(3, Scalar::U32(n));
             }
@@ -622,6 +631,7 @@ impl<'a> Plan<'a> {
                 scalars,
                 [blocks, 1, 1],
             );
+            self.q8 = Some((x, cols, n, self.ops.len()));
             return;
         }
         let (pipe, groups) = match n {
@@ -701,29 +711,17 @@ impl<'a> Plan<'a> {
             [1, 1, 1],
         );
         self.launch(
-            self.k.moe_gather,
-            &[x, sc.order, sc.dn],
-            vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(hidden)],
-            flat(pairs * hidden),
-        );
-        self.launch(
-            self.k.quantize_q8,
-            &[sc.dn, sc.xq],
-            vec![Scalar::U32(pairs), Scalar::U32(rows_in)],
+            self.k.moe_gather_q8,
+            &[x, sc.order, sc.xq],
+            vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(rows_in)],
             flat(pairs * hidden),
         );
         self.moe_matmul(m, m.gate, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
         self.moe_matmul(m, m.up, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
         self.launch(
-            self.k.glu,
-            &[sc.gate, sc.up, sc.gate],
-            vec![Scalar::U32(pairs * ffn), act],
-            flat(pairs * ffn),
-        );
-        self.launch(
-            self.k.quantize_q8,
-            &[sc.gate, sc.xq2],
-            vec![Scalar::U32(pairs), Scalar::U32(rows_ffn)],
+            self.k.glu_q8,
+            &[sc.gate, sc.up, sc.gate, sc.xq2],
+            vec![Scalar::U32(pairs * rows_ffn), act],
             flat(pairs * ffn),
         );
         self.moe_matmul(m, m.down, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
@@ -800,12 +798,26 @@ impl<'a> Plan<'a> {
             );
             self.gemm(gemm, &[(w, y, rows)], xh, cols);
         } else {
-            self.launch(
-                self.k.glu,
-                &[gate, up, act],
-                vec![Scalar::U32(count), code],
-                flat(count),
-            );
+            let half = self.half.filter(|_| {
+                self.k.mm(w.ty).gemv_q8.is_some() && self.n <= Q8_ROWS[4] && cols % 32 == 0
+            });
+            match half {
+                Some(xq) => {
+                    self.launch(
+                        self.k.glu_q8,
+                        &[gate, up, act, xq],
+                        vec![Scalar::U32(count), code],
+                        flat(count),
+                    );
+                    self.q8 = Some((act, cols, self.n, self.ops.len()));
+                }
+                None => self.launch(
+                    self.k.glu,
+                    &[gate, up, act],
+                    vec![Scalar::U32(count), code],
+                    flat(count),
+                ),
+            }
             self.matmul(w, act, y, rows, cols);
         }
     }

@@ -132,14 +132,15 @@ extern "C" __global__ __launch_bounds__(1024) void moe_group(
     }
 }
 
-/// Copies the normalized row of each sorted pair: `y[s]` is row `order[s] / k`.
-extern "C" __global__ __launch_bounds__(256) void moe_gather(
-    const float* x, const unsigned int* order, float* y, unsigned int p, unsigned int k,
+/// Quantizes the normalized row of each sorted pair like `quantize_q8`: row
+/// `s` of `xq` is row `order[s] / k` of `x`.
+extern "C" __global__ __launch_bounds__(256) void moe_gather_q8(
+    const float* x, const unsigned int* order, signed char* xq, unsigned int p, unsigned int k,
     unsigned int h) {
     unsigned int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= p * h) return;
     unsigned int s = i / h, j = i % h;
-    y[i] = x[(size_t)(order[s] / k) * h + j];
+    q8_store(x[(size_t)(order[s] / k) * h + j], i, xq, p * h);
 }
 
 /// Expert `blockIdx.y` over its run of sorted pairs in `xq` (`total` pairs of
