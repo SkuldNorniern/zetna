@@ -1,13 +1,15 @@
+use std::cmp::Reverse;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, ptr};
 
-use zengpu_hal::{GpuDevice, GpuError, ReadSubmission, Submission};
+use zengpu_hal::{GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission};
 
 use super::GpuModelError;
 use super::layers::Layer;
+use super::layers::attention::QSA_DIM;
 use super::ngram::HostNgram;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
 use super::stage::{Loc, Shape, Stage, ring_tokens};
@@ -186,8 +188,55 @@ struct Last {
     tokens: Vec<u32>,
 }
 
-/// VRAM each device keeps free after the KV pool is sized.
-const HEADROOM: u64 = 512 << 20;
+/// VRAM a device keeps free after the KV pool is sized: at least
+/// `MIN_HEADROOM`, and a share of what it holds on larger devices.
+const MIN_HEADROOM: u64 = 512 << 20;
+const HEADROOM_SHARE: u64 = 32;
+
+fn headroom(b: &MemoryBudget) -> u64 {
+    MIN_HEADROOM.max(b.budget.max(b.device_local) / HEADROOM_SHARE)
+}
+
+/// Bytes a device can give to weights and cache.
+fn room(d: &Arc<dyn GpuDevice>) -> u64 {
+    d.memory_budget()
+        .map_or(0, |b| b.headroom().saturating_sub(headroom(&b)))
+}
+
+/// Cache bytes one token takes across the paged attention layers.
+fn kv_token_bytes(c: &ArchSpec, format: KvFormat) -> u64 {
+    c.attention()
+        .filter(|a| a.window.is_none())
+        .map(|a| {
+            let (k, v) = format.row_bytes(a.kv_heads * a.head_dim);
+            (k + v + a.indexer.as_ref().map_or(0, |_| QSA_DIM * 2)) as u64
+        })
+        .sum()
+}
+
+/// The fewest devices, roomiest first and kept in their given order, that
+/// hold `need` bytes with a tenth to spare; all of them when none do.
+fn pick_devices(devices: &[Arc<dyn GpuDevice>], need: u64) -> Vec<(Arc<dyn GpuDevice>, u64)> {
+    let rooms: Vec<u64> = devices.iter().map(room).collect();
+    let mut order: Vec<usize> = (0..devices.len()).collect();
+    order.sort_by_key(|&i| Reverse(rooms[i]));
+    let want = need + need / 10;
+    let mut have = 0;
+    let mut take = order.len();
+    for (n, &i) in order.iter().enumerate() {
+        have += rooms[i];
+        if have >= want {
+            take = n + 1;
+            break;
+        }
+    }
+    let mut chosen: Vec<usize> = order[..take].to_vec();
+    chosen.sort_unstable();
+    chosen
+        .into_iter()
+        .map(|i| (devices[i].clone(), rooms[i].max(1)))
+        .collect()
+}
 
 struct Seq {
     pos: usize,
@@ -275,14 +324,16 @@ fn tensor_bytes(g: &GgufFile, prefix: &str) -> u64 {
 /// First block of each stage, splitting block bytes plus each stage's
 /// `extra` bytes evenly. A stage always keeps at least one block, even when
 /// its extra bytes exceed its share.
-fn split_points(bytes: &[u64], extra: &[u64]) -> Vec<usize> {
+fn split_points(bytes: &[u64], extra: &[u64], weights: &[u64]) -> Vec<usize> {
     let stages = extra.len();
-    let total: u64 = bytes.iter().sum::<u64>() + extra.iter().sum::<u64>();
+    let total = u128::from(bytes.iter().sum::<u64>() + extra.iter().sum::<u64>());
+    let all = u128::from(weights.iter().sum::<u64>().max(1));
+    let share = |s: usize| total * u128::from(weights[..s].iter().sum::<u64>()) / all;
     let mut starts = vec![0];
     let mut acc = extra[0];
     for (i, b) in bytes.iter().enumerate() {
         let last = starts[starts.len() - 1];
-        if starts.len() < stages && i > last && acc >= total * starts.len() as u64 / stages as u64 {
+        if starts.len() < stages && i > last && u128::from(acc) >= share(starts.len()) {
             starts.push(i);
             acc += extra[starts.len() - 1];
         }
@@ -350,6 +401,14 @@ impl Engine {
             .or(g.tensor("token_embd.weight"))
             .map_or(0, |t| t.size);
         let mtp_bytes = tensor_bytes(g, &format!("blk.{blocks}."));
+        let kv_tokens = kv.unwrap_or(seqs * maxp * PAGE) as u64;
+        let need = layer_bytes.iter().sum::<u64>()
+            + head_bytes
+            + mtp_bytes
+            + kv_tokens * kv_token_bytes(&c, format);
+        let picked = pick_devices(devices, need);
+        let weights: Vec<u64> = picked.iter().map(|p| p.1).collect();
+        let devices: Vec<Arc<dyn GpuDevice>> = picked.into_iter().map(|p| p.0).collect();
         let count = devices.len().max(1);
         let place = match place {
             _ if count == 1 => HeadGpu::Last,
@@ -365,7 +424,7 @@ impl Engine {
             HeadGpu::Last => extra[count - 1] = head_bytes + mtp_bytes,
             _ => {}
         }
-        let starts = split_points(&layer_bytes, &extra);
+        let starts = split_points(&layer_bytes, &extra, &weights);
         let mut loads = stage_loads(&layer_bytes, &starts, mtp_bytes);
         let cut = match place {
             HeadGpu::First => 0,
@@ -411,7 +470,7 @@ impl Engine {
                 let free = b
                     .budget
                     .saturating_sub(b.usage)
-                    .saturating_sub(HEADROOM + st.ring_bytes());
+                    .saturating_sub(headroom(&b) + st.ring_bytes());
                 (per_page > 0).then(|| (free / per_page) as usize)
             })
             .min()
@@ -1543,5 +1602,18 @@ impl Queued {
             Some(x) => Ok(x.into_bytes()?),
             None => Err(GpuModelError::Gpu(GpuError::DeviceLost)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_points;
+
+    #[test]
+    fn split_follows_device_weights() {
+        let bytes = vec![10u64; 30];
+        assert_eq!(split_points(&bytes, &[0, 0], &[1, 1]), vec![0, 15]);
+        assert_eq!(split_points(&bytes, &[0, 0], &[2, 1]), vec![0, 20]);
+        assert_eq!(split_points(&bytes, &[0, 60], &[1, 1]), vec![0, 18]);
     }
 }
