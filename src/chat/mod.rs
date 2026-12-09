@@ -398,6 +398,7 @@ fn parse_call(body: &str) -> Option<ToolCall> {
 
 #[cfg(test)]
 mod tests {
+    use crate::gguf::test_model;
     use std::path::PathBuf;
     use std::{env, fs};
 
@@ -405,8 +406,7 @@ mod tests {
 
     #[test]
     fn renders_like_llama_cpp() {
-        let Some(path) =
-            crate::gguf::test_model("lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf")
+        let Some(path) = test_model("lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf")
         else {
             return;
         };

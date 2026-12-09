@@ -443,13 +443,14 @@ impl Tokenizer {
 
 #[cfg(test)]
 mod tests {
+    use crate::gguf::test_model;
     use std::path::PathBuf;
     use std::{env, fs};
 
     use super::*;
 
     fn local(model: &str) -> Option<Tokenizer> {
-        let path = crate::gguf::test_model(model)?;
+        let path = test_model(model)?;
         let g = GgufFile::open(path).unwrap();
         Some(Tokenizer::from_gguf(&g).unwrap())
     }

@@ -300,6 +300,7 @@ fn delta_net(n: &mut DeltaNet, c: &HybridConfig, x: &[f32]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use crate::gguf::test_model;
     use std::path::PathBuf;
     use std::{env, fs};
 
@@ -308,8 +309,7 @@ mod tests {
 
     #[test]
     fn matches_llama_cpp_on_qwen35() {
-        let Some(path) =
-            crate::gguf::test_model("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
+        let Some(path) = test_model("lmstudio-community/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf")
         else {
             return;
         };

@@ -4,6 +4,8 @@ mod tensor;
 mod value;
 
 use std::collections::HashSet;
+#[cfg(test)]
+use std::env;
 use std::fs::File;
 use std::io::BufReader;
 use std::os::unix::fs::FileExt;
@@ -180,18 +182,18 @@ impl GgufFile {
 
 /// Root of the test models, `$ZETNA_MODELS` or `~/.lmstudio/models`.
 #[cfg(test)]
-pub(crate) fn test_models() -> Option<std::path::PathBuf> {
-    std::env::var_os("ZETNA_MODELS")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".lmstudio/models")))
+pub(crate) fn test_models() -> Option<PathBuf> {
+    env::var_os("ZETNA_MODELS")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".lmstudio/models")))
 }
 
 /// A test model under `test_models()`, or `None` to skip; with
 /// `ZETNA_REQUIRE_MODELS` set a missing one fails the test instead.
 #[cfg(test)]
-pub(crate) fn test_model(rel: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn test_model(rel: &str) -> Option<PathBuf> {
     let path = test_models().map(|r| r.join(rel)).filter(|p| p.exists());
-    if path.is_none() && std::env::var_os("ZETNA_REQUIRE_MODELS").is_some() {
+    if path.is_none() && env::var_os("ZETNA_REQUIRE_MODELS").is_some() {
         panic!("ZETNA_REQUIRE_MODELS: no model {rel}");
     }
     path

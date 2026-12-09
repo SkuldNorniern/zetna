@@ -235,6 +235,7 @@ pub fn log_softmax(logits: &[f32]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use crate::gguf::test_model;
     use std::path::PathBuf;
     use std::{env, fs};
 
@@ -248,8 +249,7 @@ mod tests {
 
     #[test]
     fn matches_llama_cpp_on_qwen3() {
-        let Some(path) =
-            crate::gguf::test_model("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
+        let Some(path) = test_model("lmstudio-community/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf")
         else {
             return;
         };
