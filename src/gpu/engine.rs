@@ -220,7 +220,7 @@ fn pick_devices(devices: &[Arc<dyn GpuDevice>], need: u64) -> Vec<(Arc<dyn GpuDe
     let rooms: Vec<u64> = devices.iter().map(room).collect();
     let mut order: Vec<usize> = (0..devices.len()).collect();
     order.sort_by_key(|&i| Reverse(rooms[i]));
-    let want = need + need / 10;
+    let want = need.saturating_add(need / 10);
     let mut have = 0;
     let mut take = order.len();
     for (n, &i) in order.iter().enumerate() {
@@ -406,7 +406,10 @@ impl Engine {
             + head_bytes
             + mtp_bytes
             + kv_tokens * kv_token_bytes(&c, format);
-        let picked = pick_devices(devices, need);
+        let picked = match place {
+            HeadGpu::Split | HeadGpu::First => pick_devices(devices, u64::MAX),
+            HeadGpu::Auto | HeadGpu::Last => pick_devices(devices, need),
+        };
         let weights: Vec<u64> = picked.iter().map(|p| p.1).collect();
         let devices: Vec<Arc<dyn GpuDevice>> = picked.into_iter().map(|p| p.0).collect();
         let count = devices.len().max(1);
