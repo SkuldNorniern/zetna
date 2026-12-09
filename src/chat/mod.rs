@@ -267,6 +267,9 @@ fn string_method(
     method: &str,
     args: &[Value],
 ) -> Result<Value, TemplateError> {
+    if value.kind() == ValueKind::Map {
+        return map_method(value, method, args);
+    }
     let Some(s) = value.as_str() else {
         return Err(TemplateError::from(ErrorKind::UnknownMethod));
     };
@@ -299,6 +302,62 @@ fn string_method(
     })
 }
 
+/// The Python dict methods templates call.
+fn map_method(value: &Value, method: &str, args: &[Value]) -> Result<Value, TemplateError> {
+    let keys = || value.try_iter().into_iter().flatten();
+    Ok(match method {
+        "get" => {
+            let key = args
+                .first()
+                .ok_or(TemplateError::from(ErrorKind::MissingArgument))?;
+            match value.get_item(key).ok() {
+                Some(v) if !v.is_undefined() => v,
+                _ => args.get(1).cloned().unwrap_or(Value::from(())),
+            }
+        }
+        "keys" => Value::from(keys().collect::<Vec<_>>()),
+        "values" => Value::from(
+            keys()
+                .map(|k| value.get_item(&k).unwrap_or_default())
+                .collect::<Vec<_>>(),
+        ),
+        "items" => Value::from(
+            keys()
+                .map(|k| {
+                    let v = value.get_item(&k).unwrap_or_default();
+                    Value::from(vec![k, v])
+                })
+                .collect::<Vec<_>>(),
+        ),
+        _ => return Err(TemplateError::from(ErrorKind::UnknownMethod)),
+    })
+}
+
+/// Rewrites transformers' `{% generation %}` and `{% endgeneration %}`,
+/// which only mark assistant text for training masks, as an always-true
+/// `if`, keeping their whitespace control.
+fn generation_blocks(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(at) = rest.find("{%") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find("%}") else { break };
+        let inner = &rest[2..end];
+        let body = inner.trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        let left = if inner.starts_with('-') { "-" } else { "" };
+        let right = if inner.ends_with('-') { "-" } else { "" };
+        match body {
+            "generation" => out.push_str(&format!("{{%{left} if true {right}%}}")),
+            "endgeneration" => out.push_str(&format!("{{%{left} endif {right}%}}")),
+            _ => out.push_str(&rest[..end + 2]),
+        }
+        rest = &rest[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl ChatTemplate {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, ChatError> {
         let src = g
@@ -316,7 +375,7 @@ impl ChatTemplate {
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", |fmt: String, _rest: Rest<Value>| fmt);
-        env.add_template_owned("chat", src)?;
+        env.add_template_owned("chat", generation_blocks(&src))?;
         Ok(Self {
             env,
             format,
@@ -399,10 +458,27 @@ fn parse_call(body: &str) -> Option<ToolCall> {
 #[cfg(test)]
 mod tests {
     use crate::gguf::test_model;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::{env, fs};
 
     use super::*;
+
+    #[test]
+    fn generation_tags_and_dict_methods() {
+        let src = "{%- for m in messages -%}{%- generation -%}[{{ m.get('role') }}:\
+                   {{ m.get('name', 'none') }}{% for k, v in m.items() %} {{ k }}{% endfor %}]\
+                   {%- endgeneration -%}{%- endfor -%}";
+        let mut env = Environment::new();
+        env.set_unknown_method_callback(string_method);
+        env.add_template_owned("t", generation_blocks(src)).unwrap();
+        let msgs = vec![BTreeMap::from([("role", "user"), ("content", "hi")])];
+        let out = env
+            .get_template("t")
+            .unwrap()
+            .render(minijinja::context!(messages => msgs));
+        assert_eq!(out.unwrap(), "[user:none content role]");
+    }
 
     #[test]
     fn renders_like_llama_cpp() {
