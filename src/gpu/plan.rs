@@ -122,6 +122,31 @@ impl Gpu {
         Ok(Weight { buf, ty: t.ty })
     }
 
+    /// The raw bytes of a tensor that must be of type `ty`.
+    pub fn upload_as(
+        &mut self,
+        g: &GgufFile,
+        name: &str,
+        ty: GgmlType,
+    ) -> Result<BufferHandle, GpuModelError> {
+        let t = g.tensor(name).ok_or_else(|| ModelError::Tensor {
+            name: name.to_string(),
+            expected: Vec::new(),
+        })?;
+        if t.ty != ty {
+            return Err(GpuModelError::Tensor {
+                name: name.to_string(),
+                ty: t.ty,
+            });
+        }
+        let mut raw = vec![0u8; t.size as usize];
+        g.read_tensor(t, &mut raw)?;
+        raw.resize(raw.len().next_multiple_of(4), 0);
+        let buf = self.buffer(raw.len())?;
+        self.device.write_buffer(buf, 0, &raw)?;
+        Ok(buf)
+    }
+
     /// A tensor of any type the CPU can decode, as f32.
     pub fn upload_decoded(
         &mut self,

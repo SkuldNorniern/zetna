@@ -6,7 +6,7 @@ use zengpu_hal::{BufferHandle, GpuDevice, GpuError, Scalar};
 
 use super::GpuModelError;
 use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};
-use super::layers::attention::MAX_SPLITS;
+use super::layers::attention::{MAX_SPLITS, QSA_DIM};
 use super::layers::deltanet::spec_slot;
 use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
@@ -93,6 +93,18 @@ pub(super) struct Mtp {
     pub hb: u64,
 }
 
+/// Indexer queries and keys of a pass, block scores and the kept blocks.
+pub(super) struct QsaScratch {
+    pub q: BufferHandle,
+    pub k: BufferHandle,
+    pub score: BufferHandle,
+    pub keep: BufferHandle,
+    /// Score row length: the most full blocks a sequence can hold.
+    pub pools: u32,
+    /// Keep row length in words.
+    pub words: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Shape {
     /// Leading rows that each continue their own sequence at the position
@@ -123,6 +135,9 @@ pub(super) struct Stage {
     pub kv: Vec<(BufferHandle, BufferHandle)>,
     /// Token bytes of each layer's cache, and whether it is paged.
     kv_rows: Vec<((usize, usize), bool)>,
+    /// Raw indexer keys of each sparse attention layer, paged like `kv`.
+    pub qkeys: Vec<Option<BufferHandle>>,
+    pub qsa: Option<QsaScratch>,
     /// Staging for copies whose source and destination share a buffer.
     bounce: Option<BufferHandle>,
     pub table: BufferHandle,
@@ -404,6 +419,8 @@ impl Stage {
         Ok(Self {
             kv: Vec::new(),
             kv_rows: Vec::new(),
+            qkeys: Vec::new(),
+            qsa: None,
             bounce: None,
             table: gpu.buffer(seqs * maxp * 4)?,
             ring_table,
@@ -434,7 +451,7 @@ impl Stage {
         self.attention_layers()
             .filter_map(Layer::attention)
             .filter(|a| a.ring.is_none())
-            .map(|a| (PAGE * (a.kv_row().0 + a.kv_row().1)) as u64)
+            .map(|a| (PAGE * (a.kv_row().0 + a.kv_row().1 + a.qkey_row())) as u64)
             .sum()
     }
 
@@ -530,7 +547,7 @@ impl Stage {
         let hb = self.mtp.as_ref().map_or(0, |m| m.hb as usize);
         let page = rows
             .iter()
-            .map(|r| PAGE * r.0.0.max(r.0.1))
+            .map(|r| PAGE * r.0.0.max(r.0.1).max(QSA_DIM * 2))
             .max()
             .unwrap_or(0);
         self.bounce = Some(self.gpu.buffer(page.max(state).max(hb).max(4))?);
@@ -547,6 +564,34 @@ impl Stage {
             .iter()
             .map(|&(row, ring)| (row, ring.is_none()))
             .collect();
+        let qsa: Vec<Option<(u32, usize)>> = self
+            .attention_layers()
+            .filter_map(Layer::attention)
+            .map(|a| a.qsa.as_ref().map(|q| (q.heads, a.qkey_row())))
+            .collect();
+        let mut heads = 0;
+        for q in &qsa {
+            self.qkeys.push(match *q {
+                Some((h, row)) => {
+                    heads = heads.max(h as usize);
+                    Some(self.gpu.buffer(pages * PAGE * row)?)
+                }
+                None => None,
+            });
+        }
+        if heads > 0 {
+            let pools = pages * PAGE / 4;
+            let words = pools.div_ceil(32);
+            let rows = CHUNK + 64;
+            self.qsa = Some(QsaScratch {
+                q: self.gpu.buffer(rows * heads * QSA_DIM * 4)?,
+                k: self.gpu.buffer(rows * QSA_DIM * 4)?,
+                score: self.gpu.buffer(rows * pools * 4)?,
+                keep: self.gpu.buffer(rows * words * 4)?,
+                pools: pools as u32,
+                words: words as u32,
+            });
+        }
         Ok(())
     }
 
@@ -583,11 +628,13 @@ impl Stage {
     pub fn copy_pages(&self, p: &mut Plan<'_>, pages: &[(u32, u32)]) {
         let Some(b) = self.bounce else { return };
         for &(from, to) in pages {
-            for (&(keys, values), &(row, paged)) in self.kv.iter().zip(&self.kv_rows) {
+            let layers = self.kv.iter().zip(&self.kv_rows).zip(&self.qkeys);
+            for ((&(keys, values), &(row, paged)), qk) in layers {
                 if !paged {
                     continue;
                 }
-                for (buf, row) in [(keys, row.0), (values, row.1)] {
+                let qk = qk.map(|b| (b, QSA_DIM * 2));
+                for (buf, row) in [(keys, row.0), (values, row.1)].into_iter().chain(qk) {
                     let bytes = (PAGE * row) as u64;
                     p.copy_to(buf, u64::from(from) * bytes, b, 0, bytes);
                     p.copy_to(b, 0, buf, u64::from(to) * bytes, bytes);

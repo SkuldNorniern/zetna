@@ -5,7 +5,8 @@ use super::super::engine::KvFormat;
 use super::super::plan::{Gpu, Plan, Weight, flat};
 use super::super::stage::{Shape, Stage};
 use crate::arch::Attention;
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile};
+use crate::model::ModelError;
 
 pub(in crate::gpu) const MAX_SPLITS: u32 = 64;
 
@@ -23,7 +24,26 @@ pub(in crate::gpu) struct AttnWeights {
     /// Ring of this many cached tokens per sequence for windowed layers.
     pub ring: Option<usize>,
     pub format: KvFormat,
+    pub qsa: Option<Qsa>,
 }
+
+/// Block-sparse selection: bf16 indexer projections and the norms of the
+/// pooled keys and the queries.
+pub(in crate::gpu) struct Qsa {
+    k_proj: BufferHandle,
+    q_proj: BufferHandle,
+    k_norm: BufferHandle,
+    q_norm: BufferHandle,
+    pub heads: u32,
+    /// Input width of the projections.
+    pub cols: u32,
+    /// Blocks a query keeps once it sees more.
+    pub top: u32,
+}
+
+/// Width of a cached raw indexer key; `qsa.hip` is written for it.
+pub(in crate::gpu) const QSA_DIM: usize = 128;
+const QSA_ROPE: usize = 64;
 
 impl AttnWeights {
     #[allow(clippy::too_many_arguments)]
@@ -53,7 +73,51 @@ impl AttnWeights {
             kv,
             ring: spec.window.map(|_| ring),
             format,
+            qsa: match &spec.indexer {
+                Some(ix) => {
+                    if ix.dim != QSA_DIM || ix.block != 4 || spec.rope_dims != QSA_ROPE {
+                        return Err(ModelError::UnsupportedArchitecture(format!(
+                            "sparse attention with {}-dim keys, blocks of {}, {}-dim rope",
+                            ix.dim, ix.block, spec.rope_dims
+                        ))
+                        .into());
+                    }
+                    let dims = |n: &str| g.tensor(&name(n)).map(|t| t.dims.clone());
+                    let (kd, qd) = (dims("indexer.k_proj.weight"), dims("indexer.q_proj.weight"));
+                    let cols = match (kd.as_deref(), qd.as_deref()) {
+                        (Some(&[c, k]), Some(&[c2, q]))
+                            if c == c2
+                                && k == QSA_DIM as u64
+                                && q == (ix.heads * QSA_DIM) as u64 =>
+                        {
+                            c as u32
+                        }
+                        _ => {
+                            return Err(ModelError::Tensor {
+                                name: name("indexer.q_proj.weight"),
+                                expected: vec![0, (ix.heads * QSA_DIM) as u64],
+                            }
+                            .into());
+                        }
+                    };
+                    Some(Qsa {
+                        cols,
+                        k_proj: gpu.upload_as(g, &name("indexer.k_proj.weight"), GgmlType::Bf16)?,
+                        q_proj: gpu.upload_as(g, &name("indexer.q_proj.weight"), GgmlType::Bf16)?,
+                        k_norm: gpu.upload_f32(g, &name("indexer.k_norm.weight"))?,
+                        q_norm: gpu.upload_f32(g, &name("indexer.q_norm.weight"))?,
+                        heads: ix.heads as u32,
+                        top: (ix.budget / ix.block) as u32,
+                    })
+                }
+                None => None,
+            },
         })
+    }
+
+    /// Bytes of one cached token's raw indexer key.
+    pub fn qkey_row(&self) -> usize {
+        if self.qsa.is_some() { QSA_DIM * 2 } else { 0 }
     }
 
     /// Bytes of one cached token's keys and of its values.
@@ -121,6 +185,7 @@ impl Stage {
             None => (self.table, shape.maxp),
         };
         let ring = a.ring.unwrap_or(0) as u32;
+        let sparse = self.qsa_select(p, a, hidden, eps, shape, meta, table, maxp);
         match a.format {
             KvFormat::F16 => p.launch(
                 p.k.store_kv,
@@ -168,6 +233,7 @@ impl Stage {
                 window: c.window.unwrap_or(0) as u32,
                 ring,
                 format: a.format,
+                sparse,
             },
         );
         if c.gate {
@@ -179,6 +245,81 @@ impl Stage {
             );
         }
         p.matmul(a.o, s.attn, s.tmp, hidden, qd);
+    }
+}
+
+impl Stage {
+    /// Stores the rows' raw indexer keys and, when some row sees more full
+    /// blocks than it keeps, scores the blocks and picks the kept ones.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select(
+        &self,
+        p: &mut Plan<'_>,
+        a: &AttnWeights,
+        hidden: u32,
+        eps: f32,
+        shape: Shape,
+        meta: BufferHandle,
+        table: BufferHandle,
+        maxp: u32,
+    ) -> Option<(BufferHandle, u32, u32)> {
+        let (x, qs) = (a.qsa.as_ref()?, self.qsa.as_ref()?);
+        let cache = self.qkeys[a.kv]?;
+        let (s, n, mk) = (&self.s, p.n, &self.mk);
+        let dim = QSA_DIM as u32;
+        p.launch(
+            mk.gemv_bf16,
+            &[x.k_proj, s.normed, qs.k],
+            vec![Scalar::U32(dim), Scalar::U32(hidden)],
+            [dim / 8, n, 1],
+        );
+        p.launch(
+            mk.qsa_store,
+            &[qs.k, cache, meta, table],
+            vec![Scalar::U32(n * dim), Scalar::U32(dim), Scalar::U32(maxp)],
+            flat(n * dim),
+        );
+        let end = shape
+            .prefill
+            .map_or(0, |(_, pos)| pos + n - shape.decode)
+            .max(shape.len);
+        if end / 4 <= x.top {
+            return None;
+        }
+        let qd = x.heads * dim;
+        p.launch(
+            mk.gemv_bf16,
+            &[x.q_proj, s.normed, qs.q],
+            vec![Scalar::U32(qd), Scalar::U32(hidden)],
+            [qd / 8, n, 1],
+        );
+        let c = &a.spec;
+        let rope = [dim, x.heads, QSA_ROPE as u32];
+        p.norm_rope(qs.q, Some(x.q_norm), None, meta, rope, c.rope_base, eps);
+        p.launch(
+            mk.qsa_score,
+            &[qs.q, cache, x.k_norm, meta, table, qs.score],
+            vec![
+                Scalar::U32(maxp),
+                Scalar::U32(x.heads),
+                Scalar::U32(qs.pools),
+                Scalar::U32(x.top),
+                Scalar::F32(c.rope_base),
+                Scalar::F32(eps),
+            ],
+            [(end / 4).div_ceil(8), n, 1],
+        );
+        p.launch(
+            mk.qsa_select,
+            &[qs.score, qs.keep, meta],
+            vec![
+                Scalar::U32(qs.pools),
+                Scalar::U32(qs.words),
+                Scalar::U32(x.top),
+            ],
+            [n, 1, 1],
+        );
+        Some((qs.keep, qs.words, x.top))
     }
 }
 
@@ -206,6 +347,9 @@ pub(in crate::gpu) struct AttnShape {
     pub ring: u32,
     /// Element format of the cache rows.
     pub format: KvFormat,
+    /// Kept blocks, words per row and blocks kept, when a row may attend
+    /// sparsely.
+    pub sparse: Option<(BufferHandle, u32, u32)>,
 }
 
 /// Causal attention of the chunk's queries over the f16 cache.
@@ -223,6 +367,8 @@ pub(in crate::gpu) fn attention(
 ) {
     let k = p.k;
     let tail = [Scalar::U32(a.window), Scalar::U32(a.ring)];
+    let (keep, words, top) = a.sparse.unwrap_or((table, 0, u32::MAX));
+    let sel = [Scalar::U32(words), Scalar::U32(top)];
     if a.decode > 0 {
         let span = if a.window > 0 {
             a.len.min(a.window)
@@ -241,9 +387,10 @@ pub(in crate::gpu) fn attention(
             Scalar::F32(a.scale),
         ];
         scalars.extend(tail);
+        scalars.extend(sel);
         p.launch(
             pipe,
-            &[q, keys, values, out, part, meta, table],
+            &[q, keys, values, out, part, meta, table, keep],
             scalars,
             [a.kv_heads * a.group.div_ceil(g), a.decode, splits],
         );
@@ -273,9 +420,10 @@ pub(in crate::gpu) fn attention(
         ];
         scalars.extend(tail);
         scalars.push(first);
+        scalars.extend(sel);
         p.launch(
             prefill,
-            &[q, keys, values, out, table],
+            &[q, keys, values, out, table, keep],
             scalars,
             [a.heads, n.div_ceil(rows), 1],
         );
@@ -292,9 +440,10 @@ pub(in crate::gpu) fn attention(
         ];
         scalars.extend(tail);
         scalars.push(first);
+        scalars.extend(sel);
         p.launch(
             k.attn,
-            &[q, keys, values, out, part, table],
+            &[q, keys, values, out, part, table, keep],
             scalars,
             [a.heads, n, 1],
         );
@@ -381,6 +530,7 @@ mod tests {
             window: 0,
             ring: 0,
             format: KvFormat::Q8,
+            sparse: None,
         };
         let mut p = Plan::new(&k, n as u32);
         let groups = (n * d / 32) as u32;

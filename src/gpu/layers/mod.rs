@@ -13,6 +13,7 @@ use super::plan::{Gpu, Kernels, Plan, Weight};
 use super::stage::Scratch;
 use crate::arch::{ArchSpec, Ffn, LayerSpec, Mixer};
 use crate::gguf::{GgmlType, GgufFile};
+use crate::model::ModelError;
 use attention::AttnWeights;
 use deltanet::DeltaWeights;
 use hyper::{Mix, PleWeights};
@@ -34,6 +35,10 @@ pub(super) struct MixerKernels {
     pub shared_gate: PipelineHandle,
     pub ple_gate: PipelineHandle,
     pub ple_conv: PipelineHandle,
+    pub gemv_bf16: PipelineHandle,
+    pub qsa_store: PipelineHandle,
+    pub qsa_score: PipelineHandle,
+    pub qsa_select: PipelineHandle,
 }
 
 impl MixerKernels {
@@ -55,6 +60,10 @@ impl MixerKernels {
             shared_gate: gpu.zsl(&kernels::SHARED_GATE, 256)?,
             ple_gate: gpu.zsl(&kernels::PLE_GATE, 256)?,
             ple_conv: gpu.zsl(&kernels::PLE_CONV, 256)?,
+            gemv_bf16: gpu.pipe(k.hip, "gemv_bf16", 256)?,
+            qsa_store: gpu.pipe(k.hip, "qsa_store", 256)?,
+            qsa_score: gpu.pipe(k.hip, "qsa_score", 256)?,
+            qsa_select: gpu.pipe(k.hip, "qsa_select", 256)?,
         })
     }
 }
@@ -163,16 +172,15 @@ impl Layer {
         let mixer = match &spec.mixer {
             Mixer::Attention(a) => {
                 *kv += 1;
-                MixerWeights::Attention(AttnWeights::load(
-                    gpu,
-                    g,
-                    a,
-                    name,
-                    *kv - 1,
-                    factors,
-                    ring,
-                    format,
-                )?)
+                let w = AttnWeights::load(gpu, g, a, name, *kv - 1, factors, ring, format)?;
+                if w.qsa.as_ref().is_some_and(|q| q.cols as usize != c.hidden) {
+                    return Err(ModelError::Tensor {
+                        name: name("indexer.k_proj.weight"),
+                        expected: vec![c.hidden as u64, attention::QSA_DIM as u64],
+                    }
+                    .into());
+                }
+                MixerWeights::Attention(w)
             }
             Mixer::DeltaNet(d) => {
                 MixerWeights::DeltaNet(DeltaWeights::load(gpu, g, d, name, seqs)?)

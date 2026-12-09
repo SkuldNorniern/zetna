@@ -1,8 +1,24 @@
+/// Whether key `t` falls in a full block of four the sparse selection
+/// `kr` (a bit per block, null when the row attends densely) left out;
+/// keys past the `nv` full blocks are the row's own partial block.
+__device__ __forceinline__ bool qsa_drop(const unsigned int* kr, unsigned int t, unsigned int nv) {
+    return kr && t < nv * 4 && !((kr[t >> 7] >> ((t >> 2) & 31)) & 1u);
+}
+
+/// Selection row of query `row` at sequence length `len`, or null when it
+/// sees at most `top` full blocks and so keeps them all.
+__device__ __forceinline__ const unsigned int* qsa_row(const unsigned int* keep, unsigned int row,
+                                                        unsigned int len, unsigned int words,
+                                                        unsigned int top) {
+    return top != 0xffffffffu && len / 4 > top ? keep + (size_t)row * words : nullptr;
+}
+
 extern "C" __global__ __launch_bounds__(128) void attention(
     const float* q, const f16* keys, const f16* values, float* out, float* part,
-    const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int d,
-    unsigned int heads, unsigned int group, unsigned int kv_stride, unsigned int split,
-    float scale, unsigned int window, unsigned int ring, unsigned int first) {
+    const unsigned int* table, const unsigned int* keep, unsigned int toff, unsigned int pos0,
+    unsigned int d, unsigned int heads, unsigned int group, unsigned int kv_stride,
+    unsigned int split, float scale, unsigned int window, unsigned int ring, unsigned int first,
+    unsigned int words, unsigned int top) {
     __shared__ float qs[512];
     __shared__ float sc[128];
     __shared__ float red[128];
@@ -11,6 +27,8 @@ extern "C" __global__ __launch_bounds__(128) void attention(
     out += (size_t)first * heads * d;
     unsigned int len = pos0 + r + 1;
     unsigned int lo = window && len > window ? len - window : 0;
+    const unsigned int* kr = qsa_row(keep, first + r, len, words, top);
+    unsigned int nv = len / 4;
     unsigned int begin = max(lo, z * split);
     unsigned int end = min(len, z * split + split);
     unsigned int kv = (h / group) * d;
@@ -23,14 +41,15 @@ extern "C" __global__ __launch_bounds__(128) void attention(
     for (unsigned int c = begin; c < end; c += 128) {
         unsigned int t = c + tid;
         float s = -ZINF;
-        if (t < end) {
+        bool live = t < end && !qsa_drop(kr, t, nv);
+        if (live) {
             const f16* k = keys + KV_ROW(tab, KV_SLOT(t, ring)) * kv_stride + kv;
             s = 0.f;
             for (unsigned int i = 0; i < d; ++i) s += qs[i] * (float)k[i];
             s *= scale;
         }
         float mn = fmaxf(m, block_reduce(s, red, true));
-        float p = t < end ? __expf(s - mn) : 0.f;
+        float p = live ? __expf(s - mn) : 0.f;
         sc[tid] = p;
         float corr = m == -ZINF ? 0.f : __expf(m - mn);
         l = l * corr + block_reduce(p, red, false);
@@ -171,9 +190,10 @@ __device__ __forceinline__ h8 kv_h8(const f16* cache, size_t slot, unsigned int 
 template <int D, int G, int KB, int VB>
 __device__ void attention_decode(
     const float* q, const f16* keys, const f16* values, float* out, float* part,
-    const unsigned int* meta, const unsigned int* table, unsigned int maxp, unsigned int heads,
-    unsigned int group, unsigned int kv_stride, unsigned int split, float scale,
-    unsigned int window, unsigned int ring) {
+    const unsigned int* meta, const unsigned int* table, const unsigned int* keep,
+    unsigned int maxp, unsigned int heads, unsigned int group, unsigned int kv_stride,
+    unsigned int split, float scale, unsigned int window, unsigned int ring, unsigned int words,
+    unsigned int top) {
     constexpr int V = D / 32;
     __shared__ float merge[4][G][D + 2];
     unsigned int runs = (group + G - 1) / G;
@@ -182,6 +202,8 @@ __device__ void attention_decode(
     unsigned int lane = tid & 31, wave = tid >> 5;
     unsigned int len = meta[2 * r] + 1;
     unsigned int lo = window && len > window ? len - window : 0;
+    const unsigned int* kr = qsa_row(keep, r, len, words, top);
+    unsigned int nv = len / 4;
     unsigned int begin = lo + z * split, end = min(len, begin + split);
     unsigned int count = min((unsigned int)G, group - g0);
     const unsigned int* tab = table + meta[2 * r + 1] * maxp;
@@ -202,6 +224,7 @@ __device__ void attention_decode(
         if constexpr (KB != 16) had32_lanes<V>(qv[g], lane);
     }
     for (unsigned int t = begin + wave; t < end; t += 4) {
+        if (qsa_drop(kr, t, nv)) continue;
         float k[V], v[V];
         size_t slot = KV_ROW(tab, KV_SLOT(t, ring));
         kv_load<KB, V>(keys, slot, kv_stride, kv, k);
@@ -259,11 +282,13 @@ __device__ void attention_decode(
 #define DECODE(NAME, D, G, KB, VB)                                                                    \
     extern "C" __global__ __launch_bounds__(128) void NAME(                                       \
         const float* q, const f16* keys, const f16* values, float* out, float* part,              \
-        const unsigned int* meta, const unsigned int* table, unsigned int maxp,                   \
-        unsigned int heads, unsigned int group, unsigned int kv_stride, unsigned int split,       \
-        float scale, unsigned int window, unsigned int ring) {                                    \
-        attention_decode<D, G, KB, VB>(q, keys, values, out, part, meta, table, maxp, heads,      \
-                                       group, kv_stride, split, scale, window, ring);             \
+        const unsigned int* meta, const unsigned int* table, const unsigned int* keep,            \
+        unsigned int maxp, unsigned int heads, unsigned int group, unsigned int kv_stride,        \
+        unsigned int split, float scale, unsigned int window, unsigned int ring,                  \
+        unsigned int words, unsigned int top) {                                                   \
+        attention_decode<D, G, KB, VB>(q, keys, values, out, part, meta, table, keep, maxp,       \
+                                       heads, group, kv_stride, split, scale, window, ring,       \
+                                       words, top);                                               \
     }
 #define DECODES(TAG, KB, VB)                                                                      \
     DECODE(attention_decode##TAG##_128_8, 128, 8, KB, VB)                                         \
@@ -286,9 +311,9 @@ __device__ __forceinline__ float xor16(float v) {
 template <int D, int S, int KT, int KB, int VB>
 __device__ void attention_wmma(
     const float* q, const f16* keys, const f16* values, float* out,
-    const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,
-    unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,
-    unsigned int window, unsigned int ring) {
+    const unsigned int* table, const unsigned int* keep, unsigned int toff, unsigned int pos0,
+    unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,
+    unsigned int window, unsigned int ring, unsigned int words, unsigned int top) {
     constexpr int W = 8, F = D / (16 * S), T = W * 32, PER = KT * D / 8 / T, R = W / S * 16;
     constexpr int NK = KT / 16;
     __shared__ f16 ks[KT][D + 8];
@@ -391,15 +416,19 @@ __device__ void attention_wmma(
             for (int nf = 0; nf < NK; ++nf)
                 for (int e = 0; e < 8; ++e) s[nf][e] += sx[other][nf][e][lane];
         }
-        bool mask = c + KT > wfirst || window;
+        bool qsa = top != 0xffffffffu && (pos0 + n) / 4 > top;
+        bool mask = c + KT > wfirst || window || qsa;
         float corr[8];
         for (int e = 0; e < 8; ++e) {
             unsigned int rr = (lane >> 4) * 8 + e;
             unsigned int qpos = wfirst + rr;
+            const unsigned int* kr = qsa ? qsa_row(keep, qrow0 + rr, qpos + 1, words, top) : nullptr;
             float rmax = -ZINF;
             for (int nf = 0; nf < NK; ++nf) {
                 unsigned int t = c + nf * 16 + (lane & 15);
-                if (mask && (t > qpos || t >= kend || (window && qpos - t >= window))) s[nf][e] = -ZINF;
+                if (mask && (t > qpos || t >= kend || (window && qpos - t >= window) ||
+                             qsa_drop(kr, t, (qpos + 1) / 4)))
+                    s[nf][e] = -ZINF;
                 rmax = fmaxf(rmax, s[nf][e]);
             }
             rmax = fmaxf(rmax, xor16<8>(rmax));
@@ -458,12 +487,14 @@ __device__ void attention_wmma(
 #define PREFILL(NAME, D, S, KT, KB, VB)                                                               \
     extern "C" __global__ __launch_bounds__(256) void NAME(                                       \
         const float* q, const f16* keys, const f16* values, float* out,                           \
-        const unsigned int* table, unsigned int toff, unsigned int pos0, unsigned int n,          \
-        unsigned int heads, unsigned int group, unsigned int kv_stride, float scale,              \
-        unsigned int window, unsigned int ring, unsigned int first) {                             \
+        const unsigned int* table, const unsigned int* keep, unsigned int toff, unsigned int pos0, \
+        unsigned int n, unsigned int heads, unsigned int group, unsigned int kv_stride,           \
+        float scale, unsigned int window, unsigned int ring, unsigned int first,                  \
+        unsigned int words, unsigned int top) {                                                   \
         size_t at = (size_t)first * heads * D;                                                    \
-        attention_wmma<D, S, KT, KB, VB>(q + at, keys, values, out + at, table, toff, pos0, n,    \
-                                         heads, group, kv_stride, scale, window, ring);           \
+        attention_wmma<D, S, KT, KB, VB>(q + at, keys, values, out + at, table,                   \
+                                         keep + (size_t)first * words, toff, pos0, n, heads,      \
+                                         group, kv_stride, scale, window, ring, words, top);      \
     }
 #define PREFILLS(TAG, KB, VB)                                                                     \
     PREFILL(attention_wmma##TAG##_128, 128, 2, 32, KB, VB)                                        \
