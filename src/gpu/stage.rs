@@ -340,6 +340,7 @@ impl Stage {
             Ffn::Moe { top_k, ffn, .. } => Some((top_k, ffn)),
             Ffn::Glu { .. } => None,
         });
+        let experts = all.clone().map(|l| l.ffn.experts()).max().unwrap_or(0);
         let moe = match top {
             Some((top_k, ffn)) => {
                 let pairs = 4 * CHUNK * top_k;
@@ -350,7 +351,7 @@ impl Stage {
                     wts: sized(pairs * 4)?,
                     order: sized(pairs * 4)?,
                     pos: sized(pairs * 4)?,
-                    start: sized((2 * 256 + 2) * 4)?,
+                    start: sized((2 * experts + 2) * 4)?,
                     dn: sized(pairs * h * 4)?,
                     xq: sized(pairs * h + pairs * h / 32 * 8)?,
                     xq2: sized(pairs * f + pairs * f / 32 * 8)?,
