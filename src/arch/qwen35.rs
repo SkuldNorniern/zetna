@@ -1,4 +1,4 @@
-use super::{Act, ArchSpec, Attention, DeltaNet, Ffn, LayerSpec, Meta, Mixer, Norms};
+use super::{Act, ArchSpec, Attention, DeltaNet, Ffn, Gate, LayerSpec, Meta, Mixer, Norms};
 use crate::gguf::GgufFile;
 use crate::model::ModelError;
 
@@ -19,6 +19,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         v_from_k: false,
         window: None,
         scale: 1.0 / (head_dim as f32).sqrt(),
+        indexer: None,
     });
     let v_heads = m.int("ssm.time_step_rank")?;
     let delta = Mixer::DeltaNet(DeltaNet {
@@ -27,6 +28,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         k_dim: m.int("ssm.state_size")?,
         v_heads,
         v_dim: m.int("ssm.inner_size")? / v_heads,
+        out_gate: Gate::Silu,
     });
     let layer = |mixer: &Mixer| LayerSpec {
         mixer: mixer.clone(),
@@ -59,5 +61,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         softcap: None,
         layers,
         mtp: (nextn > 0).then(|| layer(&attention)),
+        hyper: None,
+        ple: None,
     })
 }

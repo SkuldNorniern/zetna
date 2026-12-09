@@ -20,6 +20,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
             v_from_k: false,
             window: None,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            indexer: None,
         }),
         ffn: Ffn::Glu {
             ffn: m.int("feed_forward_length")?,
@@ -38,5 +39,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         softcap: None,
         layers: vec![layer; m.int("block_count")?],
         mtp: None,
+        hyper: None,
+        ple: None,
     })
 }

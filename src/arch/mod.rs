@@ -4,6 +4,7 @@ mod gemma4;
 mod qwen3;
 mod qwen35;
 mod qwen3moe;
+mod qwen4;
 
 use crate::gguf::{Array, GgufFile, Value};
 use crate::model::ModelError;
@@ -23,6 +24,75 @@ pub struct ArchSpec {
     pub layers: Vec<LayerSpec>,
     /// Multi-token-prediction layer after the main stack.
     pub mtp: Option<LayerSpec>,
+    /// Hyper-connection streams in place of the single residual.
+    pub hyper: Option<Hyper>,
+    /// Hashed n-gram embeddings added into one layer's residual.
+    pub ple: Option<Ple>,
+}
+
+/// `streams` parallel residual copies; before each block a learned gate
+/// mixes them into one input, and the block output is scattered back into
+/// every stream with its own weight. `rank` is the gate's bottleneck.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hyper {
+    pub streams: usize,
+    pub rank: usize,
+}
+
+/// Each token gathers `heads` rows of width `dim` from one shared table, at
+/// hashes of the n-grams ending at it (sizes 2 up to `ngram`, `per_ngram`
+/// heads each), and the block at `layer` mixes them into its residual
+/// through a gate and a dilated causal conv of `kernel` taps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ple {
+    pub layer: usize,
+    pub ngram: usize,
+    pub per_ngram: usize,
+    pub kernel: usize,
+    pub dim: usize,
+    pub eos: u32,
+    /// Token hashed in place of image rows.
+    pub image: u32,
+    pub multipliers: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub sizes: Vec<u64>,
+}
+
+impl Ple {
+    pub fn heads(&self) -> usize {
+        (self.ngram - 1) * self.per_ngram
+    }
+
+    /// Table row of each head for a token and the tokens before it, newest
+    /// first; a missing predecessor or an end-of-sequence token reads as
+    /// end-of-sequence from there back.
+    pub fn rows(&self, window: &[Option<u32>]) -> Vec<u64> {
+        let mut ctx = vec![u64::from(self.eos); self.ngram];
+        let mut cut = false;
+        for (s, slot) in ctx.iter_mut().enumerate() {
+            let t = window.get(s).copied().flatten();
+            if s == 0 {
+                *slot = u64::from(t.unwrap_or(self.eos));
+                continue;
+            }
+            cut = cut || t.is_none_or(|t| t == self.eos);
+            if !cut {
+                *slot = u64::from(t.unwrap_or(self.eos));
+            }
+        }
+        let mut out = Vec::with_capacity(self.heads());
+        for n in 2..=self.ngram {
+            let mut mixed = ctx[0].wrapping_mul(self.multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(self.multipliers[j]);
+            }
+            for g in 0..self.per_ngram {
+                let h = (n - 2) * self.per_ngram + g;
+                out.push(mixed % self.sizes[h] + self.offsets[h]);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +128,19 @@ pub struct Attention {
     /// Keys a query sees, itself included; none for full attention.
     pub window: Option<usize>,
     pub scale: f32,
+    /// Sparse attention: a small indexer scores pooled key blocks and the
+    /// query attends only to the best blocks and its own unfinished block.
+    pub indexer: Option<Indexer>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Indexer {
+    pub heads: usize,
+    pub dim: usize,
+    /// Cells a query attends to through picked blocks.
+    pub budget: usize,
+    /// Cells per pooled block.
+    pub block: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +150,14 @@ pub struct DeltaNet {
     pub k_dim: usize,
     pub v_heads: usize,
     pub v_dim: usize,
+    /// Activation of the gate on the normed output.
+    pub out_gate: Gate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    Silu,
+    Sigmoid,
 }
 
 impl DeltaNet {
@@ -92,6 +183,8 @@ pub enum Ffn {
         top_k: usize,
         ffn: usize,
         act: Act,
+        /// Width of an always-on shared expert scaled by its own sigmoid gate.
+        shared: Option<usize>,
     },
 }
 
@@ -130,6 +223,7 @@ impl ArchSpec {
             "qwen35" => qwen35::spec(g),
             "qwen3" => qwen3::spec(g),
             "qwen3moe" => qwen3moe::spec(g),
+            "qwen4exp" => qwen4::spec(g),
             "gemma4" => gemma4::spec(g),
             a => Err(ModelError::UnsupportedArchitecture(a.to_string())),
         }
@@ -143,6 +237,11 @@ impl ArchSpec {
                 Mixer::Attention(a) => Some(a),
                 Mixer::DeltaNet(_) => None,
             })
+    }
+
+    /// Floats per row of the residual: every hyper-connection stream.
+    pub fn residual(&self) -> usize {
+        self.hidden * self.hyper.as_ref().map_or(1, |h| h.streams)
     }
 
     /// Whether any layer carries recurrent state, so rewinds need snapshots.
@@ -196,6 +295,18 @@ impl<'a> Meta<'a> {
             Some(Array::U32(a)) => a.iter().map(|&x| wide(x.into())).collect(),
             Some(_) => Err(self.missing(key)),
             None => Ok(vec![self.int(key)?; layers]),
+        }
+    }
+
+    pub fn u64s(&self, key: &str) -> Result<Vec<u64>, ModelError> {
+        match self.g.arch_get(key).and_then(Value::as_array) {
+            Some(Array::U64(a)) => Ok(a.clone()),
+            Some(Array::U32(a)) => Ok(a.iter().map(|&x| u64::from(x)).collect()),
+            Some(Array::I64(a)) => a
+                .iter()
+                .map(|&x| u64::try_from(x).map_err(|_| self.missing(key)))
+                .collect(),
+            _ => Err(self.missing(key)),
         }
     }
 

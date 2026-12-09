@@ -32,12 +32,14 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
             v_from_k: false,
             window: None,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            indexer: None,
         }),
         ffn: Ffn::Moe {
             experts,
             top_k,
             ffn: m.int("expert_feed_forward_length")?,
             act: Act::Silu,
+            shared: None,
         },
         norms: Norms::pre("attn_norm", "ffn_norm"),
         out_scale: false,
@@ -52,5 +54,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         softcap: None,
         layers: vec![layer; m.int("block_count")?],
         mtp: None,
+        hyper: None,
+        ple: None,
     })
 }

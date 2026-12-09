@@ -36,6 +36,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
                     v_from_k: !m.has(&format!("blk.{i}.attn_v.weight")),
                     window: local.then_some(window),
                     scale: 1.0,
+                    indexer: None,
                 }),
                 ffn: Ffn::Glu {
                     ffn,
@@ -61,5 +62,7 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
         softcap: m.float("final_logit_softcapping").ok(),
         layers,
         mtp: None,
+        hyper: None,
+        ple: None,
     })
 }
