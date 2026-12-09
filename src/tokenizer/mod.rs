@@ -61,7 +61,7 @@ impl fmt::Display for TokenizerError {
 
 impl error::Error for TokenizerError {}
 
-const PRE_TOKENIZERS: [&str; 2] = ["qwen2", "qwen35"];
+const PRE_TOKENIZERS: [&str; 3] = ["qwen2", "qwen35", "qwen4"];
 
 /// How plain text becomes BPE symbols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +77,8 @@ const SPACE: char = '\u{2581}';
 
 pub struct Tokenizer {
     style: Style,
+    /// A pre-split word that is itself a token skips the merges.
+    whole_words: bool,
     pieces: Vec<String>,
     kinds: Vec<TokenKind>,
     index: HashMap<String, u32>,
@@ -208,6 +210,7 @@ impl Tokenizer {
                     Some(Value::Bool(true))
                 ),
             style,
+            whole_words: pre == "qwen4",
             pieces,
             kinds,
             index,
@@ -358,6 +361,16 @@ impl Tokenizer {
     }
 
     fn encode_word(&self, word: &[u8], out: &mut Vec<u32>) {
+        if self.whole_words {
+            let text: String = word
+                .iter()
+                .map(|&b| self.byte_char[usize::from(b)])
+                .collect();
+            if let Some(&id) = self.index.get(&text) {
+                out.push(id);
+                return;
+            }
+        }
         let mut symbols: Vec<u32> = Vec::with_capacity(word.len());
         for &b in word {
             match self.byte_token[usize::from(b)] {
@@ -436,11 +449,7 @@ mod tests {
     use super::*;
 
     fn local(model: &str) -> Option<Tokenizer> {
-        let home = env::var_os("HOME")?;
-        let path = PathBuf::from(home).join(".lmstudio/models").join(model);
-        if !path.exists() {
-            return None;
-        }
+        let path = crate::gguf::test_model(model)?;
         let g = GgufFile::open(path).unwrap();
         Some(Tokenizer::from_gguf(&g).unwrap())
     }
@@ -488,8 +497,16 @@ mod tests {
 
     #[test]
     fn matches_llama_cpp_on_qwen35() {
-        if let Some(tok) = local("unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q5_K_M.gguf") {
+        if let Some(tok) = local("lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf") {
             check_fixture(&tok, "qwen35.txt");
+        }
+    }
+
+    #[test]
+    fn matches_llama_cpp_on_qwen4() {
+        if let Some(tok) = local("lmstudio-community/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf")
+        {
+            check_fixture(&tok, "qwen4.txt");
         }
     }
 }
