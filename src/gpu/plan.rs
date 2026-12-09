@@ -769,8 +769,13 @@ impl<'a> Plan<'a> {
                 Scalar::U32(cols),
                 Scalar::U32(pairs),
                 Scalar::U32(blocks),
+                Scalar::U32(m.experts),
             ],
-            [rows.div_ceil(16 * moe_rows_per_wave(cols)), m.experts, 1],
+            [
+                rows.div_ceil(16 * moe_rows_per_wave(cols)),
+                pairs.min(m.experts),
+                1,
+            ],
         );
     }
 

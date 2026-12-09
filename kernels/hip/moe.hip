@@ -90,25 +90,33 @@ __device__ void moe_route(const float* logits, unsigned int* ids, float* wts, un
 
 /// Sorts the `p` pairs by expert: `order` lists pair indices expert by
 /// expert, `pos` gives each pair its slot in `order`, and `start[e]` is the
-/// first slot of expert `e` (`start[E]` is `p`). One block of `E` threads.
+/// first slot of expert `e` (`start[E]` is `p`); `start[E + 1]` counts the
+/// experts with pairs and `start[E + 2..]` lists them. One block of `E`
+/// threads.
 template <int E>
 __device__ void moe_group(const unsigned int* ids, unsigned int* order, unsigned int* pos,
                           unsigned int* start, unsigned int p) {
     __shared__ unsigned int sc[E];
+    __shared__ unsigned int ac[E];
     unsigned int e = threadIdx.x;
     unsigned int c = 0;
     for (unsigned int i = 0; i < p; ++i) c += ids[i] == e;
     sc[e] = c;
+    ac[e] = c > 0;
     __syncthreads();
     for (unsigned int off = 1; off < E; off <<= 1) {
         unsigned int v = e >= off ? sc[e - off] : 0;
+        unsigned int a = e >= off ? ac[e - off] : 0;
         __syncthreads();
         sc[e] += v;
+        ac[e] += a;
         __syncthreads();
     }
     unsigned int s0 = sc[e] - c;
     start[e] = s0;
     if (e == 0) start[E] = p;
+    if (e == E - 1) start[E + 1] = ac[e];
+    if (c > 0) start[E + 2 + ac[e] - 1] = e;
     unsigned int j = 0;
     for (unsigned int i = 0; i < p; ++i) {
         if (ids[i] == e) {
@@ -156,8 +164,9 @@ extern "C" __global__ __launch_bounds__(256) void moe_gather(
 template <int T, int R, int W>
 __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y,
                          const unsigned int* start, unsigned int rows, unsigned int cols,
-                         unsigned int total, unsigned int expert_bytes) {
-    unsigned int e = blockIdx.y, g = threadIdx.x / 32;
+                         unsigned int total, unsigned int expert_bytes, unsigned int experts) {
+    if (blockIdx.y >= start[experts + 1]) return;
+    unsigned int e = start[experts + 2 + blockIdx.y], g = threadIdx.x / 32;
     unsigned int s0 = start[e], c = start[e + 1] - s0;
     if (c == 0) return;
     const unsigned char* we = w + (size_t)e * expert_bytes;
@@ -196,14 +205,16 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
 
 extern "C" __global__ __launch_bounds__(256) void moe_gemv_q4_k(
     const unsigned char* w, const signed char* xq, float* y, const unsigned int* start,
-    unsigned int rows, unsigned int cols, unsigned int total, unsigned int expert_bytes) {
-    moe_gemv<Q4_K, 8, 2>(w, xq, y, start, rows, cols, total, expert_bytes);
+    unsigned int rows, unsigned int cols, unsigned int total, unsigned int expert_bytes,
+    unsigned int experts) {
+    moe_gemv<Q4_K, 8, 2>(w, xq, y, start, rows, cols, total, expert_bytes, experts);
 }
 
 extern "C" __global__ __launch_bounds__(256) void moe_gemv_q6_k(
     const unsigned char* w, const signed char* xq, float* y, const unsigned int* start,
-    unsigned int rows, unsigned int cols, unsigned int total, unsigned int expert_bytes) {
-    moe_gemv<Q6_K, 8, 2>(w, xq, y, start, rows, cols, total, expert_bytes);
+    unsigned int rows, unsigned int cols, unsigned int total, unsigned int expert_bytes,
+    unsigned int experts) {
+    moe_gemv<Q6_K, 8, 2>(w, xq, y, start, rows, cols, total, expert_bytes, experts);
 }
 
 /// Sums each row's `k` expert outputs, `dn` in sorted pair order, weighted by `wts`.
