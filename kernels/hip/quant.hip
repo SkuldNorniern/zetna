@@ -147,7 +147,7 @@ __device__ void gemv_rows(const unsigned char* w0, const unsigned char* w1, cons
 }
 
 __device__ __forceinline__ int dot4(int a, int b, int c) {
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
 #elif defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
