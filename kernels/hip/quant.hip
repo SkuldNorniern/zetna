@@ -612,9 +612,11 @@ __device__ __forceinline__ void raw_decode(const Raw<T>& r, unsigned int c, f16*
     }
 }
 
+/// Slice `blockIdx.y` of `gridDim.y` equal slices of `cols`; slice 0 goes to
+/// `y` and slice `s` to `part[s - 1]`.
 template <int T>
-__device__ void gemm_q(const unsigned char* w, const f16* x, float* y, unsigned int n,
-                       unsigned int rows, unsigned int cols) {
+__device__ void gemm_q(const unsigned char* w, const f16* x, float* y, float* part,
+                       unsigned int n, unsigned int rows, unsigned int cols) {
     constexpr bool PRE = T == Q4_K || T == Q6_K;
     __shared__ f16 as[128][72];
     __shared__ f16 bs[128][72];
@@ -634,9 +636,11 @@ __device__ void gemm_q(const unsigned char* w, const f16* x, float* y, unsigned 
         for (int v = 0; v < 4; ++v) ra[v] = a_live ? xa[c / 8 + v] : h8{};
         if constexpr (PRE) raw_load<T>(wr, (c + k0) / 32, rb);
     };
+    unsigned int span_k = cols / gridDim.y, kb = blockIdx.y * span_k, ke = kb + span_k;
+    if (blockIdx.y > 0) y = part + (size_t)(blockIdx.y - 1) * n * rows;
     f8 acc[2][4] = {};
-    load(0);
-    for (unsigned int c = 0; c < cols; c += 64) {
+    load(kb);
+    for (unsigned int c = kb; c < ke; c += 64) {
         for (int v = 0; v < 4; ++v) *(h8*)&as[r][k0 + v * 8] = ra[v];
         if constexpr (PRE) {
             raw_decode<T>(rb, (c + k0) / 32, &bs[r][k0]);
@@ -650,7 +654,7 @@ __device__ void gemm_q(const unsigned char* w, const f16* x, float* y, unsigned 
             }
         }
         __syncthreads();
-        if (c + 64 < cols) load(c + 64);
+        if (c + 64 < ke) load(c + 64);
         for (int kk = 0; kk < 4; ++kk) {
             h8 a[2], b[4];
             for (int i = 0; i < 2; ++i)
@@ -698,9 +702,9 @@ __device__ void gemm_q(const unsigned char* w, const f16* x, float* y, unsigned 
         gemv_wmma<T>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);                             \
     }                                                                                             \
     extern "C" __global__ __launch_bounds__(256) void gemm_q_##NAME(                             \
-        const unsigned char* w, const f16* x, float* y, unsigned int n, unsigned int rows,        \
-        unsigned int cols) {                                                                      \
-        gemm_q<T>(w, x, y, n, rows, cols);                                                        \
+        const unsigned char* w, const f16* x, float* y, float* part, unsigned int n,              \
+        unsigned int rows, unsigned int cols) {                                                   \
+        gemm_q<T>(w, x, y, part, n, rows, cols);                                                  \
     }
 #else
 #define WMMA_ENTRY(NAME, T)

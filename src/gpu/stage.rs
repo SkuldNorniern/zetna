@@ -10,7 +10,7 @@ use super::layers::attention::QSA_DIM;
 use super::layers::deltanet::spec_slot;
 use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
-use super::plan::{Gpu, Kernels, MAX_ROWS, Plan, Weight};
+use super::plan::{Gpu, Kernels, MAX_ROWS, PART_FLOATS, Plan, Weight};
 use crate::arch::{ArchSpec, Ffn, Mixer};
 use crate::gguf::GgufFile;
 
@@ -161,6 +161,7 @@ pub(super) struct Stage {
     snap: Option<BufferHandle>,
     snap_bytes: u64,
     pub half: Option<BufferHandle>,
+    pub part: Option<BufferHandle>,
     pub layers: Vec<Layer>,
     embed: Option<Weight>,
     pub head: Option<Head>,
@@ -172,6 +173,14 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    /// An empty plan for `n` rows over this stage's scratch.
+    pub fn new_plan(&self, n: u32) -> Plan<'_> {
+        let mut plan = Plan::new(&self.k, n);
+        plan.half = self.half;
+        plan.part = self.part;
+        plan
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         device: Arc<dyn GpuDevice>,
@@ -408,9 +417,12 @@ impl Stage {
             sh: gpu.buffer(some(shared))?,
             ple: gpu.buffer(some(c.ple.as_ref().map_or(0, |p| p.heads() * p.dim)))?,
         };
-        let half = match gpu.cols {
-            0 => None,
-            cols => Some(gpu.buffer(CHUNK * cols.max(2 * wide) * 2)?),
+        let (half, part) = match gpu.cols {
+            0 => (None, None),
+            cols => (
+                Some(gpu.buffer(CHUNK * cols.max(2 * wide) * 2)?),
+                Some(gpu.buffer(PART_FLOATS as usize * 4)?),
+            ),
         };
         let recurrent: u64 = layers.iter().flat_map(Layer::states).map(|r| r.bytes).sum();
         let snap_bytes = match (c.recurrent(), &mtp) {
@@ -443,6 +455,7 @@ impl Stage {
             snap,
             snap_bytes,
             half,
+            part,
             layers,
             embed,
             head,

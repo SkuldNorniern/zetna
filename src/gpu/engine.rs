@@ -1252,8 +1252,7 @@ impl Engine {
         let mut subs = Vec::new();
         let mut hop = None;
         for (st, _, _) in self.heads() {
-            let mut plan = Plan::new(&st.k, nd as u32);
-            plan.half = st.half;
+            let mut plan = st.new_plan(nd as u32);
             let input = if ptr::eq(st, last) {
                 st.s.normed
             } else {
@@ -1303,8 +1302,7 @@ impl Engine {
         if let (true, Some(rows)) = (st.layers.iter().any(|l| l.ple.is_some()), &ch.ple) {
             put(st.s.ple, rows)?;
         }
-        let mut plan = Plan::new(&st.k, ch.ids.len() as u32);
-        plan.half = st.half;
+        let mut plan = st.new_plan(ch.ids.len() as u32);
         st.copy_pages(&mut plan, &ch.copies);
         for &(seq, step, lane) in &ch.restore {
             st.roll_back(&mut plan, seq, step, lane);
@@ -1524,8 +1522,7 @@ impl Engine {
         self.sync_table(st)?;
         st.gpu.device.write_buffer(m.e, 0, &embeds)?;
         st.gpu.device.write_buffer(m.meta, 0, &bytes(meta))?;
-        let mut plan = Plan::new(&st.k, n as u32);
-        plan.half = st.half;
+        let mut plan = st.new_plan(n as u32);
         let hb = m.hb;
         for &(src, from, to) in prep {
             let buf = match src {

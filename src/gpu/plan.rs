@@ -357,6 +357,7 @@ pub(super) struct Kernels {
     /// Router and pair sort for 128 and for 256 experts.
     moe_logits: PipelineHandle,
     f32_gemm: PipelineHandle,
+    split_sum: PipelineHandle,
 
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
@@ -443,6 +444,7 @@ impl Kernels {
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
             f32_gemm: gpu.zsl(&kernels::F32_GEMM, 256)?,
+            split_sum: gpu.zsl(&kernels::SPLIT_SUM, 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
             moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
@@ -512,11 +514,19 @@ pub(super) struct Plan<'a> {
     pub ops: Vec<Op>,
     /// f16 scratch holding the prefill gemm input.
     pub half: Option<BufferHandle>,
+    /// f32 scratch for the partial sums of a gemm split along `cols`.
+    pub part: Option<BufferHandle>,
     /// Input whose int8 form `half` holds, with its width, row count, and
     /// the op count right after it was written; valid only while no other
     /// op has run since.
     q8: Option<(BufferHandle, u32, u32, usize)>,
 }
+
+/// Workgroups below which a prefill gemm splits along `cols`.
+const SPLIT_TILES: u32 = 32;
+
+/// Capacity of `Plan::part` in floats.
+pub(super) const PART_FLOATS: u32 = 1 << 20;
 
 /// Bytes of one expert's `rows x cols` k-quant matrix.
 pub(super) fn expert_bytes(ty: GgmlType, rows: u32, cols: u32) -> u32 {
@@ -538,6 +548,7 @@ impl<'a> Plan<'a> {
             n,
             ops: Vec::new(),
             half: None,
+            part: None,
             q8: None,
         }
     }
@@ -707,12 +718,35 @@ impl<'a> Plan<'a> {
     ) {
         let n = self.n;
         for &(w, y, rows) in mats {
+            let tiles = n.div_ceil(128) * rows.div_ceil(128);
+            let mut parts = 1;
+            while tiles * parts < SPLIT_TILES
+                && cols.is_multiple_of(parts * 2 * 256)
+                && (2 * parts - 1) * n * rows <= PART_FLOATS
+            {
+                parts *= 2;
+            }
+            let part = match self.part {
+                Some(b) if parts > 1 => b,
+                _ => {
+                    parts = 1;
+                    y
+                }
+            };
             self.launch(
                 gemm,
-                &[w.buf, xh, y],
+                &[w.buf, xh, y, part],
                 vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
-                [n.div_ceil(128) * rows.div_ceil(128), 1, 1],
+                [tiles, parts, 1],
             );
+            if parts > 1 {
+                self.launch(
+                    self.k.split_sum,
+                    &[y, part],
+                    vec![Scalar::U32(n * rows), Scalar::U32(parts - 1)],
+                    flat(n * rows),
+                );
+            }
         }
     }
 

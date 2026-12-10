@@ -263,3 +263,19 @@ pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
         }
     }
 );
+
+/// Adds the `parts` slices of `part`, each `n` long, into `y` in order.
+pub(in crate::gpu) const SPLIT_SUM: ZslShader = zsl!(
+    push P { n: u32, parts: u32 }
+    @workgroup_size(256)
+    kernel split_sum(y: device mut buffer<f32>, part: device buffer<f32>, p: P, id: global_id) {
+        let i = id.x
+        if i < p.n {
+            let s = y[i]
+            for k in 0..p.parts {
+                s = s + part[k * p.n + i]
+            }
+            y[i] = s
+        }
+    }
+);
