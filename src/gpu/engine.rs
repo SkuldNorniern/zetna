@@ -990,7 +990,7 @@ impl Engine {
         while let Some((g, step, mut sub)) = on0.take() {
             let x = sub.take_x()?;
             drop(sub);
-            let sub1 = self.submit_stage(1, &step.chunk, Some(&x))?;
+            let sub1 = self.submit_stage(1, &step.chunk, Some(x))?;
             let other = 1 - g;
             if active(&groups, alive, other, took) {
                 on0 = self
@@ -1280,20 +1280,25 @@ impl Engine {
         &self,
         si: usize,
         ch: &Chunk,
-        x: Option<&[u8]>,
+        x: Option<Vec<(u64, ReadSubmission)>>,
     ) -> Result<Queued, GpuModelError> {
         let st = &self.stages[si];
         self.sync_table(st)?;
         let d = &st.gpu.device;
         let mut writes = Vec::with_capacity(5);
-        let mut put = |buf, data: &[u8]| -> Result<(), GpuError> {
-            writes.push(d.submit_write_buffer(0, buf, 0, data)?);
+        let mut put_at = |buf, at, data: &[u8]| -> Result<(), GpuError> {
+            writes.push(d.submit_write_buffer(0, buf, at, data)?);
             Ok(())
         };
         match x {
-            Some(x) => put(st.s.x, x)?,
-            None => put(st.s.ids, &bytes(&ch.ids))?,
+            Some(x) => {
+                for (at, piece) in x {
+                    put_at(st.s.x, at, &piece.into_bytes()?)?;
+                }
+            }
+            None => put_at(st.s.ids, 0, &bytes(&ch.ids))?,
         }
+        let mut put = |buf, data: &[u8]| put_at(buf, 0, data);
         put(st.s.meta, &bytes(&ch.meta))?;
         put(st.s.groups, &bytes(&ch.groups))?;
         if let (Some(m), Some(e)) = (&st.mtp, &ch.embeds) {
@@ -1314,7 +1319,11 @@ impl Engine {
         let run = st.gpu.submit_async(&plan.ops)?;
         let x = if si + 1 < self.stages.len() {
             let len = (ch.ids.len() * self.spec.residual() * 4) as u64;
-            Some(d.submit_read_buffer(0, st.s.x, 0, len)?)
+            let pieces = (0..len)
+                .step_by(X_PIECE as usize)
+                .map(|at| Ok((at, d.submit_read_buffer(0, st.s.x, at, X_PIECE.min(len - at))?)))
+                .collect::<Result<_, GpuError>>()?;
+            Some(pieces)
         } else {
             None
         };
@@ -1615,7 +1624,7 @@ impl Engine {
                 let ready = if si == 0 { ahead.take() } else { None };
                 pending[si] = Some(match ready {
                     Some(q) => q,
-                    None => self.submit_stage(si, ch, x.as_deref())?,
+                    None => self.submit_stage(si, ch, x)?,
                 });
                 if let (0, Some(next)) = (si, chunks.get(ci + 1)) {
                     ahead = Some(self.submit_stage(0, next, None)?);
@@ -1636,12 +1645,16 @@ impl Engine {
     }
 }
 
+/// Bytes per readback piece of the residual rows a stage hands on, so the
+/// next stage's upload of one piece overlaps the readback of the next.
+const X_PIECE: u64 = 1 << 20;
+
 /// A stage pass in flight: its kernels, the input writes it waits on, and
-/// the readback of its residual rows for the next stage.
+/// the readback of its residual rows for the next stage, by byte offset.
 struct Queued {
     run: Submission,
     writes: Vec<Submission>,
-    x: Option<ReadSubmission>,
+    x: Option<Vec<(u64, ReadSubmission)>>,
 }
 
 impl Queued {
@@ -1653,12 +1666,9 @@ impl Queued {
         Ok(())
     }
 
-    /// The residual rows the pass leaves, once it is done.
-    fn take_x(&mut self) -> Result<Vec<u8>, GpuModelError> {
-        match self.x.take() {
-            Some(x) => Ok(x.into_bytes()?),
-            None => Err(GpuModelError::Gpu(GpuError::DeviceLost)),
-        }
+    /// The readback pieces of the residual rows the pass leaves.
+    fn take_x(&mut self) -> Result<Vec<(u64, ReadSubmission)>, GpuModelError> {
+        self.x.take().ok_or(GpuModelError::Gpu(GpuError::DeviceLost))
     }
 }
 
