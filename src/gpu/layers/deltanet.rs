@@ -136,7 +136,7 @@ impl Stage {
                 Scalar::U32(MAX_DRAFT as u32),
                 Scalar::U32(d.seqs),
             ],
-            [channels.div_ceil(256), groups, 1],
+            [channels.div_ceil(256), groups, p.n.div_ceil(16)],
         );
         for (offset, scale) in [(0, 1.0 / (c.k_dim as f32).sqrt()), (kd, 1.0)] {
             p.launch(

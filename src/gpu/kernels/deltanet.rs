@@ -1,24 +1,41 @@
 use zengpu::shader::{ZslShader, zsl};
 
+/// Causal width-4 conv and silu of channel `id.x` over 16 tokens from
+/// `16 * id.z` of group `id.y`; the first block alone reads and keeps the
+/// history.
 pub(in crate::gpu) const CONV_SILU: ZslShader = zsl!(
     push P { channels: u32, drafts: u32, seqs: u32 }
     @workgroup_size(256)
     kernel conv_silu(x: device buffer<f32>, w: device buffer<f32>, hist: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, groups: device buffer<u32>, spec: device mut buffer<f32>, p: P, id: global_id) {
         let c = id.x
-        if c < p.channels {
+        let j0 = id.z * 16
+        let n = groups[id.y * 2 + 1] & 65535
+        if c < p.channels && j0 < n {
             let t0 = groups[id.y * 2]
-            let n = groups[id.y * 2 + 1] & 65535
             let lane = groups[id.y * 2 + 1] >> 16
             let slot = meta[t0 * 2 + 1]
             let hb = slot * 3 * p.channels + c
-            let h0 = hist[hb]
-            let h1 = hist[hb + p.channels]
-            let h2 = hist[hb + 2 * p.channels]
+            let h0: f32 = 0.0
+            let h1: f32 = 0.0
+            let h2: f32 = 0.0
+            if j0 == 0 {
+                h0 = hist[hb]
+                h1 = hist[hb + p.channels]
+                h2 = hist[hb + 2 * p.channels]
+            } else {
+                h0 = x[(t0 + j0 - 3) * p.channels + c]
+                h1 = x[(t0 + j0 - 2) * p.channels + c]
+                h2 = x[(t0 + j0 - 1) * p.channels + c]
+            }
             let w0 = w[c * 4]
             let w1 = w[c * 4 + 1]
             let w2 = w[c * 4 + 2]
             let w3 = w[c * 4 + 3]
-            for j in 0..n {
+            let j1 = j0 + 16
+            if j1 > n {
+                j1 = n
+            }
+            for j in j0..j1 {
                 let t = t0 + j
                 let v = x[t * p.channels + c]
                 let s = w0 * h0 + w1 * h1 + w2 * h2 + w3 * v
@@ -37,9 +54,16 @@ pub(in crate::gpu) const CONV_SILU: ZslShader = zsl!(
                     spec[kb + 2 * p.channels] = h2
                 }
             }
-            hist[hb] = h0
-            hist[hb + p.channels] = h1
-            hist[hb + 2 * p.channels] = h2
+            if j0 == 0 {
+                if j1 < n {
+                    h0 = x[(t0 + n - 3) * p.channels + c]
+                    h1 = x[(t0 + n - 2) * p.channels + c]
+                    h2 = x[(t0 + n - 1) * p.channels + c]
+                }
+                hist[hb] = h0
+                hist[hb + p.channels] = h1
+                hist[hb + 2 * p.channels] = h2
+            }
         }
     }
 );
