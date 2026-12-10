@@ -11,6 +11,7 @@ use super::layers::deltanet::spec_slot;
 use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
 use super::plan::{Gpu, Kernels, MAX_ROWS, PART_FLOATS, Plan, Weight};
+use super::tier::Tier;
 use crate::arch::{ArchSpec, Ffn, Mixer};
 use crate::gguf::GgufFile;
 
@@ -143,6 +144,9 @@ pub(super) enum Loc {
 
 /// Contiguous layers on one device.
 pub(super) struct Stage {
+    /// Device copies of the experts routed to most, when the experts spill
+    /// to host memory.
+    pub tier: Option<Tier>,
     /// Keys and values of each attention layer, paged or a per-sequence ring.
     pub kv: Vec<(BufferHandle, BufferHandle)>,
     /// Token bytes of each layer's cache, and whether it is paged.
@@ -193,8 +197,10 @@ impl Stage {
         last: bool,
         rows: Range<usize>,
         format: KvFormat,
+        spill: bool,
     ) -> Result<Self, GpuModelError> {
         let mut gpu = Gpu::new(device);
+        gpu.spill = spill;
         let k = Kernels::new(&mut gpu)?;
         let experts = c.layers.iter().map(|l| l.ffn.experts()).max().unwrap_or(0);
         let mk = MixerKernels::new(&mut gpu, &k, experts)?;
@@ -443,6 +449,7 @@ impl Stage {
             gpu.device.write_buffer(ring_table, 0, &ids)?;
         }
         Ok(Self {
+            tier: None,
             kv: Vec::new(),
             kv_rows: Vec::new(),
             qkeys: Vec::new(),
@@ -621,6 +628,19 @@ impl Stage {
                 words: words as u32,
             });
         }
+        Ok(())
+    }
+
+    /// Gives the device memory left, but `keep` bytes, to copies of the
+    /// experts routed to most, when the experts spill to host memory.
+    pub fn alloc_tier(&mut self, keep: u64) -> Result<(), GpuError> {
+        let budget = self.gpu.device.memory_budget().filter(|_| self.gpu.spill);
+        let Some(b) = budget else { return Ok(()) };
+        let free = b.budget.saturating_sub(b.usage).saturating_sub(keep);
+        let blocks = self.mtp.as_mut().map(|m| &mut m.block);
+        let moes = self.layers.iter_mut().chain(blocks);
+        let moes = moes.filter_map(Layer::moe_mut);
+        self.tier = Tier::new(&mut self.gpu, &self.k, moes, free)?;
         Ok(())
     }
 
