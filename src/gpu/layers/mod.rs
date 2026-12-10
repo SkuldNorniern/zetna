@@ -74,7 +74,7 @@ impl MixerKernels {
             gated_rms: gpu.zsl(&kernels::GATED_RMS, 128)?,
             split: gpu.zsl(&kernels::SPLIT_Q_ROPE, 64)?,
             sigmoid_gate: gpu.zsl(&kernels::SIGMOID_GATE, 256)?,
-            delta: gpu.pipe(k.hip, "delta_rule_128", 128)?,
+            delta: gpu.pipe(k.hip, "delta_rule_128", 256)?,
             mtp_concat: gpu.zsl(&kernels::MTP_CONCAT, 256)?,
             group_rms: gpu.zsl(&kernels::GROUP_RMS, 256)?,
             hc_split: gpu.zsl(&kernels::HC_SPLIT, 256)?,
