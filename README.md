@@ -56,13 +56,13 @@ QSA sparse attention, 256 expert MoE, the n-gram embedding table (kept in host m
 
 Qwen4-35B-A3B, 2x RX 9060 XT (16 GB, gfx1200), Ryzen 7 5800X, ROCm 7.2.4. Greedy, tok/s, higher is better.
 
-| | zetna | llama.cpp | vLLM |
-|---|---:|---:|---:|
-| decode, 1 stream | 63.7 | 37.1 | 10.5 |
-| decode with drafts | 63.3 | - | 21.5 |
-| decode, 8 streams | 317 | - | 170 |
-| prefill 512 | 2682 | 1592 | 2761 |
-| prefill 3000 | 3651 | 2427 | 3113 |
+| | zetna | llama.cpp | vLLM | Strata |
+|---|---:|---:|---:|---:|
+| decode, 1 stream | 63.7 | 37.1 | 10.5 | 57.4 |
+| decode with drafts | 63.3 | - | 21.5 | 70.3 |
+| decode, 8 streams | 317 | - | 170 | 129.5 |
+| prefill 512 | 2682 | 1592 | 2761 | 1030 |
+| prefill 3000 | 3651 | 2427 | 3113 | 2437 |
 
 zetna latency: 15.7 ms per decoded token, 191 ms to read a 512 token prompt, 822 ms for 3000.
 
@@ -73,6 +73,8 @@ How it was run:
 - drafts: zetna is MTP plus prompt lookup, vLLM best was ngram (MTP gave 12.0). Draft gain depends on the prompt; the number here is a plain long story prompt.
 - 8 streams is 8 chat requests of 256 tokens sent at once, second round of two.
 - llama.cpp is `llama-bench -fa 1`, tg128 and pp512 / pp3000.
+- Strata is commit 7db5058, HIP build for gfx1200, layers 0-19 on one card and 20-39 on the other, all experts in VRAM, int8 KV. It reads the same Q4_K_M file but its packer rounds 304 small tensors (hyper connection, ssm alpha/beta, ple key/value) to BF16 and then Q8_0 at load, so weights are not exactly the same.
+- Strata drafts are MTP from the file's own blk.40, and need `--pipeline-windows 0`; the gfx12 default gives 43.8. Its prefill is from engine timings on filler-word prompts, and 512 has about 0.5 s fixed cost in it. Runs hit by amdgpu memory stalls (Strata keeps an 18 GiB pinned expert arena in host RAM) are left out.
 
 prefill 512 is still behind vLLM. working on it.
 
