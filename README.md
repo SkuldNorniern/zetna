@@ -12,7 +12,7 @@ Needs Rust 1.88 or newer and a GPU runtime:
 
 - AMD: ROCm with `hipcc`, found from `ROCM_PATH` or `/opt/rocm`. Tested on ROCm 7.2.4.
 - NVIDIA: CUDA toolkit with nvrtc, found from `CUDA_PATH`. Build with `--no-default-features --features cuda`.
-- Vulkan loader for the `vulkan` backend, on by default. zetna kernels are not ported to it yet.
+- Vulkan loader for the `vulkan` backend, on by default.
 
 ```
 cargo install --git https://github.com/SkuldNorniern/zetna
