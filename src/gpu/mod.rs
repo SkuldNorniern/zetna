@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(any(feature = "hip", feature = "cuda"))]
-use zengpu::hal::GpuInstance;
+use zengpu::hal::{GpuInstance, WaitPolicy};
 use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 
 #[cfg(test)]
@@ -180,6 +180,11 @@ impl From<GpuError> for OpenError {
     }
 }
 
+/// How the host waits on gpus it opens. The token loop waits many times per
+/// step, and yield wakes nearly as fast as spin without holding the core.
+#[cfg(any(feature = "hip", feature = "cuda"))]
+const WAIT: WaitPolicy = WaitPolicy::Yield;
+
 /// Every device of the first built backend that has any, HIP then CUDA;
 /// empty when none is usable.
 pub fn open_devices() -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
@@ -208,7 +213,7 @@ pub fn open_devices_picked(
     #[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(unused_mut))]
     let mut gpus: Vec<(Backend, Option<Box<dyn GpuAdapter>>)> = Vec::new();
     #[cfg(feature = "hip")]
-    let hip = HipInstance::new().ok();
+    let hip = HipInstance::with_wait(WAIT).ok();
     #[cfg(feature = "hip")]
     if let Some(inst) = &hip {
         gpus.extend(
@@ -218,7 +223,7 @@ pub fn open_devices_picked(
         );
     }
     #[cfg(feature = "cuda")]
-    let cuda = CudaInstance::new();
+    let cuda = CudaInstance::with_wait(WAIT);
     #[cfg(feature = "cuda")]
     gpus.extend(
         cuda.enumerate_adapters()
