@@ -46,9 +46,9 @@ pub enum CliError {
     UnknownFlag(&'static str, String),
     Missing(&'static str, &'static str),
     #[cfg(feature = "gpu")]
-    MissingValue(&'static str),
+    MissingValue(&'static str, &'static str),
     #[cfg(feature = "gpu")]
-    BadNumber(&'static str, String),
+    BadNumber(&'static str, &'static str, String),
     Gguf(GgufError),
     #[cfg(feature = "gpu")]
     Tokenizer(TokenizerError),
@@ -87,9 +87,11 @@ impl fmt::Display for CliError {
                 write!(f, "{cmd}: missing {what}, see `zetna {cmd} --help`")
             }
             #[cfg(feature = "gpu")]
-            CliError::MissingValue(flag) => write!(f, "{flag} needs a value"),
+            CliError::MissingValue(cmd, flag) => {
+                write!(f, "{cmd}: {flag} needs a value, see `zetna {cmd} --help`")
+            }
             #[cfg(feature = "gpu")]
-            CliError::BadNumber(flag, v) => write!(f, "{flag}: {v:?} is not a number"),
+            CliError::BadNumber(cmd, flag, v) => write!(f, "{cmd}: {flag} {v:?} is not a number"),
             CliError::Gguf(e) => write!(f, "{e}"),
             #[cfg(feature = "gpu")]
             CliError::Tokenizer(e) => write!(f, "{e}"),

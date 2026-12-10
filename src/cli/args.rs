@@ -38,7 +38,7 @@ impl<'a> Args<'a> {
         self.rest
             .next()
             .map(String::as_str)
-            .ok_or(CliError::MissingValue(flag))
+            .ok_or(CliError::MissingValue(self.command, flag))
     }
 
     /// The value after `flag`, parsed.
@@ -46,7 +46,7 @@ impl<'a> Args<'a> {
     pub fn number<T: FromStr>(&mut self, flag: &'static str) -> Result<T, CliError> {
         let v = self.value(flag)?;
         v.parse()
-            .map_err(|_| CliError::BadNumber(flag, v.to_string()))
+            .map_err(|_| CliError::BadNumber(self.command, flag, v.to_string()))
     }
 
     pub fn unknown(&self, flag: &str) -> CliError {
