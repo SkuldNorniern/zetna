@@ -516,10 +516,10 @@ pub(super) struct Plan<'a> {
     pub half: Option<BufferHandle>,
     /// f32 scratch for the partial sums of a gemm split along `cols`.
     pub part: Option<BufferHandle>,
-    /// Input whose int8 form `half` holds, with its width, row count, and
-    /// the op count right after it was written; valid only while no other
-    /// op has run since.
-    q8: Option<(BufferHandle, u32, u32, usize)>,
+    /// Input whose packed form `half` holds, int8 for gemv rows and f16 for
+    /// wide chunks, with its width, row count, and the op count right after
+    /// it was written; valid only while no other op has run since.
+    packed: Option<(BufferHandle, u32, u32, usize)>,
 }
 
 /// Workgroups below which a prefill gemm splits along `cols`.
@@ -552,7 +552,7 @@ impl<'a> Plan<'a> {
             ops: Vec::new(),
             half: None,
             part: None,
-            q8: None,
+            packed: None,
         }
     }
 
@@ -614,9 +614,9 @@ impl<'a> Plan<'a> {
         })
     }
 
-    /// The last op left `x` quantized in the `q8_slot`.
-    pub fn set_q8(&mut self, x: BufferHandle, cols: u32) {
-        self.q8 = Some((x, cols, self.n, self.ops.len()));
+    /// The last op left `x` packed in the `q8_slot` or `f16_slot`.
+    pub fn set_packed(&mut self, x: BufferHandle, cols: u32) {
+        self.packed = Some((x, cols, self.n, self.ops.len()));
     }
 
     pub fn matmul(&mut self, w: Weight, x: BufferHandle, y: BufferHandle, rows: u32, cols: u32) {
@@ -627,13 +627,16 @@ impl<'a> Plan<'a> {
         let n = self.n;
         let m = self.k.mm(mats[0].0.ty);
         if let Some((gemm, xh)) = self.wide(mats[0].0.ty) {
-            self.launch(
-                self.k.to_f16,
-                &[x, xh],
-                vec![Scalar::U32(n * cols)],
-                flat((n * cols).div_ceil(8)),
-            );
+            if self.packed != Some((x, cols, n, self.ops.len())) {
+                self.launch(
+                    self.k.to_f16,
+                    &[x, xh],
+                    vec![Scalar::U32(n * cols)],
+                    flat((n * cols).div_ceil(8)),
+                );
+            }
             self.gemm(gemm, mats, xh, cols);
+            self.packed = Some((x, cols, n, self.ops.len()));
             return;
         }
         let at = |i: usize| mats.get(i).copied().unwrap_or((mats[0].0, mats[0].1, 0));
@@ -671,7 +674,7 @@ impl<'a> Plan<'a> {
         }
         scalars.push(Scalar::U32(cols));
         if let Some((pipes, xq)) = q8 {
-            if self.q8 != Some((x, cols, n, self.ops.len())) {
+            if self.packed != Some((x, cols, n, self.ops.len())) {
                 self.launch(
                     self.k.quantize_q8,
                     &[x, xq],
@@ -689,7 +692,7 @@ impl<'a> Plan<'a> {
                 scalars,
                 [blocks, 1, 1],
             );
-            self.q8 = Some((x, cols, n, self.ops.len()));
+            self.packed = Some((x, cols, n, self.ops.len()));
             return;
         }
         let (pipe, groups) = match n {
@@ -1024,7 +1027,7 @@ impl<'a> Plan<'a> {
                         vec![Scalar::U32(count), code],
                         flat(count),
                     );
-                    self.q8 = Some((act, cols, self.n, self.ops.len()));
+                    self.packed = Some((act, cols, self.n, self.ops.len()));
                 }
                 None => self.launch(
                     self.k.glu,

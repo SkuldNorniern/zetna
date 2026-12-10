@@ -128,7 +128,7 @@ impl Stage {
                     ],
                     [n * st, 1, 1],
                 );
-                p.set_q8(s.hcn, r);
+                p.set_packed(s.hcn, r);
             }
             None => {
                 if post {
@@ -160,7 +160,7 @@ impl Stage {
                     ],
                     flat(n * wide),
                 );
-                p.set_q8(s.hlo2, m.rank);
+                p.set_packed(s.hlo2, m.rank);
             }
             None => p.launch(
                 mk.hc_split,
