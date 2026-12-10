@@ -4,37 +4,51 @@ use std::time::Instant;
 
 use zetna::generate::Model;
 use zetna::gguf::GgufFile;
-use zetna::gpu::{Backend, HeadGpu, KvFormat};
 use zetna::tokenizer::Tokenizer;
 
 use super::CliError;
+use super::args::Args;
+use super::gpus::{self, GpuFlags};
 
-pub fn run(
-    path: &str,
-    prompt: &str,
-    max_tokens: usize,
-    head: HeadGpu,
-    format: KvFormat,
-    backend: Option<Backend>,
-    pick: Option<&[usize]>,
-) -> Result<(), CliError> {
+pub const ABOUT: &str = "greedy generate from a prompt";
+
+const USAGE: &str = "\
+usage: zetna run <file.gguf> <prompt> [flags]
+
+  --tokens N         tokens to generate (default 128)";
+
+pub fn main(rest: &[String]) -> Result<(), CliError> {
+    let mut args = Args::new("run", rest);
+    let mut tokens = 128;
+    let mut gpu = GpuFlags::default();
+    while let Some(flag) = args.flag() {
+        match flag {
+            "--help" => return super::help(USAGE, Some(gpus::USAGE)),
+            "--tokens" => tokens = args.number("--tokens")?,
+            other if gpu.take(other, &mut args)? => {}
+            other => return Err(args.unknown(other)),
+        }
+    }
+    let [path, prompt] = args.positional()[..] else {
+        return Err(args.missing("<file.gguf> <prompt>"));
+    };
+    run(path, prompt, tokens, &gpu)
+}
+
+fn run(path: &str, prompt: &str, max_tokens: usize, gpu: &GpuFlags) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let tok = Tokenizer::from_gguf(&g).map_err(CliError::Tokenizer)?;
     let ids = tok.encode(prompt, true);
+    if ids.is_empty() {
+        return Ok(());
+    }
     let ctx = (ids.len() + max_tokens).next_power_of_two().max(256);
-    let devices = super::gpus::open(backend, pick)?;
-    let mut model =
-        Model::load_format(&devices, &g, ctx, 1, None, head, format).map_err(CliError::Model)?;
+    let devices = gpu.open()?;
+    let mut model = Model::load_format(&devices, &g, ctx, 1, None, gpu.head, gpu.format)
+        .map_err(CliError::Model)?;
 
     let start = Instant::now();
-    let Some((last, head)) = ids.split_last() else {
-        return Ok(());
-    };
-    model.prefill(0, head).map_err(CliError::Model)?;
-    let mut next = model
-        .decode(&[(0, *last)], false)
-        .map_err(CliError::Model)?
-        .next[0];
+    let mut next = model.prompt(0, &ids, false).map_err(CliError::Model)?.next[0];
     let prefill = start.elapsed();
     let start = Instant::now();
     let mut out = io::stdout();

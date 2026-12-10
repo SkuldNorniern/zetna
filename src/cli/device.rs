@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 #[cfg(any(feature = "hip", feature = "cuda"))]
 use zengpu::hal::GpuInstance;
 
-use super::human;
+use super::args::Args;
+use super::{CliError, human};
 
 /// Memory held by others past which the listing calls it out.
 const OTHERS_NOTE: u64 = 1 << 30;
@@ -79,7 +80,31 @@ struct Listing {
     software: Vec<String>,
 }
 
-pub fn run(json: bool) {
+pub const ABOUT: &str = "list gpus, their backends and memory";
+
+const USAGE: &str = "\
+usage: zetna device [flags]
+
+  --json             same facts as json";
+
+pub fn main(rest: &[String]) -> Result<(), CliError> {
+    let mut args = Args::new("device", rest);
+    let mut json = false;
+    while let Some(flag) = args.flag() {
+        match flag {
+            "--help" => return super::help(USAGE, None),
+            "--json" => json = true,
+            other => return Err(args.unknown(other)),
+        }
+    }
+    if let Some(extra) = args.positional().first() {
+        return Err(args.unknown(extra));
+    }
+    run(json);
+    Ok(())
+}
+
+fn run(json: bool) {
     let listing = probe();
     if json {
         println!("{:#}", to_json(&listing));

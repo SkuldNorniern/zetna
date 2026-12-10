@@ -2,9 +2,33 @@ use std::collections::BTreeMap;
 
 use zetna::gguf::{GgmlType, GgufFile};
 
+use super::args::Args;
 use super::{CliError, human};
 
-pub fn run(path: &str, list_tensors: bool) -> Result<(), CliError> {
+pub const ABOUT: &str = "show model metadata and tensor sizes";
+
+const USAGE: &str = "\
+usage: zetna inspect <file.gguf> [flags]
+
+  --tensors          also list every tensor";
+
+pub fn main(rest: &[String]) -> Result<(), CliError> {
+    let mut args = Args::new("inspect", rest);
+    let mut tensors = false;
+    while let Some(flag) = args.flag() {
+        match flag {
+            "--help" => return super::help(USAGE, None),
+            "--tensors" => tensors = true,
+            other => return Err(args.unknown(other)),
+        }
+    }
+    let [path] = args.positional()[..] else {
+        return Err(args.missing("<file.gguf>"));
+    };
+    run(path, tensors)
+}
+
+fn run(path: &str, list_tensors: bool) -> Result<(), CliError> {
     let g = GgufFile::open(path)?;
     let data: u64 = g.tensors.iter().map(|t| t.size).sum();
     println!(
