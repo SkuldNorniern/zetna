@@ -457,12 +457,7 @@ fn bf16_proj(
 ) {
     let n = p.n;
     if n as usize > MAX_ROWS && cols.is_multiple_of(16) {
-        p.launch(
-            mk.gemm_bf16,
-            &[x, w, y],
-            vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
-            [rows.div_ceil(64), n.div_ceil(64), 1],
-        );
+        p.tiled_gemm(mk.gemm_bf16, x, w, y, rows, cols);
     } else {
         p.launch(
             mk.gemv_bf16,

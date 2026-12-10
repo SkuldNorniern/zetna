@@ -719,34 +719,70 @@ impl<'a> Plan<'a> {
         let n = self.n;
         for &(w, y, rows) in mats {
             let tiles = n.div_ceil(128) * rows.div_ceil(128);
-            let mut parts = 1;
-            while tiles * parts < SPLIT_TILES
-                && cols.is_multiple_of(parts * 2 * 256)
-                && (2 * parts - 1) * n * rows <= PART_FLOATS
-            {
-                parts *= 2;
-            }
-            let part = match self.part {
-                Some(b) if parts > 1 => b,
-                _ => {
-                    parts = 1;
-                    y
-                }
-            };
+            let (parts, part) = self.split(tiles, n * rows, cols, 256);
             self.launch(
                 gemm,
-                &[w.buf, xh, y, part],
+                &[w.buf, xh, y, part.unwrap_or(y)],
                 vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
                 [tiles, parts, 1],
             );
-            if parts > 1 {
-                self.launch(
-                    self.k.split_sum,
-                    &[y, part],
-                    vec![Scalar::U32(n * rows), Scalar::U32(parts - 1)],
-                    flat(n * rows),
-                );
-            }
+            self.sum_parts(y, part, n * rows, parts);
+        }
+    }
+
+    /// `y[row][col]` = `x` row dot `w` row over `h` for `p.n` rows, with a
+    /// generated tiled gemm `pipe` such as `F32_GEMM`.
+    pub fn tiled_gemm(
+        &mut self,
+        pipe: PipelineHandle,
+        x: BufferHandle,
+        w: BufferHandle,
+        y: BufferHandle,
+        cols: u32,
+        h: u32,
+    ) {
+        let rows = self.n;
+        let grid = [cols.div_ceil(64), rows.div_ceil(64)];
+        let (parts, part) = self.split(grid[0] * grid[1], rows * cols, h, 16);
+        self.launch(
+            pipe,
+            &[x, w, y, part.unwrap_or(y)],
+            vec![
+                Scalar::U32(rows),
+                Scalar::U32(cols),
+                Scalar::U32(h),
+                Scalar::U32(parts),
+            ],
+            [grid[0], grid[1], parts],
+        );
+        self.sum_parts(y, part, rows * cols, parts);
+    }
+
+    /// Slices of `k`, a multiple of `unit`, to split a gemm of `tiles`
+    /// workgroups and `outputs` floats into, and the scratch for slices past
+    /// the first.
+    fn split(&self, tiles: u32, outputs: u32, k: u32, unit: u32) -> (u32, Option<BufferHandle>) {
+        let Some(part) = self.part else {
+            return (1, None);
+        };
+        let mut parts = 1;
+        while tiles * parts < SPLIT_TILES
+            && k.is_multiple_of(parts * 2 * unit)
+            && (2 * parts - 1) * outputs <= PART_FLOATS
+        {
+            parts *= 2;
+        }
+        (parts, (parts > 1).then_some(part))
+    }
+
+    fn sum_parts(&mut self, y: BufferHandle, part: Option<BufferHandle>, outputs: u32, parts: u32) {
+        if let Some(part) = part {
+            self.launch(
+                self.k.split_sum,
+                &[y, part],
+                vec![Scalar::U32(outputs), Scalar::U32(parts - 1)],
+                flat(outputs),
+            );
         }
     }
 
@@ -771,12 +807,7 @@ impl<'a> Plan<'a> {
         let act = Scalar::U32(u32::from(func == Act::GeluTanh));
         let (rows_in, rows_ffn) = (hidden, ffn);
         if n as usize > MAX_ROWS && hidden.is_multiple_of(16) {
-            self.launch(
-                self.k.f32_gemm,
-                &[x, m.router, sc.gate],
-                vec![Scalar::U32(n), Scalar::U32(m.experts), Scalar::U32(hidden)],
-                [m.experts.div_ceil(64), n.div_ceil(64), 1],
-            );
+            self.tiled_gemm(self.k.f32_gemm, x, m.router, sc.gate, m.experts, hidden);
         } else {
             self.launch(
                 self.k.moe_logits,

@@ -1,11 +1,12 @@
 use zengpu::shader::{ZslShader, zsl};
 
 /// `out[row][col]` = `x` row dot `w` row, as 64 by 64 tiles over 16-wide
-/// slices of `h`; `h` must be a multiple of 16.
+/// slices of `h`; `h` must be a multiple of 16. Group `z` of `parts` sums
+/// its share of `h`, into `out` for the first and `part[z - 1]` after.
 pub(in crate::gpu) const F32_GEMM: ZslShader = zsl!(
-    push P { rows: u32, cols: u32, h: u32 }
+    push P { rows: u32, cols: u32, h: u32, parts: u32 }
     @workgroup_size(256)
-    kernel f32_gemm(x: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, p: P) {
+    kernel f32_gemm(x: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, part: device mut buffer<f32>, p: P) {
         shared xs: array<f32, 1024>
         shared ws: array<f32, 1024>
         let t = local_id().x
@@ -13,6 +14,8 @@ pub(in crate::gpu) const F32_GEMM: ZslShader = zsl!(
         let ty = t / 16u
         let r0 = group_id().y * 64u
         let e0 = group_id().x * 64u
+        let z = group_id().z
+        let span = p.h / 16u / p.parts
         let a00: f32 = 0.0
         let a01: f32 = 0.0
         let a02: f32 = 0.0
@@ -29,7 +32,8 @@ pub(in crate::gpu) const F32_GEMM: ZslShader = zsl!(
         let a31: f32 = 0.0
         let a32: f32 = 0.0
         let a33: f32 = 0.0
-        for kb in 0..p.h / 16u {
+        for q in 0..span {
+            let kb = z * span + q
             for q in 0..4 {
                 let idx = q * 256u + t
                 let r = idx / 16u
@@ -80,61 +84,141 @@ pub(in crate::gpu) const F32_GEMM: ZslShader = zsl!(
             barrier()
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 0u] = a00
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a00
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a00
+            }
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 16u] = a01
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a01
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a01
+            }
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 32u] = a02
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a02
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a02
+            }
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 48u] = a03
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a03
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a03
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 0u] = a10
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a10
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a10
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 16u] = a11
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a11
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a11
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 32u] = a12
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a12
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a12
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 48u] = a13
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a13
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a13
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 0u] = a20
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a20
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a20
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 16u] = a21
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a21
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a21
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 32u] = a22
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a22
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a22
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 48u] = a23
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a23
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a23
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 0u] = a30
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a30
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a30
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 16u] = a31
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a31
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a31
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 32u] = a32
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a32
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a32
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 48u] = a33
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a33
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a33
+            }
         }
     }
 );
 
 /// [`F32_GEMM`] over bf16 weights read two to a word.
 pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
-    push P { rows: u32, cols: u32, h: u32 }
+    push P { rows: u32, cols: u32, h: u32, parts: u32 }
     @workgroup_size(256)
-    kernel bf16_gemm(x: device buffer<f32>, w: device buffer<u32>, out: device mut buffer<f32>, p: P) {
+    kernel bf16_gemm(x: device buffer<f32>, w: device buffer<u32>, out: device mut buffer<f32>, part: device mut buffer<f32>, p: P) {
         shared xs: array<f32, 1024>
         shared ws: array<f32, 1024>
         let t = local_id().x
@@ -142,6 +226,8 @@ pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
         let ty = t / 16u
         let r0 = group_id().y * 64u
         let e0 = group_id().x * 64u
+        let z = group_id().z
+        let span = p.h / 16u / p.parts
         let a00: f32 = 0.0
         let a01: f32 = 0.0
         let a02: f32 = 0.0
@@ -158,7 +244,8 @@ pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
         let a31: f32 = 0.0
         let a32: f32 = 0.0
         let a33: f32 = 0.0
-        for kb in 0..p.h / 16u {
+        for q in 0..span {
+            let kb = z * span + q
             for q in 0..4 {
                 let idx = q * 256u + t
                 let r = idx / 16u
@@ -214,52 +301,132 @@ pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
             barrier()
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 0u] = a00
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a00
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a00
+            }
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 16u] = a01
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a01
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a01
+            }
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 32u] = a02
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a02
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a02
+            }
         }
         if r0 + ty * 4u + 0u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 48u] = a03
+            let o = (r0 + ty * 4u + 0u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a03
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a03
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 0u] = a10
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a10
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a10
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 16u] = a11
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a11
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a11
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 32u] = a12
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a12
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a12
+            }
         }
         if r0 + ty * 4u + 1u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 48u] = a13
+            let o = (r0 + ty * 4u + 1u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a13
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a13
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 0u] = a20
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a20
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a20
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 16u] = a21
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a21
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a21
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 32u] = a22
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a22
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a22
+            }
         }
         if r0 + ty * 4u + 2u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 48u] = a23
+            let o = (r0 + ty * 4u + 2u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a23
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a23
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 0u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 0u] = a30
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 0u
+            if z == 0u {
+                out[o] = a30
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a30
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 16u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 16u] = a31
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 16u
+            if z == 0u {
+                out[o] = a31
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a31
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 32u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 32u] = a32
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 32u
+            if z == 0u {
+                out[o] = a32
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a32
+            }
         }
         if r0 + ty * 4u + 3u < p.rows && e0 + tx + 48u < p.cols {
-            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 48u] = a33
+            let o = (r0 + ty * 4u + 3u) * p.cols + e0 + tx + 48u
+            if z == 0u {
+                out[o] = a33
+            } else {
+                part[(z - 1u) * p.rows * p.cols + o] = a33
+            }
         }
     }
 );
