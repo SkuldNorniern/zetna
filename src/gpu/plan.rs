@@ -358,6 +358,9 @@ pub(super) struct Kernels {
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
     moe_q6k: PipelineHandle,
+    /// Expert gemms for q4_k and q6_k on devices with the wmma kernels.
+    moe_gemm: Option<(PipelineHandle, PipelineHandle)>,
+    moe_gather_h: PipelineHandle,
     pub add_rms: PipelineHandle,
 }
 
@@ -439,6 +442,11 @@ impl Kernels {
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
             moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
+            moe_gemm: gpu
+                .pipe(hip, "moe_gemm_q4_k", 128)
+                .ok()
+                .zip(gpu.pipe(hip, "moe_gemm_q6_k", 128).ok()),
+            moe_gather_h: gpu.pipe(hip, "moe_gather_h", 256)?,
             argmax: gpu.zsl(&kernels::ARGMAX, 256)?,
             add_rms: gpu.zsl(&kernels::ADD_RMS_NORM, 256)?,
         })
@@ -742,6 +750,41 @@ impl<'a> Plan<'a> {
             vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
             [1, 1, 1],
         );
+        let kinds = [m.gate.ty, m.up.ty, m.down.ty];
+        let gemm = self.k.moe_gemm.filter(|_| {
+            n as usize > MAX_ROWS
+                && hidden % 64 == 0
+                && ffn % 64 == 0
+                && kinds
+                    .iter()
+                    .all(|t| matches!(t, GgmlType::Q4K | GgmlType::Q6K))
+        });
+        if let Some(pipes) = gemm {
+            self.launch(
+                self.k.moe_gather_h,
+                &[x, sc.order, sc.xh],
+                vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(hidden)],
+                flat(pairs * hidden),
+            );
+            self.moe_gemm(
+                m, pipes, m.gate, sc.xh, sc.gate, sc.start, ffn, hidden, pairs,
+            );
+            self.moe_gemm(m, pipes, m.up, sc.xh, sc.up, sc.start, ffn, hidden, pairs);
+            self.launch(
+                self.k.glu_f16,
+                &[sc.gate, sc.up, sc.xh],
+                vec![Scalar::U32(pairs * ffn), act],
+                flat((pairs * ffn).div_ceil(8)),
+            );
+            self.moe_gemm(m, pipes, m.down, sc.xh, sc.dn, sc.start, hidden, ffn, pairs);
+            self.launch(
+                self.k.moe_combine,
+                &[sc.dn, sc.wts, sc.pos, out],
+                vec![Scalar::U32(n), Scalar::U32(top_k), Scalar::U32(hidden)],
+                flat(n * hidden),
+            );
+            return;
+        }
         self.launch(
             self.k.moe_gather_q8,
             &[x, sc.order, sc.xq],
@@ -762,6 +805,37 @@ impl<'a> Plan<'a> {
             &[sc.dn, sc.wts, sc.pos, out],
             vec![Scalar::U32(n), Scalar::U32(top_k), Scalar::U32(hidden)],
             flat(n * hidden),
+        );
+    }
+
+    /// Per expert `y[run] = W_e x[run]` over the sorted f16 pairs in `xh`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemm(
+        &mut self,
+        m: &Moe,
+        pipes: (PipelineHandle, PipelineHandle),
+        w: Weight,
+        xh: BufferHandle,
+        y: BufferHandle,
+        start: BufferHandle,
+        rows: u32,
+        cols: u32,
+        pairs: u32,
+    ) {
+        let pipe = match w.ty {
+            GgmlType::Q6K => pipes.1,
+            _ => pipes.0,
+        };
+        self.launch(
+            pipe,
+            &[w.buf, xh, y, start],
+            vec![
+                Scalar::U32(rows),
+                Scalar::U32(cols),
+                Scalar::U32(expert_bytes(w.ty, rows, cols)),
+                Scalar::U32(m.experts),
+            ],
+            [rows.div_ceil(64), pairs.min(m.experts), 1],
         );
     }
 

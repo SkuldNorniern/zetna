@@ -213,3 +213,74 @@ extern "C" __global__ __launch_bounds__(256) void moe_combine(
         a += wts[row * k + kk] * dn[(size_t)pos[row * k + kk] * h + j];
     out[i] = a;
 }
+
+/// Gathers the pairs' rows of `x` in sorted order into `y` as f16.
+extern "C" __global__ __launch_bounds__(256) void moe_gather_h(
+    const float* x, const unsigned int* order, f16* y, unsigned int p, unsigned int k,
+    unsigned int h) {
+    unsigned int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= p * h) return;
+    unsigned int s = i / h, j = i % h;
+    y[i] = (f16)x[(size_t)(order[s] / k) * h + j];
+}
+
+#if ZETNA_WMMA
+/// Active expert `blockIdx.y`, output rows from `blockIdx.x * 64`, over its
+/// run of sorted pairs in the f16 rows `x`, 32 pairs per pass.
+template <int T>
+__device__ void moe_gemm(const unsigned char* w, const f16* x, float* y, const unsigned int* start,
+                         unsigned int rows, unsigned int cols, unsigned int expert_bytes,
+                         unsigned int experts) {
+    __shared__ f16 as[32][72];
+    __shared__ f16 bs[64][72];
+    if (blockIdx.y >= start[experts + 1]) return;
+    unsigned int e = start[experts + 2 + blockIdx.y];
+    unsigned int s0 = start[e], c = start[e + 1] - s0;
+    if (c == 0) return;
+    const unsigned char* we = w + (size_t)e * expert_bytes;
+    unsigned int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, o0 = blockIdx.x * 64;
+    unsigned int r = tid >> 1, k0 = (tid & 1) * 32, ar = tid >> 2, ak = (tid & 3) * 16;
+    const unsigned char* wr = row_ptr<T>(we, min(o0 + r, rows - 1), cols);
+    for (unsigned int m0 = 0; m0 < c; m0 += 32) {
+        bool live = m0 + ar < c;
+        const f16* xa = x + (size_t)(s0 + min(m0 + ar, c - 1)) * cols + ak;
+        f8 acc[2] = {};
+        Raw<T> rb;
+        raw_load<T>(wr, k0 / 32, rb);
+        for (unsigned int k = 0; k < cols; k += 64) {
+            *(h8*)&as[ar][ak] = live ? *(const h8*)(xa + k) : h8{};
+            *(h8*)&as[ar][ak + 8] = live ? *(const h8*)(xa + k + 8) : h8{};
+            raw_decode<T>(rb, (k + k0) / 32, &bs[r][k0]);
+            __syncthreads();
+            if (k + 64 < cols) raw_load<T>(wr, (k + 64 + k0) / 32, rb);
+            for (int kk = 0; kk < 4; ++kk) {
+                h8 b = *(const h8*)&bs[wave * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8];
+                for (int i = 0; i < 2; ++i) {
+                    h8 a = *(const h8*)&as[i * 16 + (lane & 15)][kk * 16 + (lane >> 4) * 8];
+                    acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[i]);
+                }
+            }
+            __syncthreads();
+        }
+        unsigned int col = o0 + wave * 16 + (lane & 15);
+        if (col < rows)
+            for (int i = 0; i < 2; ++i)
+                for (int q = 0; q < 8; ++q) {
+                    unsigned int row = m0 + i * 16 + (lane >> 4) * 8 + q;
+                    if (row < c) y[(size_t)(s0 + row) * rows + col] = acc[i][q];
+                }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void moe_gemm_q4_k(
+    const unsigned char* w, const f16* x, float* y, const unsigned int* start, unsigned int rows,
+    unsigned int cols, unsigned int expert_bytes, unsigned int experts) {
+    moe_gemm<Q4_K>(w, x, y, start, rows, cols, expert_bytes, experts);
+}
+
+extern "C" __global__ __launch_bounds__(128) void moe_gemm_q6_k(
+    const unsigned char* w, const f16* x, float* y, const unsigned int* start, unsigned int rows,
+    unsigned int cols, unsigned int expert_bytes, unsigned int experts) {
+    moe_gemm<Q6_K>(w, x, y, start, rows, cols, expert_bytes, experts);
+}
+#endif

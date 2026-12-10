@@ -352,6 +352,7 @@ impl Stage {
                     xq2: sized(pairs * f + pairs * f / 32 * 8)?,
                     gate: sized(pairs * f * 4)?,
                     up: sized(pairs * f * 4)?,
+                    xh: sized(pairs * h.max(f) * 2)?,
                 })
             }
             None => None,

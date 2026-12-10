@@ -113,6 +113,8 @@ pub(super) struct MoeScratch {
     /// Gate outputs, which the glu overwrites with the activation.
     pub gate: BufferHandle,
     pub up: BufferHandle,
+    /// f16 gathered rows, then the f16 activation, for the expert gemm.
+    pub xh: BufferHandle,
 }
 
 pub(super) enum FfnWeights {
