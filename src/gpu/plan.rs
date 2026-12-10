@@ -354,6 +354,7 @@ pub(super) struct Kernels {
     pub argmax: PipelineHandle,
     /// Router and pair sort for 128 and for 256 experts.
     moe_logits: PipelineHandle,
+    router_gemm: PipelineHandle,
 
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
@@ -439,6 +440,7 @@ impl Kernels {
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
+            router_gemm: gpu.zsl(&kernels::ROUTER_GEMM, 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
             moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
@@ -732,12 +734,21 @@ impl<'a> Plan<'a> {
         let (n, pairs) = (self.n, self.n * top_k);
         let act = Scalar::U32(u32::from(func == Act::GeluTanh));
         let (rows_in, rows_ffn) = (hidden, ffn);
-        self.launch(
-            self.k.moe_logits,
-            &[x, m.router, sc.gate],
-            vec![Scalar::U32(hidden), Scalar::U32(m.experts)],
-            [m.experts.div_ceil(8), n, 1],
-        );
+        if n as usize > MAX_ROWS && hidden % 16 == 0 {
+            self.launch(
+                self.k.router_gemm,
+                &[x, m.router, sc.gate],
+                vec![Scalar::U32(n), Scalar::U32(m.experts), Scalar::U32(hidden)],
+                [m.experts.div_ceil(64), n.div_ceil(64), 1],
+            );
+        } else {
+            self.launch(
+                self.k.moe_logits,
+                &[x, m.router, sc.gate],
+                vec![Scalar::U32(hidden), Scalar::U32(m.experts)],
+                [m.experts.div_ceil(8), n, 1],
+            );
+        }
         self.launch(
             mo.route,
             &[sc.gate, sc.ids, sc.wts],
