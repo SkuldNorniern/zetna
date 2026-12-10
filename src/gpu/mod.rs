@@ -293,7 +293,7 @@ mod tests {
         let g = GgufFile::open(&path).unwrap();
         let mut gpu = Engine::load(&[device], &g, 1024, 1, None, HeadGpu::Auto).unwrap();
         let mut cpu = CpuModel::load(&g).unwrap();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/reference");
         let fixture = fs::read_to_string(dir.join("qwen3-0.6b.txt")).unwrap();
         let prompt: Vec<u32> = fixture
             .lines()
@@ -507,7 +507,7 @@ mod tests {
         let tok = Tokenizer::from_gguf(&g).unwrap();
         let text = fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/prompts/rust-module.txt"),
+                .join("recorded/prompts/rust-module.txt"),
         )
         .unwrap();
         let ids = tok.encode(
@@ -541,7 +541,7 @@ mod tests {
         let g = GgufFile::open(&path).unwrap();
         let mut gpu = Engine::load(&[device], &g, 1024, 1, None, HeadGpu::Auto).unwrap();
         let mut cpu = HybridCpuModel::load(&g).unwrap();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();
         let prompt: Vec<u32> = fixture
             .lines()

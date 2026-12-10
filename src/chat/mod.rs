@@ -487,7 +487,7 @@ mod tests {
             return;
         };
         let t = ChatTemplate::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/chat");
         for line in fs::read_to_string(dir.join("qwen35.jsonl"))
             .unwrap()
             .lines()

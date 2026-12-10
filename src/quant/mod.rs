@@ -205,7 +205,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> (Vec<u8>, Vec<f32>) {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dequant");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/dequant");
         let blocks = fs::read(dir.join(format!("{name}.blocks"))).unwrap();
         let expected = fs::read(dir.join(format!("{name}.f32")))
             .unwrap()

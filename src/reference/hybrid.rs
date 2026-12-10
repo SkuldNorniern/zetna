@@ -314,7 +314,7 @@ mod tests {
             return;
         };
         let mut model = HybridCpuModel::load(&GgufFile::open(&path).unwrap()).unwrap();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/reference");
         let fixture = fs::read_to_string(dir.join("qwen3.5-0.8b.txt")).unwrap();
         let mut lines = fixture.lines();
         while let (Some(prompt), Some(greedy), Some(top)) =

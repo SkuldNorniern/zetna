@@ -467,7 +467,7 @@ mod tests {
     }
 
     fn check_fixture(tok: &Tokenizer, fixture: &str) {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenizer");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/tokenizer");
         let cases = fs::read_to_string(dir.join(fixture)).unwrap();
         for line in cases.lines() {
             let (text, ids) = line.split_once('\t').unwrap();
