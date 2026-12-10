@@ -525,6 +525,9 @@ pub(super) struct Plan<'a> {
 /// Workgroups below which a prefill gemm splits along `cols`.
 const SPLIT_TILES: u32 = 32;
 
+/// [`SPLIT_TILES`] for the fp32 tiled gemms, which need more workgroups.
+const SPLIT_TILED: u32 = 128;
+
 /// Capacity of `Plan::part` in floats.
 pub(super) const PART_FLOATS: u32 = 1 << 20;
 
@@ -719,7 +722,7 @@ impl<'a> Plan<'a> {
         let n = self.n;
         for &(w, y, rows) in mats {
             let tiles = n.div_ceil(128) * rows.div_ceil(128);
-            let (parts, part) = self.split(tiles, n * rows, cols, 256);
+            let (parts, part) = self.split(tiles, SPLIT_TILES, n * rows, cols, 256);
             self.launch(
                 gemm,
                 &[w.buf, xh, y, part.unwrap_or(y)],
@@ -743,7 +746,7 @@ impl<'a> Plan<'a> {
     ) {
         let rows = self.n;
         let grid = [cols.div_ceil(64), rows.div_ceil(64)];
-        let (parts, part) = self.split(grid[0] * grid[1], rows * cols, h, 16);
+        let (parts, part) = self.split(grid[0] * grid[1], SPLIT_TILED, rows * cols, h, 16);
         self.launch(
             pipe,
             &[x, w, y, part.unwrap_or(y)],
@@ -759,14 +762,21 @@ impl<'a> Plan<'a> {
     }
 
     /// Slices of `k`, a multiple of `unit`, to split a gemm of `tiles`
-    /// workgroups and `outputs` floats into, and the scratch for slices past
-    /// the first.
-    fn split(&self, tiles: u32, outputs: u32, k: u32, unit: u32) -> (u32, Option<BufferHandle>) {
+    /// workgroups and `outputs` floats into to reach `target` workgroups, and
+    /// the scratch for slices past the first.
+    fn split(
+        &self,
+        tiles: u32,
+        target: u32,
+        outputs: u32,
+        k: u32,
+        unit: u32,
+    ) -> (u32, Option<BufferHandle>) {
         let Some(part) = self.part else {
             return (1, None);
         };
         let mut parts = 1;
-        while tiles * parts < SPLIT_TILES
+        while tiles * parts < target
             && k.is_multiple_of(parts * 2 * unit)
             && (2 * parts - 1) * outputs <= PART_FLOATS
         {
