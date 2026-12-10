@@ -88,3 +88,96 @@ pub(in crate::gpu) const GDN_GATES: ZslShader = zsl!(
         }
     }
 );
+
+/// Gated delta rule over each group's tokens for one value head (`group_id().x`)
+/// with 128-wide heads. Two lanes share a state column, 64 rows each, and their
+/// partial dot products meet through one lane shuffle. At the first step, and
+/// at each draft step of a deep lane, the state is also kept in `spec`.
+pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
+    push P { drafts: u32, seqs: u32, k_heads: u32, v_heads: u32, channels: u32 }
+    @workgroup_size(256)
+    @launch_bounds(256)
+    kernel delta_rule(mixed: device buffer<f32>, decay: device buffer<f32>, beta: device buffer<f32>, state: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, groups: device buffer<u32>, spec: device mut buffer<f32>, p: P) {
+        shared qk: array<f32, 256>
+        let tid = local_id().x
+        let j = group_id().x
+        let gy = group_id().y
+        let b = tid / 2u
+        let a0 = (tid & 1u) * 64u
+        let kh = j - (j / p.k_heads) * p.k_heads
+        let kd = p.k_heads * 128u
+        let t0 = groups[2u * gy]
+        let n = groups[2u * gy + 1u] & 65535u
+        let lane = groups[2u * gy + 1u] >> 16u
+        let slot = meta[2u * t0 + 1u]
+        let pick: u32 = kh * 128u + tid
+        if tid >= 128u {
+            pick = kd + kh * 128u + tid - 128u
+        }
+        let sj = (slot * p.v_heads + j) * 16384u
+        let s: array<f32, 64>
+        for a in 0..64 {
+            s[a] = state[sj + (a0 + a) * 128u + b]
+        }
+        let vat = 2u * kd + j * 128u + b
+        let nx = mixed[t0 * p.channels + pick]
+        let nv = mixed[t0 * p.channels + vat]
+        let ng = decay[t0 * p.v_heads + j]
+        let nb = beta[t0 * p.v_heads + j]
+        for t in t0..t0 + n {
+            barrier()
+            qk[tid] = nx
+            barrier()
+            let g = ng
+            let be = nb
+            let v = nv
+            if t + 1u < t0 + n {
+                let row = (t + 1u) * p.channels
+                nx = mixed[row + pick]
+                nv = mixed[row + vat]
+                ng = decay[(t + 1u) * p.v_heads + j]
+                nb = beta[(t + 1u) * p.v_heads + j]
+            }
+            let sk0: f32 = 0.0
+            let sk1: f32 = 0.0
+            for h in 0..32 {
+                let a = h * 2u
+                s[a] = s[a] * g
+                s[a + 1u] = s[a + 1u] * g
+                sk0 = sk0 + s[a] * qk[128u + a0 + a]
+                sk1 = sk1 + s[a + 1u] * qk[129u + a0 + a]
+            }
+            let sk = sk0 + sk1
+            let skt = sk + subgroup_shuffle_xor(sk, 1u)
+            let d = (v - skt) * be
+            let o0: f32 = 0.0
+            let o1: f32 = 0.0
+            for h in 0..32 {
+                let a = h * 2u
+                s[a] = s[a] + qk[128u + a0 + a] * d
+                s[a + 1u] = s[a + 1u] + qk[129u + a0 + a] * d
+                o0 = o0 + s[a] * qk[a0 + a]
+                o1 = o1 + s[a + 1u] * qk[a0 + a + 1u]
+            }
+            let o = o0 + o1
+            let ot = o + subgroup_shuffle_xor(o, 1u)
+            if a0 == 0u {
+                out[t * p.v_heads * 128u + j * 128u + b] = ot
+            }
+            let step = t - t0
+            if t + 1u < t0 + n && (step == 0u || (step < p.drafts && lane > 0u)) {
+                let at: u32 = slot
+                if step > 0u {
+                    at = p.seqs + (lane - 1u) * (p.drafts - 1u) + step - 1u
+                }
+                let keep = (at * p.v_heads + j) * 16384u
+                for a in 0..64 {
+                    spec[keep + (a0 + a) * 128u + b] = s[a]
+                }
+            }
+        }
+        for a in 0..64 {
+            state[sj + (a0 + a) * 128u + b] = s[a]
+        }
+    }
+);
