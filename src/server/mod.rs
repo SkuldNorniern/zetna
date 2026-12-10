@@ -404,12 +404,28 @@ fn worker(
             && let Some(i) = live.iter().position(|l| !ready(&session, l))
         {
             let seq = live[i].seq;
-            let need = session.pages_needed(seq, PREFILL_IDLE.min(session.pending(seq)));
+            let whole = session.pending(seq) < PREFILL_IDLE;
+            let take = match whole {
+                true => session.pending(seq) + 1,
+                false => PREFILL_IDLE,
+            };
             let busy: Vec<bool> = (0..session.seqs())
                 .map(|s| live.iter().any(|l| l.seq == s))
                 .collect();
-            session.evict(need, &busy);
-            if let Err(e) = session.prefill(seq, PREFILL_IDLE) {
+            session.evict(session.pages_needed(seq, take), &busy);
+            if whole {
+                let l = &mut live[i];
+                match session.prompt(seq, l.input, l.reply.wants_logits()) {
+                    Ok(out) => {
+                        l.decoding = Some(Instant::now());
+                        match l.verify(&tok, &out, 0, &[]).1 {
+                            Ok(t) => l.input = t,
+                            Err(f) => live.swap_remove(i).done(f),
+                        }
+                    }
+                    Err(e) => live.swap_remove(i).fail(&e),
+                }
+            } else if let Err(e) = session.prefill(seq, PREFILL_IDLE) {
                 live.swap_remove(i).fail(&e);
             }
         }
