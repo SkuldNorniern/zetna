@@ -10,7 +10,7 @@ authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
 
 [features]
 default = ["hip", "vulkan"]
-gpu = ["dep:zengpu"]
+gpu = ["dep:zengpu", "zengpu/compute"]
 hip = ["gpu", "zengpu/hip"]
 cuda = ["gpu", "zengpu/cuda"]
 vulkan = ["dep:zengpu", "zengpu/vulkan"]
@@ -20,7 +20,7 @@ llguidance = "1.9.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "serde"] }
 serde_json = "1.0.154"
 toktrie = "1.9.1"
-zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "1a622efe9d5ed6799f717d2ff9925c8db1a25342", default-features = false, optional = true }
+zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "e9745a7b4fa27271d731658415a8c6e6a2bd227b", default-features = false, optional = true }
 
 [lints.clippy]
 absolute_paths = "deny"

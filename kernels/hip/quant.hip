@@ -509,15 +509,6 @@ __device__ void embed(const unsigned char* w, const unsigned int* ids, float* ou
     for (int l = 0; l < 32; ++l) out[(size_t)row * hidden + c * 32 + l] = v[l];
 }
 
-extern "C" __global__ __launch_bounds__(256) void to_f16(const float* x, f16* y, unsigned int n) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i * 8 >= n) return;
-    const float4* src = (const float4*)(x + (size_t)i * 8);
-    float4 p = src[0], q = src[1];
-    *(h8*)(y + (size_t)i * 8) = h8{(f16)p.x, (f16)p.y, (f16)p.z, (f16)p.w,
-                                  (f16)q.x, (f16)q.y, (f16)q.z, (f16)q.w};
-}
-
 #if ZETNA_WMMA
 #define GEMM_GROUP 4
 template <int T>

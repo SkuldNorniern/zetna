@@ -23,19 +23,6 @@ extern "C" __global__ __launch_bounds__(256) void glu_q8(const float* gate, cons
     q8_store(v, i, xq, count);
 }
 
-extern "C" __global__ __launch_bounds__(256) void glu_f16(const float* gate, const float* up, f16* y,
-                                                          unsigned int n, unsigned int act) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i * 8 >= n) return;
-    const float4* g = (const float4*)(gate + (size_t)i * 8);
-    const float4* u = (const float4*)(up + (size_t)i * 8);
-    float v[8] = {g[0].x, g[0].y, g[0].z, g[0].w, g[1].x, g[1].y, g[1].z, g[1].w};
-    float w[8] = {u[0].x, u[0].y, u[0].z, u[0].w, u[1].x, u[1].y, u[1].z, u[1].w};
-    h8 h;
-    for (int e = 0; e < 8; ++e) h[e] = (f16)(glu_act(v[e], act) * w[e]);
-    *(h8*)(y + (size_t)i * 8) = h;
-}
-
 /// Per (row, head): rms norm, times `w` when flags & 1, then neox rope over
 /// the first `rope` dims at the row's position, angles divided by
 /// `factors` when flags & 2.

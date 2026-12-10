@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use zengpu::compute::kernels as small;
 use zengpu::hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeOp,
     ComputePipelineDesc, DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
@@ -422,10 +423,10 @@ impl Kernels {
             spread: gpu.spread,
             hip,
             mm,
-            to_f16: gpu.pipe(hip, "to_f16", 256)?,
+            to_f16: gpu.zsl(&small::TO_F16, 256)?,
             quantize_q8: gpu.pipe(hip, "quantize_q8", 256)?,
             glu: gpu.pipe(hip, "glu", 256)?,
-            glu_f16: gpu.pipe(hip, "glu_f16", 256)?,
+            glu_f16: gpu.zsl(&small::GLU_F16, 256)?,
             glu_q8: gpu.pipe(hip, "glu_q8", 256)?,
             group_rms_q8: gpu.pipe(hip, "group_rms_q8", 1024)?,
             hc_split_q8: gpu.pipe(hip, "hc_split_q8", 256)?,
@@ -444,7 +445,7 @@ impl Kernels {
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
             f32_gemm: gpu.zsl(&kernels::F32_GEMM, 256)?,
-            split_sum: gpu.zsl(&kernels::SPLIT_SUM, 256)?,
+            split_sum: gpu.zsl(&small::SUM_SLICES, 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
             moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
@@ -799,7 +800,7 @@ impl<'a> Plan<'a> {
                 self.k.split_sum,
                 &[y, part],
                 vec![Scalar::U32(outputs), Scalar::U32(parts - 1)],
-                flat(outputs),
+                flat(outputs.div_ceil(8)),
             );
         }
     }
