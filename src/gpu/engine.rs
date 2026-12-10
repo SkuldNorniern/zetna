@@ -1321,7 +1321,12 @@ impl Engine {
             let len = (ch.ids.len() * self.spec.residual() * 4) as u64;
             let pieces = (0..len)
                 .step_by(X_PIECE as usize)
-                .map(|at| Ok((at, d.submit_read_buffer(0, st.s.x, at, X_PIECE.min(len - at))?)))
+                .map(|at| {
+                    Ok((
+                        at,
+                        d.submit_read_buffer(0, st.s.x, at, X_PIECE.min(len - at))?,
+                    ))
+                })
                 .collect::<Result<_, GpuError>>()?;
             Some(pieces)
         } else {
@@ -1668,7 +1673,9 @@ impl Queued {
 
     /// The readback pieces of the residual rows the pass leaves.
     fn take_x(&mut self) -> Result<Vec<(u64, ReadSubmission)>, GpuModelError> {
-        self.x.take().ok_or(GpuModelError::Gpu(GpuError::DeviceLost))
+        self.x
+            .take()
+            .ok_or(GpuModelError::Gpu(GpuError::DeviceLost))
     }
 }
 

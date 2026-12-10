@@ -17,9 +17,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
+use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 #[cfg(any(feature = "hip", feature = "cuda"))]
 use zengpu::hal::{GpuInstance, WaitPolicy};
-use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 
 #[cfg(test)]
 use crate::gguf::test_models;
