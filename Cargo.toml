@@ -20,7 +20,7 @@ llguidance = "1.9.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "serde"] }
 serde_json = "1.0.154"
 toktrie = "1.9.1"
-zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010", default-features = false, optional = true }
+zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "ce907f8dcb247da8c9c794cdbe260e4514549ed4", default-features = false, optional = true }
 
 [lints.clippy]
 absolute_paths = "deny"
