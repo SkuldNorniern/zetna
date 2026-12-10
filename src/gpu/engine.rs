@@ -1603,7 +1603,8 @@ impl Engine {
             Ok(())
         };
         let mut heads = Vec::new();
-        for ch in &chunks {
+        let mut ahead = None;
+        for (ci, ch) in chunks.iter().enumerate() {
             for si in 0..self.stages.len() {
                 let x = match si {
                     0 => None,
@@ -1614,7 +1615,14 @@ impl Engine {
                     }
                 };
                 finish(&mut pending[si])?;
-                pending[si] = Some(self.submit_stage(si, ch, x.as_deref())?);
+                let ready = if si == 0 { ahead.take() } else { None };
+                pending[si] = Some(match ready {
+                    Some(q) => q,
+                    None => self.submit_stage(si, ch, x.as_deref())?,
+                });
+                if let (0, Some(next)) = (si, chunks.get(ci + 1)) {
+                    ahead = Some(self.submit_stage(0, next, None)?);
+                }
             }
             if ch.shape.head && self.split_head() {
                 finish(&mut pending[self.stages.len() - 1])?;
