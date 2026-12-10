@@ -614,6 +614,11 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// The f16 slot a wide gemm over `w` reads its input from.
+    pub fn f16_slot(&self, w: Weight) -> Option<BufferHandle> {
+        self.wide(w.ty).map(|(_, xh)| xh)
+    }
+
     /// The last op left `x` packed in the `q8_slot` or `f16_slot`.
     pub fn set_packed(&mut self, x: BufferHandle, cols: u32) {
         self.packed = Some((x, cols, self.n, self.ops.len()));

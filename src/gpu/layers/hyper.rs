@@ -130,6 +130,20 @@ impl Stage {
                 );
                 p.set_packed(s.hcn, r);
             }
+            None if let Some(xh) = p.f16_slot(m.down) => {
+                p.launch(
+                    mk.post_rms,
+                    &[input, s.tmp, s.inj, m.norm, s.hcn, xh],
+                    vec![
+                        Scalar::U32(h),
+                        Scalar::U32(st),
+                        Scalar::F32(c.norm_eps),
+                        Scalar::U32(u32::from(post)),
+                    ],
+                    [n * st, 1, 1],
+                );
+                p.set_packed(s.hcn, r);
+            }
             None => {
                 if post {
                     self.hc_post(p, c);

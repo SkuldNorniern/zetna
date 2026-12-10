@@ -56,6 +56,43 @@ pub(in crate::gpu) const HC_POST: ZslShader = zsl!(
     }
 );
 
+/// [`HC_POST`] when `post` is set, then the rms norm of each stream of `x`
+/// into `out` and its f16 copy into `half`.
+pub(in crate::gpu) const POST_RMS: ZslShader = zsl!(
+    push P { n: u32, streams: u32, eps: f32, post: u32 }
+    @workgroup_size(256)
+    kernel post_rms(x: device mut buffer<f32>, b: device buffer<f32>, inj: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, half: device mut buffer<f16>, p: P) {
+        let lx = local_id().x
+        let g = group_id().x
+        let base = g * p.n
+        let row = g / p.streams
+        let wb = (g - row * p.streams) * p.n
+        let gate = 2.0 / (1.0 + exp(0.0 - inj[g]))
+        let s: f32 = 0.0
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                let v = x[base + i]
+                if p.post != 0 {
+                    v = v + gate * b[row * p.n + i]
+                    x[base + i] = v
+                }
+                s = s + v * v
+            }
+        }
+        let total = workgroup_reduce_add(s)
+        let inv = 1.0 / sqrt(total / f32(p.n) + p.eps)
+        for j in 0..(p.n + 255) / 256 {
+            let i = lx + j * 256
+            if i < p.n {
+                let o = x[base + i] * inv * w[wb + i]
+                out[base + i] = o
+                half[base + i] = o
+            }
+        }
+    }
+);
+
 /// Copies each row into every stream.
 pub(in crate::gpu) const HC_SPREAD: ZslShader = zsl!(
     push P { count: u32, n: u32, streams: u32 }
