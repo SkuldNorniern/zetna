@@ -16,7 +16,7 @@ use std::{str, thread};
 
 use crate::chat::{self, ChatFormat, ChatTemplate, RenderOptions};
 use crate::generate::{Constraint, Finish, Model, Outcome, Params, Reply, Session};
-use crate::gpu::Pick;
+use crate::gpu::{Decoded, Pick};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
@@ -159,6 +159,27 @@ struct Live {
 }
 
 impl Live {
+    /// Check `out` row `first` on and `drafts` against the reply, sending
+    /// accepted text to the client and cancelling once it hangs up.
+    fn verify(
+        &mut self,
+        tok: &Tokenizer,
+        out: &Decoded,
+        first: usize,
+        drafts: &[u32],
+    ) -> (usize, Result<u32, Finish>) {
+        let (events, index) = (&self.job.events, self.job.index);
+        let cancel = &self.job.cancel;
+        let mut emit = |text: &str| {
+            let ok = events.send(Event::Text(index, text.to_string())).is_ok();
+            if !ok {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            ok
+        };
+        self.reply.verify(tok, out, first, drafts, &mut emit)
+    }
+
     /// Prefill and decode seconds so far.
     fn times(&self) -> (f64, f64) {
         let now = Instant::now();
@@ -445,16 +466,7 @@ fn worker(
                         l.done(Finish::Cancelled);
                         continue;
                     }
-                    let (events, index) = (l.job.events.clone(), l.job.index);
-                    let cancel = Arc::clone(&l.job.cancel);
-                    let mut emit = |text: &str| {
-                        let ok = events.send(Event::Text(index, text.to_string())).is_ok();
-                        if !ok {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        ok
-                    };
-                    let (kept, next) = l.reply.verify(&tok, &out, at, &drafts, &mut emit);
+                    let (kept, next) = l.verify(&tok, &out, at, &drafts);
                     let go = next.as_ref().ok().copied().filter(|_| arrived.is_empty());
                     picks.push(Pick {
                         seq: l.seq,
@@ -527,22 +539,13 @@ fn worker(
         let mut going = Vec::with_capacity(decoding.len());
         for mut l in decoding {
             let fed = 1 + l.drafts.len();
-            let (events, index) = (l.job.events.clone(), l.job.index);
-            let cancel = Arc::clone(&l.job.cancel);
-            let mut emit = |text: &str| {
-                let ok = events.send(Event::Text(index, text.to_string())).is_ok();
-                if !ok {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                ok
-            };
-            let (kept, next) = l.reply.verify(&tok, &out, first, &l.drafts, &mut emit);
+            let drafts = mem::take(&mut l.drafts);
+            let (kept, next) = l.verify(&tok, &out, first, &drafts);
             session.commit(l.seq, fed, kept);
             first += fed;
             match next {
                 Ok(t) => {
                     l.input = t;
-                    l.drafts.clear();
                     going.push(l);
                 }
                 Err(f) => l.done(f),
