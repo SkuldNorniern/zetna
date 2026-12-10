@@ -744,12 +744,33 @@ impl<'a> Plan<'a> {
             vec![Scalar::U32(top_k), Scalar::U32(m.experts)],
             [n, 1, 1],
         );
-        self.launch(
-            mo.group,
-            &[sc.ids, sc.order, sc.pos, sc.start],
-            vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
-            [1, 1, 1],
-        );
+        if n as usize > MAX_ROWS {
+            self.launch(
+                mo.count,
+                &[sc.ids, sc.count],
+                vec![Scalar::U32(pairs)],
+                flat(pairs),
+            );
+            self.launch(
+                mo.scan,
+                &[sc.count, sc.start],
+                vec![Scalar::U32(m.experts)],
+                [1, 1, 1],
+            );
+            self.launch(
+                mo.place,
+                &[sc.ids, sc.start, sc.count, sc.order, sc.pos],
+                vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
+                flat(pairs),
+            );
+        } else {
+            self.launch(
+                mo.group,
+                &[sc.ids, sc.order, sc.pos, sc.start],
+                vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
+                [1, 1, 1],
+            );
+        }
         let kinds = [m.gate.ty, m.up.ty, m.down.ty];
         let gemm = self.k.moe_gemm.filter(|_| {
             n as usize > MAX_ROWS

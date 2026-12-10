@@ -47,6 +47,9 @@ pub(super) struct MixerKernels {
 pub(in crate::gpu) struct MoeKernels {
     pub route: PipelineHandle,
     pub group: PipelineHandle,
+    pub count: PipelineHandle,
+    pub scan: PipelineHandle,
+    pub place: PipelineHandle,
 }
 
 impl MixerKernels {
@@ -57,6 +60,9 @@ impl MixerKernels {
             _ => Some(MoeKernels {
                 route: gpu.pipe(k.hip, "moe_route", threads)?,
                 group: gpu.pipe(k.hip, "moe_group", threads)?,
+                count: gpu.zsl(&kernels::MOE_COUNT, 256)?,
+                scan: gpu.zsl(&kernels::MOE_SCAN, 1024)?,
+                place: gpu.zsl(&kernels::MOE_PLACE, 256)?,
             }),
         };
         Ok(Self {
@@ -115,6 +121,8 @@ pub(super) struct MoeScratch {
     pub up: BufferHandle,
     /// f16 gathered rows, then the f16 activation, for the expert gemm.
     pub xh: BufferHandle,
+    /// Pairs per expert, then each expert's placed pairs; zero between passes.
+    pub count: BufferHandle,
 }
 
 pub(super) enum FfnWeights {

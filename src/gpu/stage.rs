@@ -353,6 +353,11 @@ impl Stage {
                     gate: sized(pairs * f * 4)?,
                     up: sized(pairs * f * 4)?,
                     xh: sized(pairs * h.max(f) * 2)?,
+                    count: {
+                        let b = sized(2 * experts * 4)?;
+                        gpu.device.write_buffer(b, 0, &vec![0u8; 2 * experts * 4])?;
+                        b
+                    },
                 })
             }
             None => None,
