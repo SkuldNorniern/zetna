@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use zengpu_hal::GpuDevice;
+use zengpu::hal::GpuDevice;
 use zetna::gpu::{Backend, OpenError, open_devices_picked};
 
 use super::CliError;

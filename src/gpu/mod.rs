@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(any(feature = "hip", feature = "cuda"))]
-use zengpu_hal::GpuInstance;
-use zengpu_hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
+use zengpu::hal::GpuInstance;
+use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 
 #[cfg(test)]
 use crate::gguf::test_models;
@@ -202,7 +202,7 @@ pub fn open_devices_picked(
     #[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(unused_mut))]
     let mut gpus: Vec<(Backend, Option<Box<dyn GpuAdapter>>)> = Vec::new();
     #[cfg(feature = "hip")]
-    let hip = zengpu_hip::HipInstance::new().ok();
+    let hip = zengpu::hip::HipInstance::new().ok();
     #[cfg(feature = "hip")]
     if let Some(inst) = &hip {
         gpus.extend(
@@ -212,7 +212,7 @@ pub fn open_devices_picked(
         );
     }
     #[cfg(feature = "cuda")]
-    let cuda = zengpu_cuda::CudaInstance::new();
+    let cuda = zengpu::cuda::CudaInstance::new();
     #[cfg(feature = "cuda")]
     gpus.extend(
         cuda.enumerate_adapters()

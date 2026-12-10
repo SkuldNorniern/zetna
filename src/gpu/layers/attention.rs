@@ -1,4 +1,4 @@
-use zengpu_hal::{BufferHandle, Scalar};
+use zengpu::hal::{BufferHandle, Scalar};
 
 use super::super::GpuModelError;
 use super::super::engine::KvFormat;
@@ -447,7 +447,7 @@ pub(in crate::gpu) fn attention(
 
 #[cfg(test)]
 mod tests {
-    use zengpu_hal::Scalar;
+    use zengpu::hal::Scalar;
 
     use super::super::super::plan::{Gpu, Kernels, Plan, flat};
     use super::super::super::test_setup;

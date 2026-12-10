@@ -4,7 +4,7 @@ pub(super) mod attention;
 pub(super) mod deltanet;
 pub(super) mod hyper;
 
-use zengpu_hal::{BufferHandle, GpuError, PipelineHandle, Scalar};
+use zengpu::hal::{BufferHandle, GpuError, PipelineHandle, Scalar};
 
 use super::GpuModelError;
 use super::engine::KvFormat;

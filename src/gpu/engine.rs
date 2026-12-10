@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, ptr};
 
-use zengpu_hal::{GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission};
+use zengpu::hal::{GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission};
 
 use super::GpuModelError;
 use super::layers::Layer;

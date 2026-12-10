@@ -1,4 +1,4 @@
-use zengpu_hal::{BufferHandle, Scalar};
+use zengpu::hal::{BufferHandle, Scalar};
 
 use super::super::GpuModelError;
 use super::super::engine::MAX_DRAFT;

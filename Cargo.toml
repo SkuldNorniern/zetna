@@ -10,21 +10,17 @@ authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
 
 [features]
 default = ["hip", "vulkan"]
-gpu = ["dep:zengpu-shader"]
-hip = ["gpu", "dep:zengpu-hip", "zengpu-shader/hip"]
-cuda = ["gpu", "dep:zengpu-cuda", "zengpu-shader/cuda"]
-vulkan = ["dep:zengpu-vulkan"]
+gpu = ["dep:zengpu"]
+hip = ["gpu", "zengpu/hip"]
+cuda = ["gpu", "zengpu/cuda"]
+vulkan = ["dep:zengpu", "zengpu/vulkan"]
 
 [dependencies]
 llguidance = "1.9.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "preserve_order", "serde"] }
 serde_json = "1.0.154"
 toktrie = "1.9.1"
-zengpu-hal = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010" }
-zengpu-cuda = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010", optional = true }
-zengpu-hip = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010", optional = true }
-zengpu-vulkan = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010", optional = true }
-zengpu-shader = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010", default-features = false, optional = true }
+zengpu = { git = "https://github.com/SkuldNorniern/ZenGPU", rev = "d76fd5806cd456f2d320b8b1d474271860cab010", default-features = false, optional = true }
 
 [lints.clippy]
 absolute_paths = "deny"

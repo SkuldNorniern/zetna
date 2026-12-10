@@ -566,6 +566,19 @@ version = "0.1.0"
 source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=d76fd5806cd456f2d320b8b1d474271860cab010#d76fd5806cd456f2d320b8b1d474271860cab010"
 
 [[package]]
+name = "zengpu"
+version = "0.2.0"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=d76fd5806cd456f2d320b8b1d474271860cab010#d76fd5806cd456f2d320b8b1d474271860cab010"
+dependencies = [
+ "log",
+ "zengpu-cuda",
+ "zengpu-hal",
+ "zengpu-hip",
+ "zengpu-shader",
+ "zengpu-vulkan",
+]
+
+[[package]]
 name = "zengpu-cuda"
 version = "0.2.0"
 source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=d76fd5806cd456f2d320b8b1d474271860cab010#d76fd5806cd456f2d320b8b1d474271860cab010"
@@ -660,11 +673,7 @@ dependencies = [
  "minijinja",
  "serde_json",
  "toktrie",
- "zengpu-cuda",
- "zengpu-hal",
- "zengpu-hip",
- "zengpu-shader",
- "zengpu-vulkan",
+ "zengpu",
 ]
 
 [[package]]

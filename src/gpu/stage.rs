@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
-use zengpu_hal::{BufferHandle, GpuDevice, GpuError, Scalar};
+use zengpu::hal::{BufferHandle, GpuDevice, GpuError, Scalar};
 
 use super::GpuModelError;
 use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};

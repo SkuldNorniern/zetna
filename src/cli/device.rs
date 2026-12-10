@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 #[cfg(any(feature = "hip", feature = "cuda"))]
-use zengpu_hal::GpuInstance;
+use zengpu::hal::GpuInstance;
 
 use super::human;
 
@@ -247,8 +247,8 @@ fn to_json(l: &Listing) -> Value {
 
 #[cfg(feature = "hip")]
 fn hip(l: &mut Listing) {
-    use zengpu_hip::HipInstance;
-    use zengpu_hip::version::{COMPILE_ROCM_MAJOR, COMPILE_ROCM_MINOR};
+    use zengpu::hip::HipInstance;
+    use zengpu::hip::version::{COMPILE_ROCM_MAJOR, COMPILE_ROCM_MINOR};
 
     let built = format!("built against {COMPILE_ROCM_MAJOR}.{COMPILE_ROCM_MINOR}");
     let instance = HipInstance::new();
@@ -319,7 +319,7 @@ fn hip(l: &mut Listing) {
 
 #[cfg(feature = "cuda")]
 fn cuda(l: &mut Listing) {
-    use zengpu_cuda::CudaInstance;
+    use zengpu::cuda::CudaInstance;
 
     let adapters = CudaInstance::new().enumerate_adapters();
     let (state, detail) = if adapters.is_empty() {
@@ -366,8 +366,8 @@ fn cuda(l: &mut Listing) {
 fn vulkan(l: &mut Listing) -> Vec<VulkanGpu> {
     use std::env;
 
-    use zengpu_hal::{DeviceType, GpuAdapter};
-    use zengpu_vulkan::VulkanInstance;
+    use zengpu::hal::{DeviceType, GpuAdapter};
+    use zengpu::vulkan::VulkanInstance;
 
     const QUIET: &str = "MESA_VK_IGNORE_CONFORMANCE_WARNING";
     if env::var_os(QUIET).is_none() {

@@ -61,7 +61,7 @@ pub enum CliError {
     #[cfg(feature = "gpu")]
     Tokenizer(TokenizerError),
     #[cfg(feature = "gpu")]
-    Gpu(zengpu_hal::GpuError),
+    Gpu(zengpu::hal::GpuError),
     #[cfg(feature = "gpu")]
     NoDevice,
     #[cfg(feature = "gpu")]

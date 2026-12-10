@@ -3,12 +3,12 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zengpu_hal::{
+use zengpu::hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeOp,
     ComputePipelineDesc, DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
     ShaderDesc, ShaderHandle, Submission,
 };
-use zengpu_shader::ZslShader;
+use zengpu::shader::ZslShader;
 
 use super::engine::KvFormat;
 use super::layers::{Moe, MoeKernels, MoeScratch};
