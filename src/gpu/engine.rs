@@ -10,6 +10,7 @@ use zengpu_hal::{GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission};
 use super::GpuModelError;
 use super::layers::Layer;
 use super::layers::attention::QSA_DIM;
+use super::lookup::{self, remember};
 use super::ngram::HostNgram;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
 use super::stage::{Loc, Shape, Stage, ring_tokens};
@@ -846,7 +847,10 @@ impl Engine {
                     ng.gather(&mut self.seqs[seq].tokens, start + at, &ids, &mut out)?;
                     Some(out)
                 }
-                None => None,
+                None => {
+                    remember(&mut self.seqs[seq].tokens, start + at, &ids);
+                    None
+                }
             };
             chunks.push(Chunk {
                 ple,
@@ -1081,10 +1085,13 @@ impl Engine {
         let len = runs.iter().map(|&(s, _, m)| self.seqs[s].pos + m).max();
         let mut ids: Vec<u32> = rows.iter().map(|&(_, t)| t).collect();
         let mut ple = self.ngram.as_ref().map(|_| Vec::new());
-        if let (Some(ng), Some(out)) = (&mut self.ngram, &mut ple) {
-            for &(s, first, m) in &runs {
-                let seq = &mut self.seqs[s];
-                ng.gather(&mut seq.tokens, seq.pos, &ids[first..first + m], out)?;
+        for &(s, first, m) in &runs {
+            let seq = &mut self.seqs[s];
+            match (&mut self.ngram, &mut ple) {
+                (Some(ng), Some(out)) => {
+                    ng.gather(&mut seq.tokens, seq.pos, &ids[first..first + m], out)?
+                }
+                _ => remember(&mut seq.tokens, seq.pos, &ids[first..first + m]),
             }
         }
         let mut seqs: Vec<usize> = runs.iter().map(|r| r.0).collect();
@@ -1106,8 +1113,11 @@ impl Engine {
                 meta.extend([p as u32, f.seq as u32]);
             }
             ids.extend_from_slice(&f.tokens[..end]);
-            if let (Some(ng), Some(out)) = (&mut self.ngram, &mut ple) {
-                ng.gather(&mut self.seqs[f.seq].tokens, start, &f.tokens[..end], out)?;
+            match (&mut self.ngram, &mut ple) {
+                (Some(ng), Some(out)) => {
+                    ng.gather(&mut self.seqs[f.seq].tokens, start, &f.tokens[..end], out)?
+                }
+                _ => remember(&mut self.seqs[f.seq].tokens, start, &f.tokens[..end]),
             }
             embeds = match &self.embed {
                 Some(e) => Some(e.rows(&f.tokens[..end])?),
@@ -1410,6 +1420,27 @@ impl Engine {
             }
         }
         let drafting: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        let most = depth.min(MAX_DRAFT);
+        for (i, &(seq, tok)) in rows.iter().enumerate() {
+            let Some(&mtp) = out[i].first() else { continue };
+            let pos = self.seqs[seq].pos;
+            let mut hist = self.seqs[seq].tokens[..pos.min(self.seqs[seq].tokens.len())].to_vec();
+            hist.push(tok);
+            let (mut found, n) = lookup::prompt_lookup(&hist, lookup::LEAST, lookup::MOST, most);
+            if found.is_empty() || (found[0] != mtp && n < lookup::TRUST) {
+                continue;
+            }
+            if found.len() > 1 && self.take_lane(seq, &drafting).is_none() {
+                found.truncate(1);
+            }
+            if found.len() > 1
+                && (pos + found.len() >= self.ctx || self.grow(seq, pos + found.len() + 1).is_err())
+            {
+                found.truncate(1);
+            }
+            out[i] = found;
+            at[i] = None;
+        }
         for step in 1..depth.min(MAX_DRAFT) {
             let (mut tokens, mut meta, mut prep) = (Vec::new(), Vec::new(), Vec::new());
             let mut slot = vec![None; rows.len()];

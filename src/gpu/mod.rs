@@ -1,6 +1,7 @@
 mod engine;
 mod kernels;
 mod layers;
+mod lookup;
 mod ngram;
 mod plan;
 mod stage;
@@ -506,8 +507,7 @@ mod tests {
         let g = GgufFile::open(&path).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
         let text = fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("recorded/prompts/rust-module.txt"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recorded/prompts/rust-module.txt"),
         )
         .unwrap();
         let ids = tok.encode(
