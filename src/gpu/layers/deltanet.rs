@@ -138,21 +138,20 @@ impl Stage {
             ],
             [channels.div_ceil(256), groups, p.n.div_ceil(16)],
         );
-        for (offset, scale) in [(0, 1.0 / (c.k_dim as f32).sqrt()), (kd, 1.0)] {
-            p.launch(
-                mk.l2,
-                &[s.conv],
-                vec![
-                    Scalar::U32(c.k_dim as u32),
-                    Scalar::U32(c.k_heads as u32),
-                    Scalar::U32(channels),
-                    Scalar::U32(offset),
-                    Scalar::F32(scale),
-                    Scalar::F32(eps),
-                ],
-                [n * c.k_heads as u32, 1, 1],
-            );
-        }
+        let kh = c.k_heads as u32;
+        p.launch(
+            mk.l2,
+            &[s.conv],
+            vec![
+                Scalar::U32(c.k_dim as u32),
+                Scalar::U32(2 * kh),
+                Scalar::U32(channels),
+                Scalar::U32(kh),
+                Scalar::F32(1.0 / (c.k_dim as f32).sqrt()),
+                Scalar::F32(eps),
+            ],
+            [n * 2 * kh, 1, 1],
+        );
         p.launch(
             mk.gates,
             &[s.alpha, s.beta, d.dt, d.a],

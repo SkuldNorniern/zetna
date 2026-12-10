@@ -68,14 +68,16 @@ pub(in crate::gpu) const CONV_SILU: ZslShader = zsl!(
     }
 );
 
+/// L2-normalizes each of the `heads` leading heads of every row, scaling the
+/// first `scaled` of them by `scale`.
 pub(in crate::gpu) const L2_HEADS: ZslShader = zsl!(
-    push P { dim: u32, heads: u32, stride: u32, offset: u32, scale: f32, eps: f32 }
+    push P { dim: u32, heads: u32, stride: u32, scaled: u32, scale: f32, eps: f32 }
     @workgroup_size(64)
     kernel l2_heads(x: device mut buffer<f32>, p: P) {
         let lx = local_id().x
         let row = group_id().x / p.heads
         let head = group_id().x - row * p.heads
-        let base = row * p.stride + p.offset + head * p.dim
+        let base = row * p.stride + head * p.dim
         let s: f32 = 0.0
         for j in 0..(p.dim + 63) / 64 {
             let i = lx + j * 64
@@ -85,7 +87,11 @@ pub(in crate::gpu) const L2_HEADS: ZslShader = zsl!(
             }
         }
         let total = workgroup_reduce_add(s)
-        let inv = p.scale / sqrt(total + p.eps)
+        let k: f32 = 1.0
+        if head < p.scaled {
+            k = p.scale
+        }
+        let inv = k / sqrt(total + p.eps)
         for j in 0..(p.dim + 63) / 64 {
             let i = lx + j * 64
             if i < p.dim {
