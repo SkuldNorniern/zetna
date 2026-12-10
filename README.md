@@ -54,11 +54,11 @@ Qwen4-35B-A3B on 2x RX 9060 XT (16 GB, gfx1200), ROCm 7.2.4, one stream, greedy,
 
 | | zetna | llama.cpp | vLLM |
 |---|---:|---:|---:|
-| decode | 62.1 | 37.1 | 10.5 |
-| decode with drafts | 63.1 | - | 21.5 |
-| prefill 512 | 2558 | 1592 | 2761 |
-| prefill 3000 | 3662 | 2427 | 3113 |
-| decode, 8 streams | 234 | - | 170 |
+| decode | 63.7 | 37.1 | 10.5 |
+| decode with drafts | 63.3 | - | 21.5 |
+| prefill 512 | 2682 | 1592 | 2761 |
+| prefill 3000 | 3651 | 2427 | 3113 |
+| decode, 8 streams | 317 | - | 170 |
 
 - zetna and llama.cpp use the same Q4_K_M file. vLLM can not load it (no `qwen4exp` gguf support) so it runs a W4A16 checkpoint with tensor parallel 2.
 - drafts: zetna is MTP plus prompt lookup, vLLM best was ngram (MTP gave 12.0).
