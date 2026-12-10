@@ -144,7 +144,10 @@ impl Stage {
         }
         p.matmul(m.down, s.hcn, s.hlo, wide, r);
         let scale = 1.0 / st as f32;
-        match p.q8_slot(m.up, m.rank).filter(|_| m.rank % 32 == 0) {
+        match p
+            .q8_slot(m.up, m.rank)
+            .filter(|_| m.rank.is_multiple_of(32))
+        {
             Some(xq) => {
                 p.launch(
                     p.k.hc_split_q8,

@@ -225,7 +225,9 @@ impl Gpu {
     pub fn read_f32(&self, b: BufferHandle, count: usize) -> Result<Vec<f32>, GpuError> {
         let bytes = self.device.read_buffer(b, 0, (count * 4) as u64)?;
         Ok(bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect())
     }
@@ -593,7 +595,7 @@ impl<'a> Plan<'a> {
         self.half.filter(|_| {
             self.k.mm(w.ty).gemv_q8.is_some()
                 && self.n <= Q8_ROWS[4]
-                && cols % 32 == 0
+                && cols.is_multiple_of(32)
                 && self.wide(w.ty).is_none()
         })
     }
@@ -734,7 +736,7 @@ impl<'a> Plan<'a> {
         let (n, pairs) = (self.n, self.n * top_k);
         let act = Scalar::U32(u32::from(func == Act::GeluTanh));
         let (rows_in, rows_ffn) = (hidden, ffn);
-        if n as usize > MAX_ROWS && hidden % 16 == 0 {
+        if n as usize > MAX_ROWS && hidden.is_multiple_of(16) {
             self.launch(
                 self.k.router_gemm,
                 &[x, m.router, sc.gate],
@@ -785,8 +787,8 @@ impl<'a> Plan<'a> {
         let kinds = [m.gate.ty, m.up.ty, m.down.ty];
         let gemm = self.k.moe_gemm.filter(|_| {
             n as usize > MAX_ROWS
-                && hidden % 64 == 0
-                && ffn % 64 == 0
+                && hidden.is_multiple_of(64)
+                && ffn.is_multiple_of(64)
                 && kinds
                     .iter()
                     .all(|t| matches!(t, GgmlType::Q4K | GgmlType::Q6K))
@@ -937,7 +939,7 @@ impl<'a> Plan<'a> {
             self.gemm(gemm, &[(w, y, rows)], xh, cols);
         } else {
             let half = self.half.filter(|_| {
-                self.k.mm(w.ty).gemv_q8.is_some() && self.n <= Q8_ROWS[4] && cols % 32 == 0
+                self.k.mm(w.ty).gemv_q8.is_some() && self.n <= Q8_ROWS[4] && cols.is_multiple_of(32)
             });
             match half {
                 Some(xq) => {

@@ -116,7 +116,13 @@ fn q4_k(b: &[u8], y: &mut [f32]) {
     let (d, dmin) = (f16_at(b, 0), f16_at(b, 2));
     let scales = &b[4..16];
     let qs = &b[16..144];
-    for (chunk, (q, y)) in qs.chunks_exact(32).zip(y.chunks_exact_mut(64)).enumerate() {
+    for (chunk, (q, y)) in qs
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(y.as_chunks_mut::<64>().0.iter_mut())
+        .enumerate()
+    {
         let (sc1, m1) = scale_min_k4(2 * chunk, scales);
         let (sc2, m2) = scale_min_k4(2 * chunk + 1, scales);
         for l in 0..32 {
@@ -132,7 +138,13 @@ fn q5_k(b: &[u8], y: &mut [f32]) {
     let scales = &b[4..16];
     let qh = &b[16..48];
     let qs = &b[48..176];
-    for (chunk, (q, y)) in qs.chunks_exact(32).zip(y.chunks_exact_mut(64)).enumerate() {
+    for (chunk, (q, y)) in qs
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(y.as_chunks_mut::<64>().0.iter_mut())
+        .enumerate()
+    {
         let (sc1, m1) = scale_min_k4(2 * chunk, scales);
         let (sc2, m2) = scale_min_k4(2 * chunk + 1, scales);
         let (u1, u2) = (1u8 << (2 * chunk), 2u8 << (2 * chunk));
@@ -209,7 +221,9 @@ mod tests {
         let blocks = fs::read(dir.join(format!("{name}.blocks"))).unwrap();
         let expected = fs::read(dir.join(format!("{name}.f32")))
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         (blocks, expected)

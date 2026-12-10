@@ -25,6 +25,10 @@ use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 use crate::gguf::test_models;
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
+#[cfg(feature = "cuda")]
+use zengpu::cuda::CudaInstance;
+#[cfg(feature = "hip")]
+use zengpu::hip::HipInstance;
 
 pub use engine::{CHUNK, Decoded, Engine, Fill, HeadGpu, KvFormat, PAGE, Pick};
 pub use plan::{MAX_BATCH, MAX_ROWS};
@@ -202,7 +206,7 @@ pub fn open_devices_picked(
     #[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(unused_mut))]
     let mut gpus: Vec<(Backend, Option<Box<dyn GpuAdapter>>)> = Vec::new();
     #[cfg(feature = "hip")]
-    let hip = zengpu::hip::HipInstance::new().ok();
+    let hip = HipInstance::new().ok();
     #[cfg(feature = "hip")]
     if let Some(inst) = &hip {
         gpus.extend(
@@ -212,7 +216,7 @@ pub fn open_devices_picked(
         );
     }
     #[cfg(feature = "cuda")]
-    let cuda = zengpu::cuda::CudaInstance::new();
+    let cuda = CudaInstance::new();
     #[cfg(feature = "cuda")]
     gpus.extend(
         cuda.enumerate_adapters()

@@ -367,9 +367,9 @@ pub(in crate::gpu) fn attention(
         (true, Some((_, pos))) => (p.n, a.len.max(pos + prefill_rows)),
         _ => (a.decode, a.len),
     };
-    if rows > 0 {
+    if let Some(per) = (k.spread * MAX_ROWS as u32).checked_div(rows) {
         let span = if a.window > 0 { len.min(a.window) } else { len };
-        let most = (k.spread * MAX_ROWS as u32 / rows).clamp(1, k.spread);
+        let most = per.clamp(1, k.spread);
         let split = span.div_ceil(most).next_multiple_of(32).max(32);
         let splits = span.div_ceil(split);
         let (pipe, g) = k.decode(a.d, a.group, a.format);
@@ -441,6 +441,34 @@ pub(in crate::gpu) fn attention(
             &[q, keys, values, out, part, table, keep],
             scalars,
             [a.heads, n, 1],
+        );
+    }
+}
+
+/// `y[row]` = bf16 `w` (`rows` by `cols`) times `x[row]` for each of the plan's rows.
+fn bf16_proj(
+    p: &mut Plan<'_>,
+    mk: &MixerKernels,
+    w: BufferHandle,
+    x: BufferHandle,
+    y: BufferHandle,
+    rows: u32,
+    cols: u32,
+) {
+    let n = p.n;
+    if n as usize > MAX_ROWS && cols.is_multiple_of(16) {
+        p.launch(
+            mk.gemm_bf16,
+            &[x, w, y],
+            vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
+            [rows.div_ceil(64), n.div_ceil(64), 1],
+        );
+    } else {
+        p.launch(
+            mk.gemv_bf16,
+            &[w, x, y],
+            vec![Scalar::U32(rows), Scalar::U32(cols)],
+            [rows.div_ceil(8), n, 1],
         );
     }
 }
@@ -565,33 +593,5 @@ mod tests {
             }
         }
         assert!(worst < 0.02, "kv8 attention off by {worst}");
-    }
-}
-
-/// `y[row]` = bf16 `w` (`rows` by `cols`) times `x[row]` for each of the plan's rows.
-fn bf16_proj(
-    p: &mut Plan<'_>,
-    mk: &MixerKernels,
-    w: BufferHandle,
-    x: BufferHandle,
-    y: BufferHandle,
-    rows: u32,
-    cols: u32,
-) {
-    let n = p.n;
-    if n as usize > MAX_ROWS && cols % 16 == 0 {
-        p.launch(
-            mk.gemm_bf16,
-            &[x, w, y],
-            vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
-            [rows.div_ceil(64), n.div_ceil(64), 1],
-        );
-    } else {
-        p.launch(
-            mk.gemv_bf16,
-            &[w, x, y],
-            vec![Scalar::U32(rows), Scalar::U32(cols)],
-            [rows.div_ceil(8), n, 1],
-        );
     }
 }

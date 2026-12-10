@@ -12,6 +12,8 @@ use std::path::Path;
 use std::{error, fmt};
 
 #[cfg(feature = "gpu")]
+use zengpu::hal::GpuError;
+#[cfg(feature = "gpu")]
 use zetna::chat::ChatError;
 #[cfg(feature = "gpu")]
 use zetna::generate::DRAFT_DEPTH;
@@ -61,7 +63,7 @@ pub enum CliError {
     #[cfg(feature = "gpu")]
     Tokenizer(TokenizerError),
     #[cfg(feature = "gpu")]
-    Gpu(zengpu::hal::GpuError),
+    Gpu(GpuError),
     #[cfg(feature = "gpu")]
     NoDevice,
     #[cfg(feature = "gpu")]
