@@ -90,10 +90,12 @@ pub(in crate::gpu) const GROUP_RMS: ZslShader = zsl!(
     }
 );
 
+/// Gated rms norm of each `dim` head of `x` in place, also into `half` as
+/// f16 when `pack` is set.
 pub(in crate::gpu) const GATED_RMS: ZslShader = zsl!(
-    push P { dim: u32, eps: f32, sigmoid: u32 }
+    push P { dim: u32, eps: f32, sigmoid: u32, pack: u32 }
     @workgroup_size(128)
-    kernel gated_rms(x: device mut buffer<f32>, z: device buffer<f32>, w: device buffer<f32>, p: P) {
+    kernel gated_rms(x: device mut buffer<f32>, z: device buffer<f32>, w: device buffer<f32>, half: device mut buffer<f16>, p: P) {
         let lx = local_id().x
         let base = group_id().x * p.dim
         let s: f32 = 0.0
@@ -114,7 +116,11 @@ pub(in crate::gpu) const GATED_RMS: ZslShader = zsl!(
                 if p.sigmoid > 0 {
                     gate = 1.0 / (1.0 + exp(0.0 - g))
                 }
-                x[base + i] = x[base + i] * inv * w[i] * gate
+                let o = x[base + i] * inv * w[i] * gate
+                x[base + i] = o
+                if p.pack != 0 {
+                    half[base + i] = o
+                }
             }
         }
     }

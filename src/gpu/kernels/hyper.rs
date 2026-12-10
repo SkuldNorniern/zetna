@@ -1,11 +1,12 @@
 use zengpu::shader::{ZslShader, zsl};
 
 /// Splits each row of `rank + k` scaled values into silu'd low-rank inputs
-/// and `k` raw injection logits.
+/// and `k` raw injection logits, the inputs also into `half` as f16 when
+/// `pack` is set.
 pub(in crate::gpu) const HC_SPLIT: ZslShader = zsl!(
-    push P { count: u32, rank: u32, k: u32, scale: f32 }
+    push P { count: u32, rank: u32, k: u32, scale: f32, pack: u32 }
     @workgroup_size(256)
-    kernel hc_split(x: device buffer<f32>, lo: device mut buffer<f32>, inj: device mut buffer<f32>, p: P, id: global_id) {
+    kernel hc_split(x: device buffer<f32>, lo: device mut buffer<f32>, inj: device mut buffer<f32>, half: device mut buffer<f16>, p: P, id: global_id) {
         let i = id.x
         if i < p.count {
             let w = p.rank + p.k
@@ -13,7 +14,11 @@ pub(in crate::gpu) const HC_SPLIT: ZslShader = zsl!(
             let j = i - row * w
             let v = x[i] * p.scale
             if j < p.rank {
-                lo[row * p.rank + j] = v / (1.0 + exp(0.0 - v))
+                let o = v / (1.0 + exp(0.0 - v))
+                lo[row * p.rank + j] = o
+                if p.pack != 0 {
+                    half[row * p.rank + j] = o
+                }
             } else {
                 inj[row * p.k + j - p.rank] = v
             }

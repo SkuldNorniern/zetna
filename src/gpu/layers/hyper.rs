@@ -176,17 +176,24 @@ impl Stage {
                 );
                 p.set_packed(s.hlo2, m.rank);
             }
-            None => p.launch(
-                mk.hc_split,
-                &[s.hlo, s.hlo2, s.inj],
-                vec![
-                    Scalar::U32(n * wide),
-                    Scalar::U32(m.rank),
-                    Scalar::U32(m.inject),
-                    Scalar::F32(scale),
-                ],
-                flat(n * wide),
-            ),
+            None => {
+                let half = p.f16_slot(m.up);
+                p.launch(
+                    mk.hc_split,
+                    &[s.hlo, s.hlo2, s.inj, half.unwrap_or(s.hlo2)],
+                    vec![
+                        Scalar::U32(n * wide),
+                        Scalar::U32(m.rank),
+                        Scalar::U32(m.inject),
+                        Scalar::F32(scale),
+                        Scalar::U32(u32::from(half.is_some())),
+                    ],
+                    flat(n * wide),
+                );
+                if half.is_some() {
+                    p.set_packed(s.hlo2, m.rank);
+                }
+            }
         }
         p.matmul(m.up, s.hlo2, s.hgate, r, m.rank);
         p.launch(

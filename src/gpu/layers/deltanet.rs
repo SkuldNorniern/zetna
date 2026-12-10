@@ -179,16 +179,21 @@ impl Stage {
             ],
             [vh, groups, 1],
         );
+        let half = p.f16_slot(d.out);
         p.launch(
             mk.gated_rms,
-            &[s.o, s.z, d.norm],
+            &[s.o, s.z, d.norm, half.unwrap_or(s.o)],
             vec![
                 Scalar::U32(c.v_dim as u32),
                 Scalar::F32(eps),
                 Scalar::U32(u32::from(c.out_gate == Gate::Sigmoid)),
+                Scalar::U32(u32::from(half.is_some())),
             ],
             [n * vh, 1, 1],
         );
+        if half.is_some() {
+            p.set_packed(s.o, vd);
+        }
         p.matmul(d.out, s.o, s.tmp, hidden, vd);
     }
 }
