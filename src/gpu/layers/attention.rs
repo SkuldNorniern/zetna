@@ -4,6 +4,7 @@ use super::super::GpuModelError;
 use super::super::engine::KvFormat;
 use super::super::plan::{Gpu, MAX_ROWS, Plan, Weight, flat};
 use super::super::stage::{Shape, Stage};
+use super::MixerKernels;
 use crate::arch::Attention;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
@@ -265,12 +266,7 @@ impl Stage {
         let cache = self.qkeys[a.kv]?;
         let (s, n, mk) = (&self.s, p.n, &self.mk);
         let dim = QSA_DIM as u32;
-        p.launch(
-            mk.gemv_bf16,
-            &[x.k_proj, s.normed, qs.k],
-            vec![Scalar::U32(dim), Scalar::U32(hidden)],
-            [dim / 8, n, 1],
-        );
+        bf16_proj(p, mk, x.k_proj, s.normed, qs.k, dim, hidden);
         p.launch(
             mk.qsa_store,
             &[qs.k, cache, meta, table],
@@ -285,12 +281,7 @@ impl Stage {
             return None;
         }
         let qd = x.heads * dim;
-        p.launch(
-            mk.gemv_bf16,
-            &[x.q_proj, s.normed, qs.q],
-            vec![Scalar::U32(qd), Scalar::U32(hidden)],
-            [qd / 8, n, 1],
-        );
+        bf16_proj(p, mk, x.q_proj, s.normed, qs.q, qd, hidden);
         let c = &a.spec;
         let rope = [dim, x.heads, QSA_ROPE as u32];
         p.norm_rope(qs.q, Some(x.q_norm), None, meta, rope, c.rope_base, eps);
@@ -574,5 +565,33 @@ mod tests {
             }
         }
         assert!(worst < 0.02, "kv8 attention off by {worst}");
+    }
+}
+
+/// `y[row]` = bf16 `w` (`rows` by `cols`) times `x[row]` for each of the plan's rows.
+fn bf16_proj(
+    p: &mut Plan<'_>,
+    mk: &MixerKernels,
+    w: BufferHandle,
+    x: BufferHandle,
+    y: BufferHandle,
+    rows: u32,
+    cols: u32,
+) {
+    let n = p.n;
+    if n as usize > MAX_ROWS && cols % 16 == 0 {
+        p.launch(
+            mk.gemm_bf16,
+            &[x, w, y],
+            vec![Scalar::U32(n), Scalar::U32(rows), Scalar::U32(cols)],
+            [rows.div_ceil(64), n.div_ceil(64), 1],
+        );
+    } else {
+        p.launch(
+            mk.gemv_bf16,
+            &[w, x, y],
+            vec![Scalar::U32(rows), Scalar::U32(cols)],
+            [rows.div_ceil(8), n, 1],
+        );
     }
 }
