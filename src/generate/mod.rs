@@ -581,6 +581,24 @@ impl Session {
         r
     }
 
+    /// Feed the queued prompt tokens of `seq` and then `last`, returning the
+    /// pick after `last` from the same pass.
+    pub fn prompt(
+        &mut self,
+        seq: usize,
+        last: u32,
+        logits: bool,
+    ) -> Result<Decoded, GpuModelError> {
+        let mut part = mem::take(&mut self.todo[seq]);
+        part.push(last);
+        let r = self.model.prompt(seq, &part, logits);
+        match r {
+            Ok(_) => self.caches[seq].extend_from_slice(&part),
+            Err(_) => self.forget(seq),
+        }
+        r
+    }
+
     /// Feed one token per `(seq, token)` row and return the model's picks;
     /// `fill` names a sequence whose queued prompt tokens fill the pass up
     /// to its row budget.
@@ -732,24 +750,34 @@ impl Session {
         mut emit: impl FnMut(&str) -> bool,
     ) -> Result<Outcome, GpuModelError> {
         let (cached, _) = self.admit(tok, seq, prompt)?;
-        self.prefill(seq, usize::MAX)?;
         let mut reply = Reply::new(tok, p.clone(), constraint);
-        let mut input = prompt[prompt.len() - 1];
+        let mut first = Some(self.prompt(seq, prompt[prompt.len() - 1], reply.wants_logits())?);
+        let mut input = 0;
         let mut drafts = Vec::new();
         let finish = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Finish::Cancelled;
             }
-            let mut rows = vec![(seq, input)];
-            rows.extend(drafts.iter().map(|&d| (seq, d)));
-            let out = self.step(&rows, None, reply.wants_logits())?;
+            let (out, fed) = match first.take() {
+                Some(out) => (out, 0),
+                None => {
+                    let mut rows = vec![(seq, input)];
+                    rows.extend(drafts.iter().map(|&d| (seq, d)));
+                    (self.step(&rows, None, reply.wants_logits())?, rows.len())
+                }
+            };
             let (kept, next) = reply.verify(tok, &out, 0, &drafts, &mut emit);
-            self.commit(seq, rows.len(), kept);
+            if fed > 0 {
+                self.commit(seq, fed, kept);
+            }
             match next {
                 Ok(t) => input = t,
                 Err(f) => break f,
             }
-            drafts = self.draft(&[(seq, input)], DRAFT_DEPTH)?.remove(0);
+            drafts = match fed {
+                0 => Vec::new(),
+                _ => self.draft(&[(seq, input)], DRAFT_DEPTH)?.remove(0),
+            };
         };
         reply.flush(finish, &mut emit);
         Ok(Outcome {
