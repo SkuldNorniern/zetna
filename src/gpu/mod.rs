@@ -41,6 +41,7 @@ pub enum GpuModelError {
     Tensor { name: String, ty: GgmlType },
     ContextFull(usize),
     KvFull,
+    EmptyPrompt,
 }
 
 impl fmt::Display for GpuModelError {
@@ -54,6 +55,7 @@ impl fmt::Display for GpuModelError {
             }
             GpuModelError::ContextFull(n) => write!(f, "context of {n} tokens is full"),
             GpuModelError::KvFull => write!(f, "kv cache pool is full"),
+            GpuModelError::EmptyPrompt => write!(f, "prompt has no tokens"),
         }
     }
 }

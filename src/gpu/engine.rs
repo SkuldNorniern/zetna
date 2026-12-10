@@ -825,6 +825,25 @@ impl Engine {
 
     /// Feed `tokens` to `seq` without computing logits.
     pub fn prefill(&mut self, seq: usize, tokens: &[u32]) -> Result<(), GpuModelError> {
+        self.feed(seq, tokens, false)
+    }
+
+    /// Feed a non-empty `tokens` to `seq` and return the pick and logits of
+    /// its last one, from the same pass.
+    pub fn prompt(
+        &mut self,
+        seq: usize,
+        tokens: &[u32],
+        logits: bool,
+    ) -> Result<Decoded, GpuModelError> {
+        if tokens.is_empty() {
+            return Err(GpuModelError::EmptyPrompt);
+        }
+        self.feed(seq, tokens, true)?;
+        self.outputs(1, logits)
+    }
+
+    fn feed(&mut self, seq: usize, tokens: &[u32], head: bool) -> Result<(), GpuModelError> {
         let start = self.seqs[seq].pos;
         if start + tokens.len() > self.ctx {
             return Err(GpuModelError::ContextFull(self.ctx));
@@ -862,7 +881,7 @@ impl Engine {
                     decode: 0,
                     prefill: Some((seq as u32, pos0)),
                     len: 1,
-                    head: false,
+                    head: head && end == tokens.len(),
                     maxp: self.maxp as u32,
                     groups: 1,
                     mtp: embeds.is_some(),
@@ -982,7 +1001,7 @@ impl Engine {
             }
             sub1.wait(Duration::MAX)?;
             if step.chunk.shape.head && self.split_head() {
-                for sub in self.submit_head(step.chunk.shape.decode as usize)? {
+                for sub in self.submit_head(step.chunk.shape.head_rows() as usize)? {
                     sub.wait(Duration::MAX)?;
                 }
             }
@@ -1564,11 +1583,10 @@ impl Engine {
 
     /// Logits after feeding `tokens` to sequence 0.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GpuModelError> {
-        let Some((last, head)) = tokens.split_last() else {
+        if tokens.is_empty() {
             return Ok(Vec::new());
-        };
-        self.prefill(0, head)?;
-        Ok(self.decode(&[(0, *last)], true)?.logits.unwrap_or_default())
+        }
+        Ok(self.prompt(0, tokens, true)?.logits.unwrap_or_default())
     }
 
     fn last(&self) -> &Stage {
@@ -1600,7 +1618,7 @@ impl Engine {
             }
             if ch.shape.head && self.split_head() {
                 finish(&mut pending[self.stages.len() - 1])?;
-                heads.extend(self.submit_head(ch.shape.decode as usize)?);
+                heads.extend(self.submit_head(ch.shape.head_rows() as usize)?);
             }
         }
         for sub in &mut pending {

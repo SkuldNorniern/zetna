@@ -115,12 +115,24 @@ pub(super) struct Shape {
     pub prefill: Option<(u32, u32)>,
     /// Longest decode row's sequence length.
     pub len: u32,
-    /// Logits and picks of the decode rows.
+    /// Logits and picks of the decode rows, or of the last prefill row when
+    /// there are none.
     pub head: bool,
     pub maxp: u32,
     pub groups: u32,
     /// Also run the MTP block over the prefill rows to fill its cache.
     pub mtp: bool,
+}
+
+impl Shape {
+    /// Rows the head runs over.
+    pub fn head_rows(&self) -> u32 {
+        match (self.head, self.decode) {
+            (false, _) => 0,
+            (true, 0) => 1,
+            (true, nd) => nd,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -659,20 +671,28 @@ impl Stage {
             .head
             .as_ref()
             .filter(|hd| hd.out_norm.is_some() || hd.mix.is_some());
-        if let (Some(hd), true, true) = (head, shape.head, nd > 0) {
-            p.n = nd;
-            self.final_norm(p, hd, c);
-            if self.whole_head(c) {
-                self.head_plan(p, c, nd, s.normed);
+        let hr = shape.head_rows();
+        if let (Some(hd), true) = (head, hr > 0) {
+            let input = if nd == 0 {
+                let row = (c.residual() * 4) as u64;
+                p.copy_to(s.x, u64::from(n - 1) * row, s.tmp, 0, row);
+                s.tmp
             } else {
-                p.copy_to(s.normed, 0, hd.hop, 0, u64::from(nd * h) * 4);
+                s.x
+            };
+            p.n = hr;
+            self.final_norm(p, hd, c, input);
+            if self.whole_head(c) {
+                self.head_plan(p, c, hr, s.normed);
+            } else {
+                p.copy_to(s.normed, 0, hd.hop, 0, u64::from(hr * h) * 4);
             }
             if let Some(m) = &self.mtp {
                 let src = match c.hyper {
-                    Some(_) => s.x,
+                    Some(_) => input,
                     None => s.normed,
                 };
-                p.copy_to(src, 0, m.rows, 0, u64::from(nd) * m.hb);
+                p.copy_to(src, 0, m.rows, 0, u64::from(hr) * m.hb);
             }
             p.n = n;
         }
@@ -685,7 +705,7 @@ impl Stage {
             let src = match c.hyper {
                 Some(_) => s.x,
                 None => {
-                    self.final_norm(p, hd, c);
+                    self.final_norm(p, hd, c, s.x);
                     s.normed
                 }
             };
@@ -716,13 +736,13 @@ impl Stage {
         }
     }
 
-    /// The final norm or hyper-connection mix of the first `p.n` rows into
-    /// `s.normed`.
-    fn final_norm(&self, p: &mut Plan<'_>, hd: &Head, c: &ArchSpec) {
+    /// The final norm or hyper-connection mix of the first `p.n` rows of
+    /// `input` into `s.normed`.
+    fn final_norm(&self, p: &mut Plan<'_>, hd: &Head, c: &ArchSpec, input: BufferHandle) {
         let s = &self.s;
         match (&hd.mix, hd.out_norm) {
-            (Some(m), _) => self.hc_mix(p, m, c, s.x, false),
-            (None, Some(w)) => p.rms(s.x, w, s.normed, c.hidden as u32, p.n, c.norm_eps),
+            (Some(m), _) => self.hc_mix(p, m, c, input, false),
+            (None, Some(w)) => p.rms(input, w, s.normed, c.hidden as u32, p.n, c.norm_eps),
             (None, None) => {}
         }
     }
