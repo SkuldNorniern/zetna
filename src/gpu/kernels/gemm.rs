@@ -1,11 +1,11 @@
 use zengpu::shader::{ZslShader, zsl};
 
-/// Router logits for many rows: `out[row][expert]` = x row dot router row, as
-/// 64 by 64 tiles over 16-wide slices of `h`; `h` must be a multiple of 16.
-pub(in crate::gpu) const ROUTER_GEMM: ZslShader = zsl!(
-    push P { rows: u32, experts: u32, h: u32 }
+/// `out[row][col]` = `x` row dot `w` row, as 64 by 64 tiles over 16-wide
+/// slices of `h`; `h` must be a multiple of 16.
+pub(in crate::gpu) const F32_GEMM: ZslShader = zsl!(
+    push P { rows: u32, cols: u32, h: u32 }
     @workgroup_size(256)
-    kernel router_gemm(x: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, p: P) {
+    kernel f32_gemm(x: device buffer<f32>, w: device buffer<f32>, out: device mut buffer<f32>, p: P) {
         shared xs: array<f32, 1024>
         shared ws: array<f32, 1024>
         let t = local_id().x
@@ -34,16 +34,21 @@ pub(in crate::gpu) const ROUTER_GEMM: ZslShader = zsl!(
                 let idx = q * 256u + t
                 let r = idx / 16u
                 let kk = idx - r * 16u
-                let xv: f32 = 0.0
+                let v: f32 = 0.0
                 if r0 + r < p.rows {
-                    xv = x[(r0 + r) * p.h + kb * 16u + kk]
+                    v = x[(r0 + r) * p.h + kb * 16u + kk]
                 }
-                xs[kk * 64u + r] = xv
-                let wv: f32 = 0.0
-                if e0 + r < p.experts {
-                    wv = w[(e0 + r) * p.h + kb * 16u + kk]
+                xs[kk * 64u + r] = v
+            }
+            for q in 0..4 {
+                let idx = q * 256u + t
+                let r = idx / 16u
+                let kk = idx - r * 16u
+                let v: f32 = 0.0
+                if e0 + r < p.cols {
+                    v = w[(e0 + r) * p.h + kb * 16u + kk]
                 }
-                ws[kk * 64u + r] = wv
+                ws[kk * 64u + r] = v
             }
             barrier()
             for kk in 0..16 {
@@ -74,60 +79,60 @@ pub(in crate::gpu) const ROUTER_GEMM: ZslShader = zsl!(
             }
             barrier()
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 0u] = a00
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 0u] = a00
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 16u] = a01
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 16u] = a01
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 32u] = a02
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 32u] = a02
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 48u] = a03
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 48u] = a03
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 0u] = a10
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 0u] = a10
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 16u] = a11
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 16u] = a11
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 32u] = a12
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 32u] = a12
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 48u] = a13
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 48u] = a13
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 0u] = a20
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 0u] = a20
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 16u] = a21
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 16u] = a21
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 32u] = a22
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 32u] = a22
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 48u] = a23
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 48u] = a23
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 0u] = a30
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 0u] = a30
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 16u] = a31
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 16u] = a31
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 32u] = a32
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 32u] = a32
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 48u] = a33
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 48u] = a33
         }
     }
 );
 
-/// [`ROUTER_GEMM`] over bf16 weights read two to a word.
+/// [`F32_GEMM`] over bf16 weights read two to a word.
 pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
-    push P { rows: u32, experts: u32, h: u32 }
+    push P { rows: u32, cols: u32, h: u32 }
     @workgroup_size(256)
     kernel bf16_gemm(x: device buffer<f32>, w: device buffer<u32>, out: device mut buffer<f32>, p: P) {
         shared xs: array<f32, 1024>
@@ -158,21 +163,26 @@ pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
                 let idx = q * 256u + t
                 let r = idx / 16u
                 let kk = idx - r * 16u
-                let xv: f32 = 0.0
+                let v: f32 = 0.0
                 if r0 + r < p.rows {
-                    xv = x[(r0 + r) * p.h + kb * 16u + kk]
+                    v = x[(r0 + r) * p.h + kb * 16u + kk]
                 }
-                xs[kk * 64u + r] = xv
-                let wv: f32 = 0.0
-                if e0 + r < p.experts {
+                xs[kk * 64u + r] = v
+            }
+            for q in 0..4 {
+                let idx = q * 256u + t
+                let r = idx / 16u
+                let kk = idx - r * 16u
+                let v: f32 = 0.0
+                if e0 + r < p.cols {
                     let word = w[((e0 + r) * p.h + kb * 16u + kk) / 2u]
                     if (kk & 1u) == 0u {
-                        wv = bitcast_f32(word << 16u)
+                        v = bitcast_f32(word << 16u)
                     } else {
-                        wv = bitcast_f32(word & 4294901760u)
+                        v = bitcast_f32(word & 4294901760u)
                     }
                 }
-                ws[kk * 64u + r] = wv
+                ws[kk * 64u + r] = v
             }
             barrier()
             for kk in 0..16 {
@@ -203,53 +213,53 @@ pub(in crate::gpu) const BF16_GEMM: ZslShader = zsl!(
             }
             barrier()
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 0u] = a00
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 0u] = a00
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 16u] = a01
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 16u] = a01
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 32u] = a02
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 32u] = a02
         }
-        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 0u) * p.experts + e0 + tx + 48u] = a03
+        if r0 + ty * 4u + 0u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 0u) * p.cols + e0 + tx + 48u] = a03
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 0u] = a10
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 0u] = a10
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 16u] = a11
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 16u] = a11
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 32u] = a12
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 32u] = a12
         }
-        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 1u) * p.experts + e0 + tx + 48u] = a13
+        if r0 + ty * 4u + 1u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 1u) * p.cols + e0 + tx + 48u] = a13
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 0u] = a20
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 0u] = a20
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 16u] = a21
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 16u] = a21
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 32u] = a22
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 32u] = a22
         }
-        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 2u) * p.experts + e0 + tx + 48u] = a23
+        if r0 + ty * 4u + 2u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 2u) * p.cols + e0 + tx + 48u] = a23
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 0u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 0u] = a30
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 0u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 0u] = a30
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 16u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 16u] = a31
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 16u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 16u] = a31
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 32u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 32u] = a32
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 32u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 32u] = a32
         }
-        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 48u < p.experts {
-            out[(r0 + ty * 4u + 3u) * p.experts + e0 + tx + 48u] = a33
+        if r0 + ty * 4u + 3u < p.rows && e0 + tx + 48u < p.cols {
+            out[(r0 + ty * 4u + 3u) * p.cols + e0 + tx + 48u] = a33
         }
     }
 );

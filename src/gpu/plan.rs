@@ -356,7 +356,7 @@ pub(super) struct Kernels {
     pub argmax: PipelineHandle,
     /// Router and pair sort for 128 and for 256 experts.
     moe_logits: PipelineHandle,
-    router_gemm: PipelineHandle,
+    f32_gemm: PipelineHandle,
 
     moe_combine: PipelineHandle,
     moe_q4k: PipelineHandle,
@@ -442,7 +442,7 @@ impl Kernels {
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
             moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
-            router_gemm: gpu.zsl(&kernels::ROUTER_GEMM, 256)?,
+            f32_gemm: gpu.zsl(&kernels::F32_GEMM, 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
             moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
             moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
@@ -738,7 +738,7 @@ impl<'a> Plan<'a> {
         let (rows_in, rows_ffn) = (hidden, ffn);
         if n as usize > MAX_ROWS && hidden.is_multiple_of(16) {
             self.launch(
-                self.k.router_gemm,
+                self.k.f32_gemm,
                 &[x, m.router, sc.gate],
                 vec![Scalar::U32(n), Scalar::U32(m.experts), Scalar::U32(hidden)],
                 [m.experts.div_ceil(64), n.div_ceil(64), 1],
