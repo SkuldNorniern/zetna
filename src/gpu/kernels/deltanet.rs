@@ -140,6 +140,7 @@ pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
         }
         let sj = (slot * p.v_heads + j) * 16384u
         let s: array<f32, 64>
+        let kr: array<f32, 64>
         for a in 0..64 {
             s[a] = state[sj + (a0 + a) * 128u + b]
         }
@@ -166,10 +167,12 @@ pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
             let sk1: f32 = 0.0
             for h in 0..32 {
                 let a = h * 2u
+                kr[a] = qk[128u + a0 + a]
+                kr[a + 1u] = qk[129u + a0 + a]
                 s[a] = s[a] * g
                 s[a + 1u] = s[a + 1u] * g
-                sk0 = sk0 + s[a] * qk[128u + a0 + a]
-                sk1 = sk1 + s[a + 1u] * qk[129u + a0 + a]
+                sk0 = sk0 + s[a] * kr[a]
+                sk1 = sk1 + s[a + 1u] * kr[a + 1u]
             }
             let sk = sk0 + sk1
             let skt = sk + subgroup_shuffle_xor(sk, 1u)
@@ -178,8 +181,8 @@ pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
             let o1: f32 = 0.0
             for h in 0..32 {
                 let a = h * 2u
-                s[a] = s[a] + qk[128u + a0 + a] * d
-                s[a + 1u] = s[a + 1u] + qk[129u + a0 + a] * d
+                s[a] = s[a] + kr[a] * d
+                s[a + 1u] = s[a + 1u] + kr[a + 1u] * d
                 o0 = o0 + s[a] * qk[a0 + a]
                 o1 = o1 + s[a + 1u] * qk[a0 + a + 1u]
             }
