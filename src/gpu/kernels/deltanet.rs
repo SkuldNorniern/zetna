@@ -121,14 +121,16 @@ pub(in crate::gpu) const GDN_GATES: ZslShader = zsl!(
 
 /// Gated delta rule over each group's tokens for one value head (`group_id().x`)
 /// with 128-wide heads. Two lanes share a state column, 64 rows each, and their
-/// partial dot products meet through one lane shuffle. At the first step, and
+/// partial dot products meet through one lane shuffle. Steps alternate halves
+/// of `qk`, so one barrier per step keeps a step's writes off the last one's
+/// reads. At the first step, and
 /// at each draft step of a deep lane, the state is also kept in `spec`.
 pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
     push P { drafts: u32, seqs: u32, k_heads: u32, v_heads: u32, channels: u32 }
     @workgroup_size(256)
     @launch_bounds(256)
     kernel delta_rule(mixed: device buffer<f32>, decay: device buffer<f32>, beta: device buffer<f32>, state: device mut buffer<f32>, out: device mut buffer<f32>, meta: device buffer<u32>, groups: device buffer<u32>, spec: device mut buffer<f32>, p: P) {
-        shared qk: array<f32, 256>
+        shared qk: array<f32, 512>
         let tid = local_id().x
         let j = group_id().x
         let gy = group_id().y
@@ -156,8 +158,9 @@ pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
         let ng = decay[t0 * p.v_heads + j]
         let nb = beta[t0 * p.v_heads + j]
         for t in t0..t0 + n {
-            barrier()
-            qk[tid] = nx
+            let q0 = ((t - t0) & 1u) * 256u
+            let k0 = q0 + 128u
+            qk[q0 + tid] = nx
             barrier()
             let g = ng
             let be = nb
@@ -173,8 +176,8 @@ pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
             let sk1: f32 = 0.0
             for h in 0..32 {
                 let a = h * 2u
-                kr[a] = qk[128u + a0 + a]
-                kr[a + 1u] = qk[129u + a0 + a]
+                kr[a] = qk[k0 + a0 + a]
+                kr[a + 1u] = qk[k0 + a0 + a + 1u]
                 s[a] = s[a] * g
                 s[a + 1u] = s[a + 1u] * g
                 sk0 = sk0 + s[a] * kr[a]
@@ -189,8 +192,8 @@ pub(in crate::gpu) const DELTA_RULE: ZslShader = zsl!(
                 let a = h * 2u
                 s[a] = s[a] + kr[a] * d
                 s[a + 1u] = s[a + 1u] + kr[a + 1u] * d
-                o0 = o0 + s[a] * qk[a0 + a]
-                o1 = o1 + s[a + 1u] * qk[a0 + a + 1u]
+                o0 = o0 + s[a] * qk[q0 + a0 + a]
+                o1 = o1 + s[a + 1u] * qk[q0 + a0 + a + 1u]
             }
             let o = o0 + o1
             let ot = o + subgroup_shuffle_xor(o, 1u)
