@@ -17,6 +17,8 @@ use crate::arch::Act;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 use crate::quant::dequantize;
+#[cfg(feature = "cuda")]
+use zengpu::cuda::CudaDevice;
 
 /// Work groups to spread one row of split work over when the device does
 /// not report its compute units.
@@ -40,10 +42,30 @@ pub(super) const QUANTS: [(GgmlType, &str); 6] = [
     (GgmlType::Iq4Xs, "iq4_xs"),
 ];
 
+/// Types the expert gemv reads a stacked expert tensor in.
+pub(super) const EXPERT_QUANTS: [(GgmlType, &str); 5] = [
+    (GgmlType::Q4K, "q4_k"),
+    (GgmlType::Q6K, "q6_k"),
+    (GgmlType::Iq3Xxs, "iq3_xxs"),
+    (GgmlType::Iq3S, "iq3_s"),
+    (GgmlType::Iq4Xs, "iq4_xs"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Weight {
     pub buf: BufferHandle,
     pub ty: GgmlType,
+}
+
+fn buffer_desc(bytes: usize) -> BufferDesc {
+    BufferDesc {
+        size: bytes.next_multiple_of(4).max(4) as u64,
+        usage: BufferUsage::STORAGE
+            | BufferUsage::TRANSFER_SRC
+            | BufferUsage::TRANSFER_DST
+            | BufferUsage::READBACK,
+        memory: MemoryUsage::GpuOnly,
+    }
 }
 
 /// Owns every buffer, shader and pipeline it made and frees them on drop.
@@ -54,6 +76,9 @@ pub(super) struct Gpu {
     pub spread: u32,
     /// Largest k-quant weight row, in elements, for the f16 activation scratch.
     pub cols: usize,
+    /// Stacked expert tensors go to host memory, and `Tier` keeps copies of
+    /// some on the device.
+    pub spill: bool,
     buffers: Vec<BufferHandle>,
     pipelines: Vec<PipelineHandle>,
     shaders: Vec<ShaderHandle>,
@@ -69,6 +94,7 @@ impl Gpu {
             device,
             spread,
             cols: 0,
+            spill: false,
             buffers: Vec::new(),
             pipelines: Vec::new(),
             shaders: Vec::new(),
@@ -76,16 +102,24 @@ impl Gpu {
     }
 
     pub fn buffer(&mut self, bytes: usize) -> Result<BufferHandle, GpuError> {
-        let b = self.device.create_buffer(BufferDesc {
-            size: bytes.next_multiple_of(4).max(4) as u64,
-            usage: BufferUsage::STORAGE
-                | BufferUsage::TRANSFER_SRC
-                | BufferUsage::TRANSFER_DST
-                | BufferUsage::READBACK,
-            memory: MemoryUsage::GpuOnly,
-        })?;
+        let b = self.device.create_buffer(buffer_desc(bytes))?;
         self.buffers.push(b);
         Ok(b)
+    }
+
+    /// A buffer in host memory that the device reads in place, only slower,
+    /// for weights the device cannot hold.
+    fn host_buffer(&mut self, bytes: usize) -> Result<BufferHandle, GpuError> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = self.device.as_any().downcast_ref::<CudaDevice>() {
+            let b = d.create_host_buffer(buffer_desc(bytes))?;
+            self.buffers.push(b);
+            return Ok(b);
+        }
+        let _ = bytes;
+        Err(GpuError::Unsupported(
+            "weights in host memory need the cuda backend".into(),
+        ))
     }
 
     pub fn upload(&mut self, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
@@ -99,11 +133,42 @@ impl Gpu {
         name: &str,
         rows: Option<Range<usize>>,
     ) -> Result<Weight, GpuModelError> {
+        self.upload_typed(g, name, rows, &QUANTS, false)
+    }
+
+    /// Like `upload`, and a bf16 matrix as it is, for `bf16_proj`.
+    pub fn upload_or_bf16(&mut self, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
+        let ty = GgmlType::Bf16;
+        match g.tensor(name) {
+            Some(t) if t.ty == ty => Ok(Weight {
+                buf: self.upload_as(g, name, ty)?,
+                ty,
+            }),
+            _ => self.upload(g, name),
+        }
+    }
+
+    /// A stacked expert tensor, in a type of `EXPERT_QUANTS`; in host memory
+    /// the device reads in place when `spill` is set.
+    pub fn upload_experts(&mut self, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
+        self.upload_typed(g, name, None, &EXPERT_QUANTS, self.spill)
+    }
+
+    /// Upload rows `rows` of `name`, or all of it, when it is f32 or a type
+    /// of `quants`; to host memory the device reads in place with `host`.
+    fn upload_typed(
+        &mut self,
+        g: &GgufFile,
+        name: &str,
+        rows: Option<Range<usize>>,
+        quants: &[(GgmlType, &str)],
+        host: bool,
+    ) -> Result<Weight, GpuModelError> {
         let t = g.tensor(name).ok_or_else(|| ModelError::Tensor {
             name: name.to_string(),
             expected: Vec::new(),
         })?;
-        if t.ty != GgmlType::F32 && !QUANTS.iter().any(|q| q.0 == t.ty) {
+        if t.ty != GgmlType::F32 && !quants.iter().any(|q| q.0 == t.ty) {
             return Err(GpuModelError::Tensor {
                 name: name.to_string(),
                 ty: t.ty,
@@ -124,7 +189,10 @@ impl Gpu {
             raw = raw[r.start * row..r.end * row].to_vec();
         }
         raw.resize(raw.len().next_multiple_of(4), 0);
-        let buf = self.buffer(raw.len())?;
+        let buf = match host {
+            true => self.host_buffer(raw.len())?,
+            false => self.buffer(raw.len())?,
+        };
         self.device.write_buffer(buf, 0, &raw)?;
         if name.starts_with("blk.") && !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0) {
             self.cols = self.cols.max(t.dims[0] as usize);
@@ -360,8 +428,10 @@ pub(super) struct Kernels {
     split_sum: PipelineHandle,
 
     moe_combine: PipelineHandle,
-    moe_q4k: PipelineHandle,
-    moe_q6k: PipelineHandle,
+    moe_tally: PipelineHandle,
+    pub moe_fetch: PipelineHandle,
+    /// Expert gemv per type of `EXPERT_QUANTS`.
+    moe_gemv: HashMap<GgmlType, PipelineHandle>,
     /// Expert gemms for q4_k and q6_k on devices with the wmma kernels.
     moe_gemm: Option<(PipelineHandle, PipelineHandle)>,
     moe_gather_h: PipelineHandle,
@@ -446,8 +516,12 @@ impl Kernels {
             f32_gemm: gpu.zsl(&kernels::F32_GEMM, 256)?,
             split_sum: gpu.zsl(&kernels::SPLIT_SUM, 256)?,
             moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
-            moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
-            moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
+            moe_tally: gpu.pipe(hip, "moe_tally", 256)?,
+            moe_fetch: gpu.pipe(hip, "moe_fetch", 256)?,
+            moe_gemv: EXPERT_QUANTS
+                .iter()
+                .map(|&(ty, name)| Ok((ty, gpu.pipe(hip, &format!("moe_gemv_{name}"), 256)?)))
+                .collect::<Result<_, GpuError>>()?,
             moe_gemm: gpu
                 .pipe(hip, "moe_gemm_q4_k", 128)
                 .ok()
@@ -531,13 +605,9 @@ const SPLIT_TILED: u32 = 128;
 /// Capacity of `Plan::part` in floats.
 pub(super) const PART_FLOATS: u32 = 1 << 20;
 
-/// Bytes of one expert's `rows x cols` k-quant matrix.
+/// Bytes of one expert's `rows x cols` matrix in 256-weight blocks.
 pub(super) fn expert_bytes(ty: GgmlType, rows: u32, cols: u32) -> u32 {
-    let block = match ty {
-        GgmlType::Q6K => 210,
-        _ => 144,
-    };
-    rows * (cols / 256) * block
+    rows * (cols / 256) * ty.block_bytes() as u32
 }
 
 pub(super) fn flat(count: u32) -> [u32; 3] {
@@ -840,6 +910,14 @@ impl<'a> Plan<'a> {
             vec![Scalar::U32(top_k), Scalar::U32(m.experts)],
             [n, 1, 1],
         );
+        if let Some(tally) = m.tally {
+            self.launch(
+                self.k.moe_tally,
+                &[sc.ids, tally],
+                vec![Scalar::U32(pairs)],
+                flat(pairs),
+            );
+        }
         if n as usize > MAX_ROWS {
             self.launch(
                 mo.count,
@@ -908,15 +986,15 @@ impl<'a> Plan<'a> {
             vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(rows_in)],
             flat(pairs * hidden),
         );
-        self.moe_matmul(m, m.gate, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
-        self.moe_matmul(m, m.up, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
+        self.moe_matmul(m, 0, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
+        self.moe_matmul(m, 1, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
         self.launch(
             self.k.glu_q8,
             &[sc.gate, sc.up, sc.gate, sc.xq2],
             vec![Scalar::U32(pairs * rows_ffn), act],
             flat(pairs * ffn),
         );
-        self.moe_matmul(m, m.down, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
+        self.moe_matmul(m, 2, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
         self.launch(
             self.k.moe_combine,
             &[sc.dn, sc.wts, sc.pos, out],
@@ -956,12 +1034,13 @@ impl<'a> Plan<'a> {
         );
     }
 
-    /// Per expert `y[run] = W_e x[run]` over the sorted pairs in `xq`.
+    /// Per expert `y[run] = W_e x[run]` over the sorted pairs in `xq`, for
+    /// `W` the gate, up or down matrix `mat` of `m`.
     #[allow(clippy::too_many_arguments)]
     fn moe_matmul(
         &mut self,
         m: &Moe,
-        w: Weight,
+        mat: usize,
         xq: BufferHandle,
         y: BufferHandle,
         start: BufferHandle,
@@ -969,19 +1048,20 @@ impl<'a> Plan<'a> {
         cols: u32,
         pairs: u32,
     ) {
-        let (pipe, blocks) = match w.ty {
-            GgmlType::Q6K => (self.k.moe_q6k, expert_bytes(w.ty, rows, cols)),
-            _ => (self.k.moe_q4k, expert_bytes(w.ty, rows, cols)),
-        };
+        let w = [m.gate, m.up, m.down][mat];
+        let blocks = expert_bytes(w.ty, rows, cols);
+        // Without device slots the kernel reads neither buffer.
+        let (hot, map) = m.hot.map_or((w.buf, start), |h| (h.mats[mat], h.map));
         self.launch(
-            pipe,
-            &[w.buf, xq, y, start],
+            self.k.moe_gemv[&w.ty],
+            &[w.buf, xq, y, start, hot, map],
             vec![
                 Scalar::U32(rows),
                 Scalar::U32(cols),
                 Scalar::U32(pairs),
                 Scalar::U32(blocks),
                 Scalar::U32(m.experts),
+                Scalar::U32(u32::from(m.hot.is_some())),
             ],
             [
                 rows.div_ceil(16 * moe_rows_per_wave(cols)),
@@ -1197,5 +1277,126 @@ fn lane_rows(units: u32) -> u32 {
         16.. => 16,
         8.. => 8,
         _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::layers::Hot;
+    use crate::gpu::test_devices;
+    use crate::gpu::tier::NO_SLOT;
+
+    /// Bytes of the f16 scales in one block of an expert type.
+    fn scale_bytes(ty: GgmlType) -> &'static [usize] {
+        match ty {
+            GgmlType::Q4K => &[0, 2],
+            GgmlType::Q6K => &[208],
+            _ => &[0],
+        }
+    }
+
+    #[test]
+    fn expert_gemv_matches_cpu_dequant() {
+        let Some((devices, _gpu)) = test_devices() else {
+            return;
+        };
+        let mut gpu = Gpu::new(devices[0].clone());
+        let k = Kernels::new(&mut gpu).unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        // Expert 1 takes pairs 0 and 1, expert 3 takes pair 2.
+        let (experts, pairs) = (4u32, 3usize);
+        let start: [u32; 8] = [0, 0, 2, 2, 3, 2, 1, 3];
+        let owner = [1usize, 1, 3];
+        for (ty, name) in EXPERT_QUANTS {
+            for (rows, cols) in [(96usize, 512usize), (40, 2048)] {
+                let block = ty.block_bytes() as usize;
+                let one = expert_bytes(ty, rows as u32, cols as u32) as usize;
+                let mut raw: Vec<u8> = (0..experts as usize * one).map(|_| next() as u8).collect();
+                for b in raw.chunks_exact_mut(block) {
+                    for &at in scale_bytes(ty) {
+                        b[at..at + 2].copy_from_slice(&0x2000u16.to_le_bytes());
+                    }
+                }
+                // Each block of 32 holds a 127, so the int8 input is exact.
+                let x: Vec<f32> = (0..pairs * cols)
+                    .map(|i| match i % 32 {
+                        0 => 1.0,
+                        _ => (next() % 255) as f32 / 127.0 - 1.0,
+                    })
+                    .collect();
+                let wb = gpu.buffer(raw.len()).unwrap();
+                gpu.device.write_buffer(wb, 0, &raw).unwrap();
+                let xb = gpu.buffer(x.len() * 4).unwrap();
+                let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.device.write_buffer(xb, 0, &bytes).unwrap();
+                let xq = gpu.buffer(pairs * cols * 5 / 4).unwrap();
+                let yb = gpu.buffer(pairs * rows * 4).unwrap();
+                let sb = gpu.buffer(start.len() * 4).unwrap();
+                let bytes: Vec<u8> = start.iter().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.device.write_buffer(sb, 0, &bytes).unwrap();
+                let w = Weight { buf: wb, ty };
+                let mut m = Moe {
+                    experts,
+                    tally: None,
+                    hot: None,
+                    router: wb,
+                    gate: w,
+                    up: w,
+                    down: w,
+                };
+                let (n, r, c) = (pairs as u32, rows as u32, cols as u32);
+                for mapped in [false, true] {
+                    if mapped {
+                        // Expert 3 moves to slot 0 of `hot`, and `w` loses it.
+                        let hb = gpu.buffer(one).unwrap();
+                        gpu.device.write_buffer(hb, 0, &raw[3 * one..]).unwrap();
+                        let zero = vec![0u8; one];
+                        gpu.device.write_buffer(wb, 3 * one as u64, &zero).unwrap();
+                        let mb = gpu.buffer(4 * experts as usize).unwrap();
+                        let map = [NO_SLOT, NO_SLOT, NO_SLOT, 0];
+                        let bytes: Vec<u8> = map.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        gpu.device.write_buffer(mb, 0, &bytes).unwrap();
+                        m.hot = Some(Hot {
+                            map: mb,
+                            mats: [hb; 3],
+                        });
+                    }
+                    let mut p = Plan::new(&k, n);
+                    p.launch(
+                        k.quantize_q8,
+                        &[xb, xq],
+                        vec![Scalar::U32(n), Scalar::U32(c)],
+                        flat(n * c),
+                    );
+                    p.moe_matmul(&m, 0, xq, yb, sb, r, c, n);
+                    gpu.submit(&p.ops).unwrap();
+                    let got = gpu.read_f32(yb, pairs * rows).unwrap();
+                    let mut dense = vec![0f32; rows * cols];
+                    for (pair, &e) in owner.iter().enumerate() {
+                        dequantize(ty, &raw[e * one..(e + 1) * one], &mut dense).unwrap();
+                        for row in 0..rows {
+                            let want: f32 = dense[row * cols..(row + 1) * cols]
+                                .iter()
+                                .zip(&x[pair * cols..(pair + 1) * cols])
+                                .map(|(a, b)| a * b)
+                                .sum();
+                            let got = got[pair * rows + row];
+                            assert!(
+                                (got - want).abs() <= 2e-3 * want.abs().max(1.0),
+                                "{name} {rows}x{cols} pair {pair} row {row} mapped {mapped}: \
+                                 {got} vs {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

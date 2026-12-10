@@ -5,6 +5,7 @@ mod lookup;
 mod ngram;
 mod plan;
 mod stage;
+mod tier;
 
 use std::str::FromStr;
 use std::{error, fmt};
@@ -259,6 +260,8 @@ pub fn open_devices_picked(
 
 #[cfg(test)]
 pub(crate) type TestGpu = (PathBuf, Vec<Arc<dyn GpuDevice>>, MutexGuard<'static, ()>);
+#[cfg(test)]
+pub(crate) type TestDevices = (Vec<Arc<dyn GpuDevice>>, MutexGuard<'static, ()>);
 
 /// A test model under `$ZETNA_MODELS` (default `~/.lmstudio/models`), the
 /// devices to run it on and a lock that keeps GPU tests from sharing VRAM,
@@ -266,16 +269,23 @@ pub(crate) type TestGpu = (PathBuf, Vec<Arc<dyn GpuDevice>>, MutexGuard<'static,
 /// device fails the test instead.
 #[cfg(test)]
 pub(crate) fn test_setup(model: &str) -> Option<TestGpu> {
-    static GPU: Mutex<()> = Mutex::new(());
     let require = env::var_os("ZETNA_REQUIRE_GPU").is_some();
     let path = test_models().map(|r| r.join(model)).filter(|p| p.exists());
-    let lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let devices = open_devices().unwrap_or_default();
-    match path {
-        Some(path) if !devices.is_empty() => Some((path, devices, lock)),
+    match (path, test_devices()) {
+        (Some(path), Some((devices, lock))) => Some((path, devices, lock)),
         _ if require => panic!("ZETNA_REQUIRE_GPU: no model {model} or no gpu"),
         _ => None,
     }
+}
+
+/// The devices to run a GPU test on and the lock of `test_setup`, or `None`
+/// with no device.
+#[cfg(test)]
+pub(crate) fn test_devices() -> Option<TestDevices> {
+    static GPU: Mutex<()> = Mutex::new(());
+    let lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let devices = open_devices().unwrap_or_default();
+    (!devices.is_empty()).then_some((devices, lock))
 }
 
 #[cfg(test)]
