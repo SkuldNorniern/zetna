@@ -68,15 +68,14 @@ zetna latency: 15.7 ms per decoded token, 191 ms to read a 512 token prompt, 822
 
 How it was run:
 
-- zetna and llama.cpp use the same Q4_K_M file. vLLM can not load it (no `qwen4exp` gguf support), so it runs a W4A16 checkpoint with tensor parallel 2.
-- zetna splits layers over the two cards (pipeline, two chunks in flight on prefill). The cards have no peer to peer, hand off goes through host memory at about 6.5 GB/s.
-- drafts: zetna is MTP plus prompt lookup, vLLM best was ngram (MTP gave 12.0). Draft gain depends on the prompt; the number here is a plain long story prompt.
+- zetna, llama.cpp and Strata read the same Q4_K_M file. vLLM can not load it (no `qwen4exp` gguf support), so it runs a W4A16 checkpoint with tensor parallel 2.
+- zetna and Strata split layers over the two cards. The cards have no peer to peer, hand off goes through host memory at about 6.5 GB/s.
 - 8 streams is 8 chat requests of 256 tokens sent at once, second round of two.
+- drafts depend on the prompt, here a plain long story. zetna is MTP plus prompt lookup and gains nothing on it yet. vLLM best was ngram (MTP gave 12.0). Strata is MTP and needs `--pipeline-windows 0`, its gfx12 default gives 43.8.
 - llama.cpp is `llama-bench -fa 1`, tg128 and pp512 / pp3000.
-- Strata is commit 7db5058, HIP build for gfx1200, layers 0-19 on one card and 20-39 on the other, all experts in VRAM, int8 KV. It reads the same Q4_K_M file but its packer rounds 304 small tensors (hyper connection, ssm alpha/beta, ple key/value) to BF16 and then Q8_0 at load, so weights are not exactly the same.
-- Strata drafts are MTP from the file's own blk.40, and need `--pipeline-windows 0`; the gfx12 default gives 43.8. Its prefill is from engine timings on filler-word prompts, and 512 has about 0.5 s fixed cost in it. Runs hit by amdgpu memory stalls (Strata keeps an 18 GiB pinned expert arena in host RAM) are left out.
+- Strata is commit 7db5058, HIP build, int8 kv. It rounds 304 small tensors to BF16 and then Q8_0 at load, so weights are not exactly the same. Prefill is its own timing on filler-word prompts, with about 0.5 s fixed cost at 512. Runs hit by amdgpu memory stalls are left out.
 
-prefill 512 is still behind vLLM. working on it.
+prefill 512 is still behind vLLM and drafts behind Strata. working on both.
 
 ## Tuning
 
