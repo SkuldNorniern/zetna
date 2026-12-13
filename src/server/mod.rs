@@ -331,6 +331,9 @@ fn worker(
     let mut live: Vec<Live> = Vec::new();
     loop {
         if live.is_empty() && queue.is_empty() {
+            if let Err(e) = session.model.rebalance() {
+                eprintln!("zetna: expert rebalance failed: {e}");
+            }
             let Ok(job) = jobs.recv() else { return };
             queue.extend(prepare(job, &tok, grammar.as_ref(), ctx));
         }

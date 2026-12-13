@@ -446,7 +446,7 @@ pub(in crate::gpu) fn attention(
 }
 
 /// `y[row]` = bf16 `w` (`rows` by `cols`) times `x[row]` for each of the plan's rows.
-fn bf16_proj(
+pub(super) fn bf16_proj(
     p: &mut Plan<'_>,
     mk: &MixerKernels,
     w: BufferHandle,

@@ -4,9 +4,10 @@ use super::super::GpuModelError;
 use super::super::engine::MAX_DRAFT;
 use super::super::plan::{Gpu, Plan, Weight, flat};
 use super::super::stage::Stage;
+use super::attention::bf16_proj;
 use super::deltanet::spec_slots;
 use crate::arch::{ArchSpec, Hyper, Ple};
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 
 /// One hyper-connection mix: per-stream norm, a low-rank gate over all
@@ -80,8 +81,8 @@ impl PleWeights {
     ) -> Result<Self, GpuModelError> {
         let hist_bytes = (pl.kernel - 1) * pl.ngram * c.residual() * 4;
         Ok(Self {
-            key: gpu.upload(g, &name("ple_key.weight"))?,
-            value: gpu.upload(g, &name("ple_value.weight"))?,
+            key: gpu.upload_or_bf16(g, &name("ple_key.weight"))?,
+            value: gpu.upload_or_bf16(g, &name("ple_value.weight"))?,
             norm_key: gpu.upload_f32(g, &name("ple_norm_key.weight"))?,
             norm_query: gpu.upload_f32(g, &name("ple_norm_query.weight"))?,
             norm_conv: gpu.upload_f32(g, &name("ple_norm_conv.weight"))?,
@@ -233,8 +234,12 @@ impl Stage {
         let (s, mk, n) = (&self.s, &self.mk, p.n);
         let (h, st) = (c.hidden as u32, streams(c));
         let r = h * st;
-        p.matmul(w.key, s.ple, s.hgate, r, w.input);
-        p.matmul(w.value, s.ple, s.tmp, h, w.input);
+        for (m, y, rows) in [(w.key, s.hgate, r), (w.value, s.tmp, h)] {
+            match m.ty {
+                GgmlType::Bf16 => bf16_proj(p, mk, m.buf, s.ple, y, rows, w.input),
+                _ => p.matmul(m, s.ple, y, rows, w.input),
+            }
+        }
         p.launch(
             mk.ple_gate,
             &[

@@ -91,6 +91,25 @@ extern "C" __global__ __launch_bounds__(1024) void moe_route(
     }
 }
 
+/// Counts each of the `p` routed pairs in `tally[expert]`.
+extern "C" __global__ __launch_bounds__(256) void moe_tally(
+    const unsigned int* ids, unsigned int* tally, unsigned int p) {
+    unsigned int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < p) atomicAdd(&tally[ids[i]], 1u);
+}
+
+/// Copies `n` experts of `bytes` bytes each from expert `from` of `src` to
+/// slot `to` of `dst`, 64 bytes per thread. `bytes` is a multiple of 8.
+extern "C" __global__ __launch_bounds__(256) void moe_fetch(
+    const unsigned long long* src, unsigned long long* dst, unsigned int from, unsigned int to,
+    unsigned int n, unsigned int bytes) {
+    size_t words = bytes / 8, end = (size_t)n * words;
+    size_t i = ((size_t)blockIdx.x * 256 + threadIdx.x) * 8;
+    const unsigned long long* s = src + (size_t)from * words;
+    unsigned long long* d = dst + (size_t)to * words;
+    for (size_t j = i; j < min(i + 8, end); ++j) d[j] = s[j];
+}
+
 /// Sorts the `p` pairs by expert: `order` lists pair indices expert by
 /// expert, `pos` gives each pair its slot in `order`, and `start[e]` is the
 /// first slot of expert `e` (`start[E]` is `p`); `start[E + 1]` counts the
@@ -143,17 +162,25 @@ extern "C" __global__ __launch_bounds__(256) void moe_gather_q8(
     q8_store(x[(size_t)(order[s] / k) * h + j], i, xq, p * h);
 }
 
+/// `map` entry of an expert that has no slot in `hot`.
+#define NO_SLOT 0xFFFFFFFFu
+
 /// Expert `blockIdx.y` over its run of sorted pairs in `xq` (`total` pairs of
-/// `cols` int8 values, then their block scales), `R` pairs per pass.
+/// `cols` int8 values, then their block scales), `R` pairs per pass. With
+/// `mapped`, an expert is read from slot `map[expert]` of `hot` when it has one.
 template <int T, int R, int W>
 __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y,
-                         const unsigned int* start, unsigned int rows, unsigned int cols,
-                         unsigned int total, unsigned int expert_bytes, unsigned int experts) {
+                         const unsigned int* start, const unsigned char* hot,
+                         const unsigned int* map, unsigned int rows, unsigned int cols,
+                         unsigned int total, unsigned int expert_bytes, unsigned int experts,
+                         unsigned int mapped) {
     if (blockIdx.y >= start[experts + 1]) return;
     unsigned int e = start[experts + 2 + blockIdx.y], g = threadIdx.x / 32;
     unsigned int s0 = start[e], c = start[e + 1] - s0;
     if (c == 0) return;
-    const unsigned char* we = w + (size_t)e * expert_bytes;
+    unsigned int slot = mapped ? map[e] : NO_SLOT;
+    const unsigned char* we =
+        slot == NO_SLOT ? w + (size_t)e * expert_bytes : hot + (size_t)slot * expert_bytes;
     unsigned int units = cols / Q8Unit<T>::ELEMS;
     unsigned int span = lane_span(units), per = 32 / span;
     unsigned int lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
@@ -187,19 +214,20 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void moe_gemv_q4_k(
-    const unsigned char* w, const signed char* xq, float* y, const unsigned int* start,
-    unsigned int rows, unsigned int cols, unsigned int total, unsigned int expert_bytes,
-    unsigned int experts) {
-    moe_gemv<Q4_K, 8, 2>(w, xq, y, start, rows, cols, total, expert_bytes, experts);
-}
-
-extern "C" __global__ __launch_bounds__(256) void moe_gemv_q6_k(
-    const unsigned char* w, const signed char* xq, float* y, const unsigned int* start,
-    unsigned int rows, unsigned int cols, unsigned int total, unsigned int expert_bytes,
-    unsigned int experts) {
-    moe_gemv<Q6_K, 8, 2>(w, xq, y, start, rows, cols, total, expert_bytes, experts);
-}
+#define MOE_GEMV(NAME, T)                                                                         \
+    extern "C" __global__ __launch_bounds__(256) void moe_gemv_##NAME(                            \
+        const unsigned char* w, const signed char* xq, float* y, const unsigned int* start,       \
+        const unsigned char* hot, const unsigned int* map, unsigned int rows, unsigned int cols,  \
+        unsigned int total, unsigned int expert_bytes, unsigned int experts,                      \
+        unsigned int mapped) {                                                                    \
+        moe_gemv<T, 8, 2>(w, xq, y, start, hot, map, rows, cols, total, expert_bytes, experts,    \
+                          mapped);                                                                \
+    }
+MOE_GEMV(q4_k, Q4_K)
+MOE_GEMV(q6_k, Q6_K)
+MOE_GEMV(iq3_xxs, IQ3_XXS)
+MOE_GEMV(iq3_s, IQ3_S)
+MOE_GEMV(iq4_xs, IQ4_XS)
 
 /// Sums each row's `k` expert outputs, `dn` in sorted pair order, weighted by `wts`.
 extern "C" __global__ __launch_bounds__(256) void moe_combine(
