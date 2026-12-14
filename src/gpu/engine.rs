@@ -536,7 +536,7 @@ impl Engine {
             for (i, st) in stages.iter().enumerate() {
                 if let Some((gbs, threads)) = st.tier.as_ref().and_then(Tier::host_path) {
                     eprintln!(
-                        "zetna: stage {i} reads host experts at {gbs:.1} GB/s, runs them on {threads} host threads"
+                        "zetna: stage {i} reads host experts at {gbs:.1} GB/s, runs them on up to {threads} host threads"
                     );
                 }
             }

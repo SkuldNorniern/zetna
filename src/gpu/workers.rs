@@ -21,16 +21,18 @@ type Task = dyn Fn(usize) + Sync;
 /// every worker is done with it.
 struct Job(*const Task);
 
-#[derive(Default)]
 struct Shared {
     job: AtomicPtr<Job>,
     round: AtomicU64,
     left: AtomicUsize,
     quit: AtomicBool,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Workers below this part index take part in the current round.
+    active: AtomicUsize,
     /// Held while a sleeping worker checks `round`, so no wake is lost.
     sleep: Mutex<()>,
-    wake: Condvar,
+    /// One per part index, so a round wakes only its workers.
+    wake: Vec<Condvar>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -45,7 +47,16 @@ pub(super) struct Workers {
 impl Workers {
     /// `count` parts per run: the calling thread and `count - 1` workers.
     pub fn new(count: usize) -> Self {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            job: AtomicPtr::new(ptr::null_mut()),
+            round: AtomicU64::new(0),
+            left: AtomicUsize::new(0),
+            quit: AtomicBool::new(false),
+            panic: Mutex::new(None),
+            active: AtomicUsize::new(0),
+            sleep: Mutex::new(()),
+            wake: (0..count.max(1)).map(|_| Condvar::new()).collect(),
+        });
         let threads = (1..count.max(1))
             .filter_map(|i| {
                 let shared = shared.clone();
@@ -62,10 +73,12 @@ impl Workers {
         self.threads.len() + 1
     }
 
-    /// Calls `f` with each part index below `count`, part 0 on this thread,
-    /// and returns once every call has.
-    pub fn run<'a>(&self, f: &'a (dyn Fn(usize) + Sync + 'a)) {
-        if self.threads.is_empty() {
+    /// Calls `f` with each part index below `parts`, at most `count`, part
+    /// 0 on this thread, and returns once every call has. Workers past
+    /// `parts` stay asleep.
+    pub fn run<'a>(&self, parts: usize, f: &'a (dyn Fn(usize) + Sync + 'a)) {
+        let parts = parts.clamp(1, self.count());
+        if parts == 1 {
             f(0);
             return;
         }
@@ -75,10 +88,13 @@ impl Workers {
         let mut job =
             Job(unsafe { mem::transmute::<*const (dyn Fn(usize) + Sync + 'a), *const Task>(f) });
         sh.job.store(&raw mut job, Ordering::Release);
-        sh.left.store(self.threads.len(), Ordering::Release);
+        sh.left.store(parts - 1, Ordering::Release);
+        sh.active.store(parts, Ordering::Release);
         sh.round.fetch_add(1, Ordering::AcqRel);
         drop(lock(&sh.sleep));
-        sh.wake.notify_all();
+        for w in &sh.wake[1..parts] {
+            w.notify_one();
+        }
         let own = panic::catch_unwind(AssertUnwindSafe(|| f(0)));
         let mut spins = 0u32;
         while sh.left.load(Ordering::Acquire) > 0 {
@@ -103,48 +119,51 @@ impl Drop for Workers {
     fn drop(&mut self) {
         self.shared.quit.store(true, Ordering::Release);
         drop(lock(&self.shared.sleep));
-        self.shared.wake.notify_all();
+        for w in &self.shared.wake {
+            w.notify_one();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
 }
 
-/// Waits for a round after `seen`, and returns it, or `None` to quit.
-fn next_round(sh: &Shared, seen: u64) -> Option<u64> {
-    let start = Instant::now();
+fn work(sh: &Shared, part: usize) {
+    let mut seen = 0;
+    let mut idle = Instant::now();
     loop {
         if sh.quit.load(Ordering::Acquire) {
-            return None;
+            return;
         }
         let r = sh.round.load(Ordering::Acquire);
         if r != seen {
-            return Some(r);
+            seen = r;
+            if part < sh.active.load(Ordering::Acquire) {
+                run_part(sh, part);
+                idle = Instant::now();
+            }
+            continue;
         }
-        if start.elapsed() < SPIN {
+        if idle.elapsed() < SPIN {
             hint::spin_loop();
             continue;
         }
         let mut g = lock(&sh.sleep);
         while sh.round.load(Ordering::Acquire) == seen && !sh.quit.load(Ordering::Acquire) {
-            g = sh.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = sh.wake[part].wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
-fn work(sh: &Shared, part: usize) {
-    let mut seen = 0;
-    while let Some(r) = next_round(sh, seen) {
-        seen = r;
-        let job = sh.job.load(Ordering::Acquire);
-        // SAFETY: `run` keeps the job and its task alive until `left` reaches zero.
-        let failed = unsafe { job.as_ref() }
-            .and_then(|j| panic::catch_unwind(AssertUnwindSafe(|| unsafe { (*j.0)(part) })).err());
-        if let Some(p) = failed {
-            lock(&sh.panic).get_or_insert(p);
-        }
-        sh.left.fetch_sub(1, Ordering::AcqRel);
+fn run_part(sh: &Shared, part: usize) {
+    let job = sh.job.load(Ordering::Acquire);
+    // SAFETY: `run` keeps the job and its task alive until `left` reaches zero.
+    let failed = unsafe { job.as_ref() }
+        .and_then(|j| panic::catch_unwind(AssertUnwindSafe(|| unsafe { (*j.0)(part) })).err());
+    if let Some(p) = failed {
+        lock(&sh.panic).get_or_insert(p);
     }
+    sh.left.fetch_sub(1, Ordering::AcqRel);
 }
 
 #[cfg(test)]
@@ -159,10 +178,15 @@ mod tests {
             if round % 100 == 0 {
                 thread::sleep(SPIN * 2);
             }
-            w.run(&|i| {
+            w.run(1 + round % 4, &|i| {
                 hits[i].fetch_add(1, Ordering::Relaxed);
             });
         }
-        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1000));
+        let want = [1000, 750, 500, 250];
+        assert!(
+            hits.iter()
+                .zip(want)
+                .all(|(h, w)| h.load(Ordering::Relaxed) == w)
+        );
     }
 }

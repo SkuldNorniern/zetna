@@ -42,7 +42,9 @@ pub(super) const CPU_ROWS: usize = 16;
 /// Bytes copied to time the link from host slots to the device.
 const LINK_BYTES: u64 = 256 << 20;
 /// Most threads running host slot experts.
-const CPU_THREADS: usize = 8;
+const CPU_THREADS: usize = 64;
+/// Host expert passes timed per worker count while tuning.
+const TUNE_PASSES: usize = 6;
 
 struct Slot {
     tally: BufferHandle,
@@ -92,6 +94,61 @@ struct Scratch {
     gu_at: Vec<usize>,
     dn_at: Vec<usize>,
     act: Vec<f32>,
+    tune: Tune,
+}
+
+/// Runs of each worker count tried on the first host expert passes, to keep
+/// the one that runs the most routed pairs per second on this machine.
+#[derive(Default)]
+struct Tune {
+    /// Worker count, routed pairs and seconds of each count tried so far.
+    tried: Vec<(usize, f64, f64, usize)>,
+    picked: Option<usize>,
+}
+
+enum Tuning {
+    Trying,
+    /// Tuning just ended with this many routed pairs per second.
+    Picked(f64),
+    Done,
+}
+
+impl Tune {
+    /// The worker count for the next pass, of at most `max`.
+    fn parts(&mut self, max: usize) -> usize {
+        if let Some(p) = self.picked {
+            return p;
+        }
+        if self.tried.is_empty() {
+            let mut n = 1;
+            while n < max {
+                self.tried.push((n, 0.0, 0.0, 0));
+                n = if n < 4 { n * 2 } else { n + n / 2 };
+            }
+            self.tried.push((max, 0.0, 0.0, 0));
+        }
+        self.tried
+            .iter()
+            .find(|t| t.3 < TUNE_PASSES)
+            .map_or(max, |t| t.0)
+    }
+
+    fn record(&mut self, parts: usize, pairs: f64, secs: f64) -> Tuning {
+        if self.picked.is_some() {
+            return Tuning::Done;
+        }
+        if let Some(t) = self.tried.iter_mut().find(|t| t.0 == parts) {
+            (t.1, t.2, t.3) = (t.1 + pairs, t.2 + secs, t.3 + 1);
+        }
+        if self.tried.iter().any(|t| t.3 < TUNE_PASSES) {
+            return Tuning::Trying;
+        }
+        let rate = |t: &(usize, f64, f64, usize)| t.1 / t.2;
+        let best = self.tried.iter().map(rate).fold(0.0, f64::max);
+        let pick = self.tried.iter().find(|t| rate(t) >= 0.95 * best);
+        self.picked = pick.map(|t| t.0);
+        Tuning::Picked(pick.map_or(best, rate))
+    }
 }
 
 impl Tier {
@@ -197,7 +254,7 @@ impl Tier {
                 held: (0..held).collect(),
             });
         }
-        let threads = thread::available_parallelism().map_or(1, |n| n.get() / 2);
+        let threads = thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Some(Self {
             slots,
             bounce,
@@ -268,6 +325,7 @@ impl Tier {
         let (h, f, k) = (cut.hidden as usize, cut.ffn as usize, cut.top_k as usize);
         let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let sc = &mut *guard;
+        let parts = sc.tune.parts(self.workers.count());
         sc.pairs.clear();
         for (i, (&e, &w)) in ids.iter().zip(wts).enumerate() {
             if let Some(&at) = slot.at.get(e as usize)
@@ -303,21 +361,28 @@ impl Tier {
         let (pairs, groups, xq) = (&sc.pairs, &sc.groups, &sc.xq);
         sc.gu.resize(p * 2 * f, 0.0);
         let gu_at = &sc.gu_at;
-        spread(&self.workers, &mut sc.gu, 2 * f, gu_at, |g, units, y| {
-            let (first, count) = groups[g];
-            let inputs = refs(|i| &xq[pairs[first + i.min(count - 1)].1]);
-            let mut u = units.start;
-            let mut y = y;
-            while u < units.end {
-                let (j, r) = (u / f, u % f);
-                let take = (f - r).min(units.end - u);
-                let (now, rest) = y.split_at_mut(take * count);
-                let w = expert(j, pairs[first].0);
-                matmul(cut.types[j], w, r..r + take, &inputs[..count], now)?;
-                (u, y) = (u + take, rest);
-            }
-            Ok(())
-        })?;
+        spread(
+            &self.workers,
+            parts,
+            &mut sc.gu,
+            2 * f,
+            gu_at,
+            |g, units, y| {
+                let (first, count) = groups[g];
+                let inputs = refs(|i| &xq[pairs[first + i.min(count - 1)].1]);
+                let mut u = units.start;
+                let mut y = y;
+                while u < units.end {
+                    let (j, r) = (u / f, u % f);
+                    let take = (f - r).min(units.end - u);
+                    let (now, rest) = y.split_at_mut(take * count);
+                    let w = expert(j, pairs[first].0);
+                    matmul(cut.types[j], w, r..r + take, &inputs[..count], now)?;
+                    (u, y) = (u + take, rest);
+                }
+                Ok(())
+            },
+        )?;
         sc.aq.resize_with(p, Q8Row::default);
         sc.act.resize(f, 0.0);
         for (g, &(first, count)) in groups.iter().enumerate() {
@@ -332,7 +397,7 @@ impl Tier {
         let aq = &sc.aq;
         sc.dn.resize(p * h, 0.0);
         let dn_at = &sc.dn_at;
-        spread(&self.workers, &mut sc.dn, h, dn_at, |g, units, y| {
+        spread(&self.workers, parts, &mut sc.dn, h, dn_at, |g, units, y| {
             let (first, count) = groups[g];
             let inputs = refs(|i| &aq[first + i.min(count - 1)]);
             let w = expert(2, pairs[first].0);
@@ -347,12 +412,20 @@ impl Tier {
                 }
             }
         }
-        let done = p as f64 / start.elapsed().as_secs_f64();
-        let old = f64::from_bits(self.host_rate.load(Ordering::Relaxed));
-        let rate = if old.is_finite() {
-            0.75 * old + 0.25 * done
-        } else {
-            done
+        let secs = start.elapsed().as_secs_f64();
+        let rate = match sc.tune.record(parts, p as f64, secs) {
+            Tuning::Trying => f64::INFINITY,
+            Tuning::Picked(best) => {
+                eprintln!(
+                    "zetna: host experts run on {} threads, {best:.0} routed experts/s",
+                    sc.tune.picked.unwrap_or(parts)
+                );
+                best
+            }
+            Tuning::Done => {
+                let old = f64::from_bits(self.host_rate.load(Ordering::Relaxed));
+                0.75 * old + 0.25 * p as f64 / secs
+            }
         };
         self.host_rate.store(rate.to_bits(), Ordering::Relaxed);
         Ok(())
@@ -385,8 +458,8 @@ impl Tier {
         Ok(())
     }
 
-    /// GB/s the link moves host slot experts at, and the host threads that
-    /// run them instead, when the host can.
+    /// GB/s the link moves host slot experts at, and the most host threads
+    /// that run them instead, when the host can.
     pub fn host_path(&self) -> Option<(f64, usize)> {
         let bytes = self.slots.first()?.cold.map(|c| c.1 as usize);
         let gbs = self.link * expert_bytes(&bytes) / 1e9;
@@ -439,10 +512,11 @@ impl Tier {
 }
 
 /// Runs `f` over `per` units of each group whose values start at `at[g]`
-/// of `out`, split into one contiguous range of units per worker, with the
-/// group, its units and their values.
+/// of `out`, split into one contiguous range of units for each of `parts`
+/// workers, with the group, its units and their values.
 fn spread(
     workers: &Workers,
+    parts: usize,
     out: &mut [f32],
     per: usize,
     at: &[usize],
@@ -453,10 +527,11 @@ fn spread(
         Some(&a) => a + (u % per) * (at[u / per + 1] - a) / per,
         None => at[at.len() - 1],
     };
-    let share = units.div_ceil(workers.count()).max(1);
+    let parts = parts.clamp(1, workers.count());
+    let share = units.div_ceil(parts).max(1);
     let base = Parts(out.as_mut_ptr());
     let done = Mutex::new(Ok(()));
-    workers.run(&|i| {
+    workers.run(parts, &|i| {
         let (first, end) = ((i * share).min(units), ((i + 1) * share).min(units));
         let mut u = first;
         while u < end {
