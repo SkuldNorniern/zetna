@@ -74,17 +74,14 @@ let v = x[min(i, total - 1u)]
 
 /// Binds `{name}0..{name}{n - 1}` to the `n` little-endian words from even byte `at` of `w`.
 fn words(w: &str, at: &str, n: u32, name: &str) -> String {
-    let mut s = format!("let {name}_i = ({at}) / 4u\nlet {name}_m = (({at}) & 2u) != 0u\n");
+    let mut s = format!("let {name}_i = ({at}) / 4u\nlet {name}_h = (({at}) & 2u) / 2u\n");
     for k in 0..n {
         s += &format!("let {name}_r{k} = {w}[{name}_i + {k}u]\n");
     }
-    s += &format!(
-        "let {name}_r{n} = {w}[{name}_i + select({name}_m, {n}u, {}u)]\n",
-        n - 1
-    );
+    s += &format!("let {name}_r{n} = {w}[{name}_i + {}u + {name}_h]\n", n - 1);
     for k in 0..n {
         s += &format!(
-            "let {name}{k} = select({name}_m, ({name}_r{k} >> 16u) | ({name}_r{} << 16u), {name}_r{k})\n",
+            "let {name}{k} = funnel_shr({name}_r{}, {name}_r{k}, {name}_h * 16u)\n",
             k + 1
         );
     }
