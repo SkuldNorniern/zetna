@@ -9,6 +9,7 @@ mod moe;
 mod norm;
 mod ops;
 mod ple;
+mod qsa;
 mod quant;
 
 pub(super) use attention::*;
