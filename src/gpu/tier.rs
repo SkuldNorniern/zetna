@@ -7,7 +7,6 @@ use std::fs;
 use std::io;
 use std::mem;
 use std::ops::Range;
-use std::panic;
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -18,6 +17,7 @@ use zengpu::hal::{BufferHandle, GpuError};
 use super::GpuModelError;
 use super::layers::{Hot, Moe};
 use super::plan::{Cut, Gpu, Kernels, Plan};
+use super::workers::Workers;
 use crate::arch::Act;
 use crate::gguf::{GgufError, GgufFile};
 use crate::model::ModelError;
@@ -63,7 +63,7 @@ pub(super) struct Tier {
     bounce: Option<BufferHandle>,
     /// Reads from the model file that `fill` still has to run.
     pending: Vec<Job>,
-    threads: usize,
+    workers: Workers,
     scratch: Mutex<Scratch>,
 }
 
@@ -189,7 +189,7 @@ impl Tier {
             slots,
             bounce,
             pending: jobs,
-            threads: threads.clamp(1, CPU_THREADS),
+            workers: Workers::new(threads.clamp(1, CPU_THREADS)),
             scratch: Mutex::new(Scratch::default()),
         }))
     }
@@ -251,7 +251,7 @@ impl Tier {
         let bytes = slot.cold.map(|c| c.1 as usize);
         let (pairs, xq) = (&sc.pairs, &sc.xq);
         sc.gu.resize(p * 2 * f, 0.0);
-        spread(&mut sc.gu, self.threads, |start, part| {
+        spread(&self.workers, &mut sc.gu, |start, part| {
             each_run(start, part, f, |run, rows, y| {
                 let (row, at, _) = pairs[run / 2];
                 let j = run % 2;
@@ -270,7 +270,7 @@ impl Tier {
         }
         let aq = &sc.aq;
         sc.dn.resize(p * h, 0.0);
-        spread(&mut sc.dn, self.threads, |start, part| {
+        spread(&self.workers, &mut sc.dn, |start, part| {
             each_run(start, part, h, |run, rows, y| {
                 let at = pairs[run].1;
                 let w = &mats[2][at * bytes[2]..(at + 1) * bytes[2]];
@@ -332,32 +332,40 @@ impl Tier {
     }
 }
 
-/// Runs `f` on `threads` contiguous parts of `out`, each with the index in
-/// `out` it starts at.
+/// Runs `f` on one contiguous part of `out` per worker, each with the index
+/// in `out` it starts at.
 fn spread(
+    workers: &Workers,
     out: &mut [f32],
-    threads: usize,
     f: impl Fn(usize, &mut [f32]) -> Result<(), QuantError> + Sync,
 ) -> Result<(), QuantError> {
-    let per = out.len().div_ceil(threads).max(1);
-    thread::scope(|s| {
-        let mut parts = out.chunks_mut(per).enumerate();
-        let first = parts.next();
-        let mut held = [const { None }; CPU_THREADS];
-        for ((i, part), h) in parts.zip(&mut held) {
-            let f = &f;
-            *h = Some(s.spawn(move || f(i * per, part)));
+    let len = out.len();
+    let per = len.div_ceil(workers.count()).max(1);
+    let base = Parts(out.as_mut_ptr());
+    let done = Mutex::new(Ok(()));
+    workers.run(&|i| {
+        let start = (i * per).min(len);
+        let end = (start + per).min(len);
+        // SAFETY: each part index gets its own range of `out`, which outlives `run`.
+        let part = unsafe { slice::from_raw_parts_mut(base.at(start), end - start) };
+        if let Err(e) = f(start, part) {
+            *done.lock().unwrap_or_else(|p| p.into_inner()) = Err(e);
         }
-        let mut done = match first {
-            Some((_, part)) => f(0, part),
-            None => Ok(()),
-        };
-        for h in held.into_iter().flatten() {
-            let r = h.join().unwrap_or_else(|e| panic::resume_unwind(e));
-            done = done.and(r);
-        }
-        done
-    })
+    });
+    done.into_inner().unwrap_or_else(|p| p.into_inner())
+}
+
+/// `out` of `spread`, shared so each part index writes its own range.
+struct Parts(*mut f32);
+
+// SAFETY: parts write disjoint ranges.
+unsafe impl Sync for Parts {}
+
+impl Parts {
+    fn at(&self, i: usize) -> *mut f32 {
+        // SAFETY: `i` is at most the length of the slice this points into.
+        unsafe { self.0.add(i) }
+    }
 }
 
 /// Splits `part`, which starts at index `start` of runs of `len` values

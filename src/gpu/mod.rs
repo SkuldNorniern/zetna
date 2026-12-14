@@ -6,6 +6,7 @@ mod ngram;
 mod plan;
 mod stage;
 mod tier;
+mod workers;
 
 use std::str::FromStr;
 use std::{error, fmt};
