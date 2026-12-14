@@ -522,7 +522,10 @@ mod tests {
                 for file in fs::read_dir(model.path()).into_iter().flatten().flatten() {
                     let path = file.path();
                     let big = file.metadata().is_ok_and(|m| m.len() > 1 << 30);
-                    if path.extension().is_some_and(|e| e == "gguf") && big {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let later_part =
+                        name.is_some_and(|n| n.contains("-of-") && !n.contains("-00001-of-"));
+                    if path.extension().is_some_and(|e| e == "gguf") && big && !later_part {
                         let g = GgufFile::open(&path)
                             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                         assert!(g.architecture().is_some(), "{}", path.display());
