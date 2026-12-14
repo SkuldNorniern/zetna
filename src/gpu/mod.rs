@@ -5,6 +5,7 @@ mod lookup;
 mod ngram;
 mod plan;
 mod stage;
+mod tally;
 mod tier;
 mod workers;
 

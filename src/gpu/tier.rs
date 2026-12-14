@@ -19,6 +19,7 @@ use zengpu::hal::{BufferHandle, GpuError};
 use super::GpuModelError;
 use super::layers::{Hot, Moe};
 use super::plan::{Cut, Gpu, Kernels, Plan};
+use super::tally::Scores;
 use super::workers::Workers;
 use crate::arch::Act;
 use crate::gguf::{GgufError, GgufFile};
@@ -47,6 +48,8 @@ const CPU_THREADS: usize = 64;
 const TUNE_PASSES: usize = 6;
 
 struct Slot {
+    /// Block index of the layer in the model file.
+    block: u32,
     tally: BufferHandle,
     /// Host slots of the gate, up and down matrices and the bytes of one expert in each.
     cold: [(BufferHandle, u64); 3],
@@ -154,13 +157,14 @@ impl Tune {
 impl Tier {
     /// Device and host slots for the spilled layers of `moes`, which `fill`
     /// fills from `g`: the same device slot count in each layer, as many as
-    /// `budget` bytes hold, and host slots for the rest. `None` when no layer
-    /// spills.
+    /// `budget` bytes hold, and host slots for the rest. The device slots
+    /// go to the experts `saved` scores highest. `None` when no layer spills.
     pub fn new<'a>(
         gpu: &mut Gpu,
         g: &GgufFile,
         moes: impl Iterator<Item = &'a mut Moe>,
         budget: u64,
+        saved: &Scores,
     ) -> Result<Option<Self>, GpuModelError> {
         let mut found = Vec::new();
         for m in moes {
@@ -208,6 +212,15 @@ impl Tier {
         for (m, tally, mats) in found {
             let n = m.experts as usize;
             let held = count.min(n);
+            let score = saved
+                .iter()
+                .find(|(b, s)| *b == m.block && s.len() == n)
+                .map_or_else(|| vec![0.0; n], |(_, s)| s.clone());
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+            let (mut on, mut off) = (order[..held].to_vec(), order[held..].to_vec());
+            on.sort_unstable();
+            off.sort_unstable();
             let mut cold = [(tally, 0); 3];
             let mut hot = [tally; 3];
             for (j, &(t, bytes)) in mats.iter().enumerate() {
@@ -215,17 +228,18 @@ impl Tier {
                 if held > 0 {
                     hot[j] = gpu.buffer(held * bytes as usize)?;
                 }
-                jobs.extend(chunks(t, bytes, 0..held, hot[j]));
-                jobs.extend(chunks(t, bytes, held..n, host));
+                jobs.extend(chunks(t, bytes, &on, hot[j]));
+                jobs.extend(chunks(t, bytes, &off, host));
                 cold[j] = (host, bytes);
             }
             [m.gate.buf, m.up.buf, m.down.buf] = cold.map(|c| c.0);
-            let at: Vec<u32> = (0..n)
-                .map(|e| match e < held {
-                    true => e as u32,
-                    false => HOST_BIT | (e - held) as u32,
-                })
-                .collect();
+            let mut at = vec![0u32; n];
+            for (slot, &e) in on.iter().enumerate() {
+                at[e] = slot as u32;
+            }
+            for (slot, &e) in off.iter().enumerate() {
+                at[e] = HOST_BIT | slot as u32;
+            }
             m.hot = match held {
                 0 => None,
                 _ => {
@@ -241,6 +255,7 @@ impl Tier {
                 (len >= need).then_some((at.as_ptr() as usize, need))
             });
             slots.push(Slot {
+                block: m.block,
                 tally,
                 cold,
                 host: host
@@ -249,9 +264,9 @@ impl Tier {
                     .then(|| host.map(|h| h.unwrap_or_default())),
                 hot: m.hot,
                 seen: vec![0; n],
-                score: vec![0.0; n],
+                score,
                 at,
-                held: (0..held).collect(),
+                held: on,
             });
         }
         let threads = thread::available_parallelism().map_or(1, |n| n.get());
@@ -466,6 +481,14 @@ impl Tier {
         (self.cpu_ready() && gbs.is_finite()).then_some((gbs, self.workers.count()))
     }
 
+    /// Score of each expert of each layer, for the next load.
+    pub fn scores(&self) -> Scores {
+        self.slots
+            .iter()
+            .map(|s| (s.block, s.score.clone()))
+            .collect()
+    }
+
     /// Experts the device holds, and all experts.
     pub fn experts(&self) -> (usize, usize) {
         let all = self.slots.iter().map(|s| s.at.len()).sum();
@@ -608,22 +631,29 @@ struct Job {
     to: u64,
 }
 
-/// Jobs that copy experts `experts` of stacked tensor `t`, `bytes` each, to
-/// the start of `dst`.
-fn chunks(
-    t: usize,
-    bytes: u64,
-    experts: Range<usize>,
-    dst: BufferHandle,
-) -> impl Iterator<Item = Job> {
-    let step = (FILL_BYTES / bytes).max(1) as usize;
-    experts.clone().step_by(step).map(move |at| Job {
-        t,
-        from: at as u64 * bytes,
-        len: step.min(experts.end - at) * bytes as usize,
-        dst,
-        to: (at - experts.start) as u64 * bytes,
-    })
+/// Jobs that copy `experts`, ascending, of stacked tensor `t`, `bytes`
+/// each, to consecutive slots from the start of `dst`, one job per run of
+/// neighbouring experts of at most `FILL_BYTES`.
+fn chunks(t: usize, bytes: u64, experts: &[usize], dst: BufferHandle) -> Vec<Job> {
+    let most = (FILL_BYTES / bytes).max(1) as usize;
+    let mut jobs = Vec::new();
+    let mut slot = 0;
+    while slot < experts.len() {
+        let first = experts[slot];
+        let mut len = 1;
+        while len < most && experts.get(slot + len) == Some(&(first + len)) {
+            len += 1;
+        }
+        jobs.push(Job {
+            t,
+            from: first as u64 * bytes,
+            len: len * bytes as usize,
+            dst,
+            to: slot as u64 * bytes,
+        });
+        slot += len;
+    }
+    jobs
 }
 
 /// Runs `jobs`, reading ahead from the model file on `READERS` threads
@@ -843,6 +873,7 @@ mod tests {
     fn slot(experts: usize, slots: usize) -> Slot {
         let none = BufferHandle::from_parts(0, 0);
         Slot {
+            block: 0,
             tally: none,
             cold: [(none, 0); 3],
             host: None,

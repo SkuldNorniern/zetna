@@ -12,6 +12,7 @@ use super::layers::deltanet::spec_slot;
 use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
 use super::plan::{Gpu, Kernels, MAX_ROWS, PART_FLOATS, Plan, Weight};
+use super::tally::Scores;
 use super::tier::{CPU_ROWS, Tier};
 use crate::arch::{ArchSpec, Ffn, Mixer};
 use crate::gguf::GgmlType;
@@ -639,14 +640,19 @@ impl Stage {
 
     /// Gives the device memory left, but `keep` bytes, to copies of the
     /// experts routed to most, when the experts spill to host memory.
-    pub fn alloc_tier(&mut self, g: &GgufFile, keep: u64) -> Result<(), GpuModelError> {
+    pub fn alloc_tier(
+        &mut self,
+        g: &GgufFile,
+        keep: u64,
+        saved: &Scores,
+    ) -> Result<(), GpuModelError> {
         let budget = self.gpu.device.memory_budget().filter(|_| self.gpu.spill);
         let Some(b) = budget else { return Ok(()) };
         let free = b.budget.saturating_sub(b.usage).saturating_sub(keep);
         let blocks = self.mtp.as_mut().map(|m| &mut m.block);
         let moes = self.layers.iter_mut().chain(blocks);
         let moes = moes.filter_map(Layer::moe_mut);
-        self.tier = Tier::new(&mut self.gpu, g, moes, free)?;
+        self.tier = Tier::new(&mut self.gpu, g, moes, free, saved)?;
         Ok(())
     }
 

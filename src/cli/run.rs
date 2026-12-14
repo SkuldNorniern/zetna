@@ -73,6 +73,9 @@ fn run(path: &str, prompt: &str, max_tokens: usize, gpu: &GpuFlags) -> Result<()
             .next[0];
     }
     let decode = start.elapsed();
+    if let Err(e) = model.rebalance() {
+        eprintln!("zetna: expert rebalance failed: {e}");
+    }
     println!();
     eprintln!(
         "prefill {} tokens {:.1} tok/s, decode {generated} tokens {:.1} tok/s",

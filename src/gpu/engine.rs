@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use super::lookup::{self, remember};
 use super::ngram::HostNgram;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
 use super::stage::{Loc, Shape, Stage, ring_tokens};
+use super::tally;
 use super::tier::{CPU_ROWS, Tier};
 use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
@@ -120,6 +122,8 @@ impl FromStr for KvFormat {
 /// Sequences of one model sharing a paged KV pool, run over its layers
 /// split across devices.
 pub struct Engine {
+    /// Where the expert scores of a spilled model are kept between runs.
+    tally: Option<PathBuf>,
     pub spec: ArchSpec,
     stages: Vec<Stage>,
     ctx: usize,
@@ -519,13 +523,15 @@ impl Engine {
         for st in &mut stages {
             st.alloc_kv(pages)?;
         }
+        let tally_path = tally::path(g.path());
         if spill {
             // The device slots take all the memory left, so they also leave
             // room for the graphs the device records as it runs plans.
             let (mut on, mut all) = (0, 0);
+            let saved = tally_path.as_deref().map(tally::load).unwrap_or_default();
             for st in &mut stages {
                 let keep = st.gpu.device.memory_budget().map_or(0, |b| headroom(&b));
-                st.alloc_tier(g, 2 * keep)?;
+                st.alloc_tier(g, 2 * keep, &saved)?;
                 let (o, a) = st.tier.as_ref().map_or((0, 0), Tier::experts);
                 (on, all) = (on + o, all + a);
             }
@@ -549,6 +555,7 @@ impl Engine {
             .min()
             .map(|w| ring_tokens(&c) - w);
         let mut model = Self {
+            tally: tally_path.filter(|_| spill),
             spec: c,
             stages,
             ctx,
@@ -592,6 +599,10 @@ impl Engine {
             if let Some(tier) = &mut st.tier {
                 tier.rebalance(&st.gpu, &st.k)?;
             }
+        }
+        if let Some(path) = &self.tally {
+            let scores = self.stages.iter().filter_map(|s| s.tier.as_ref());
+            tally::save(path, &scores.flat_map(Tier::scores).collect());
         }
         Ok(())
     }
