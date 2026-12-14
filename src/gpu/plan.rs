@@ -430,6 +430,7 @@ pub(super) struct Kernels {
     norm_rope: PipelineHandle,
     post_add: PipelineHandle,
     scale: PipelineHandle,
+    gemv_f32: PipelineHandle,
     softcap: PipelineHandle,
     pub attn: PipelineHandle,
     pub combine: PipelineHandle,
@@ -666,6 +667,7 @@ impl Kernels {
             norm_rope: gpu.either(n, "norm_rope", 128, Zsl::Const(&kernels::NORM_ROPE))?,
             post_add: gpu.either(n, "post_add", 256, Zsl::Const(&kernels::POST_ADD))?,
             scale: gpu.either(n, "scale", 256, Zsl::Const(&kernels::SCALE))?,
+            gemv_f32: gpu.zsl(&kernels::GEMV_F32, 256)?,
             softcap: gpu.either(n, "softcap", 256, Zsl::Const(&kernels::SOFTCAP))?,
             attn: gpu.either(n, "attention", 128, Zsl::Text(kernels::attention(false)))?,
             combine: gpu.either(
@@ -890,6 +892,20 @@ impl<'a> Plan<'a> {
 
     fn matmul_group(&mut self, mats: &[(Weight, BufferHandle, u32)], x: BufferHandle, cols: u32) {
         let n = self.n;
+        if mats.iter().any(|m| m.0.ty == GgmlType::F32) {
+            for &(w, y, rows) in mats {
+                match w.ty {
+                    GgmlType::F32 => self.launch(
+                        self.k.gemv_f32,
+                        &[w.buf, x, y],
+                        vec![Scalar::U32(rows), Scalar::U32(cols)],
+                        [rows.div_ceil(8), n, 1],
+                    ),
+                    _ => self.matmul_group(&[(w, y, rows)], x, cols),
+                }
+            }
+            return;
+        }
         let m = self.k.mm(mats[0].0.ty);
         if let Some((gemm, xh)) = self.wide(mats[0].0.ty) {
             if self.packed != Some((x, cols, n, self.ops.len())) {
@@ -1474,6 +1490,69 @@ mod tests {
     use crate::gpu::layers::Hot;
     use crate::gpu::test_devices;
     use crate::gpu::tier::HOST_BIT;
+
+    /// `Plan::matmul` over f32 and q5_0 weights, through the grids it picks
+    /// for one row and for a few.
+    #[test]
+    fn matmul_matches_cpu_for_f32_and_q5_0() {
+        let Some((devices, _gpu)) = test_devices() else {
+            return;
+        };
+        let mut gpu = Gpu::new(devices[0].clone());
+        let k = Kernels::new(&mut gpu, &[GgmlType::Q5_0], &[]).unwrap();
+        let rows = 300usize;
+        let hb = gpu.buffer(16 * 2560 * 4).unwrap();
+        for (ty, cols) in [GgmlType::F32, GgmlType::Q5_0]
+            .into_iter()
+            .flat_map(|ty| [(ty, 320usize), (ty, 2560)])
+        {
+            let raw: Vec<u8> = match ty {
+                GgmlType::F32 => (0..rows * cols)
+                    .flat_map(|i| (((i * 7919) % 2003) as f32 / 1001.0 - 1.0).to_le_bytes())
+                    .collect(),
+                _ => (0..rows * cols / 32)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 22];
+                        blk[..2].copy_from_slice(&(0x2000u16 | (b as u16 & 0x3ff)).to_le_bytes());
+                        for (j, v) in blk[2..].iter_mut().enumerate() {
+                            *v = ((b * 131 + j * 37) % 251) as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            };
+            let mut w = vec![0f32; rows * cols];
+            dequantize(ty, &raw, &mut w).unwrap();
+            let wb = gpu.buffer(raw.len()).unwrap();
+            gpu.device.write_buffer(wb, 0, &raw).unwrap();
+            for n in [1usize, 4, 16] {
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|i| ((i * 31) % 257) as f32 / 128.0 - 1.0)
+                    .collect();
+                let xb = gpu.buffer(x.len() * 4).unwrap();
+                let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.device.write_buffer(xb, 0, &bytes).unwrap();
+                let yb = gpu.buffer(n * rows * 4).unwrap();
+                let mut p = Plan::new(&k, n as u32);
+                p.half = Some(hb);
+                p.matmul(Weight { buf: wb, ty }, xb, yb, rows as u32, cols as u32);
+                gpu.submit(&p.ops).unwrap();
+                let got = gpu.read_f32(yb, n * rows).unwrap();
+                for i in 0..n {
+                    for (r, wr) in w.chunks(cols).enumerate() {
+                        let xr = &x[i * cols..][..cols];
+                        let want: f32 = wr.iter().zip(xr).map(|(a, b)| a * b).sum();
+                        let mag: f32 = wr.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                        let g = got[i * rows + r];
+                        assert!(
+                            (g - want).abs() <= 2e-2 * mag + 1e-4,
+                            "{ty:?} cols {cols} n {n} [{i}][{r}]: {g} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// Bytes of the f16 scales in one block of an expert type.
     fn scale_bytes(ty: GgmlType) -> &'static [usize] {

@@ -245,6 +245,35 @@ pub(in crate::gpu) const POST_ADD: ZslShader = zsl!(
     }
 );
 
+/// `y[r] = W x[r]` for an f32 matrix of `rows` by `cols`: 32 lanes per output, 8 outputs per
+/// workgroup of 256, one input row per `group_id().y`.
+pub(in crate::gpu) const GEMV_F32: ZslShader = zsl!(
+    push P { rows: u32, cols: u32 }
+    @workgroup_size(256)
+    kernel gemv_f32(w: device buffer<f32>, x: device buffer<f32>, y: device mut buffer<f32>, p: P) {
+        let lane = local_id().x % 32u
+        let o = group_id().x * 8u + local_id().x / 32u
+        let live = o < p.rows
+        let wr = select(live, o, 0u) * p.cols
+        let xr = group_id().y * p.cols
+        let a: f32 = 0.0
+        for q in 0..(p.cols + 31u) / 32u {
+            let i = lane + q * 32u
+            if i < p.cols {
+                a = a + w[wr + i] * x[xr + i]
+            }
+        }
+        a = a + subgroup_shuffle_xor(a, 16u)
+        a = a + subgroup_shuffle_xor(a, 8u)
+        a = a + subgroup_shuffle_xor(a, 4u)
+        a = a + subgroup_shuffle_xor(a, 2u)
+        a = a + subgroup_shuffle_xor(a, 1u)
+        if live && lane == 0u {
+            y[group_id().y * p.rows + o] = a
+        }
+    }
+);
+
 pub(in crate::gpu) const SCALE: ZslShader = zsl!(
     push P { s: f32, n: u32 }
     @workgroup_size(256)
