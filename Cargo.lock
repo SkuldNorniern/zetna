@@ -563,12 +563,12 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "zen-window-handle"
 version = "0.1.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 
 [[package]]
 name = "zengpu"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "log",
  "zengpu-compute",
@@ -582,7 +582,7 @@ dependencies = [
 [[package]]
 name = "zengpu-compute"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "zengpu-hal",
  "zengpu-shader",
@@ -591,7 +591,7 @@ dependencies = [
 [[package]]
 name = "zengpu-cuda"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "cc",
  "log",
@@ -601,7 +601,7 @@ dependencies = [
 [[package]]
 name = "zengpu-hal"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "zen-window-handle",
 ]
@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "zengpu-hip"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "log",
  "zengpu-hal",
@@ -618,7 +618,7 @@ dependencies = [
 [[package]]
 name = "zengpu-shader"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "zengpu-hal",
  "zengpu-zsl",
@@ -628,12 +628,12 @@ dependencies = [
 [[package]]
 name = "zengpu-spv"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 
 [[package]]
 name = "zengpu-vulkan"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "ash",
  "log",
@@ -646,7 +646,7 @@ dependencies = [
 [[package]]
 name = "zengpu-zsl"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 dependencies = [
  "zengpu-zslc",
 ]
@@ -654,7 +654,7 @@ dependencies = [
 [[package]]
 name = "zengpu-zslc"
 version = "0.2.0"
-source = "git+https://github.com/SkuldNorniern/ZenGPU?rev=e95e33151c866fd516b895ca4f1eaae5197eb5d3#e95e33151c866fd516b895ca4f1eaae5197eb5d3"
+source = "git+https://github.com/SkuldNorniern/ZenGPU?branch=dev#1e9ea7cd84f868239e7a5b805c19ad925e23e0e2"
 
 [[package]]
 name = "zerocopy"
