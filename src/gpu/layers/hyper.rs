@@ -4,6 +4,7 @@ use super::super::GpuModelError;
 use super::super::engine::MAX_DRAFT;
 use super::super::plan::{Gpu, Plan, Weight, flat};
 use super::super::stage::Stage;
+use super::MixerKernels;
 use super::attention::bf16_proj;
 use super::deltanet::spec_slots;
 use crate::arch::{ArchSpec, Hyper, Ple};
@@ -11,45 +12,74 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 
 /// One hyper-connection mix: per-stream norm, a low-rank gate over all
-/// streams and, unless it feeds the head, each stream's injection logit.
+/// streams and, unless it feeds the head, each stream's injection logit,
+/// either as last rows of `down` or as its own `split` matrix.
 pub(in crate::gpu) struct Mix {
     norm: BufferHandle,
     down: Weight,
     up: Weight,
+    split: Option<Weight>,
     rank: u32,
     inject: u32,
 }
 
 impl Mix {
+    /// Loads `{prefix}norm`, `{prefix}up` and either `{prefix}down_inject`
+    /// or `{prefix}down` with an optional `{prefix}inject`.
     pub fn load(
         gpu: &mut Gpu,
         g: &GgufFile,
         h: &Hyper,
-        norm: &str,
-        down: &str,
-        up: &str,
+        prefix: &str,
     ) -> Result<Self, GpuModelError> {
-        let rows = g
-            .tensor(down)
-            .and_then(|t| t.dims.get(1).copied())
-            .ok_or_else(|| ModelError::Tensor {
-                name: down.to_string(),
-                expected: Vec::new(),
-            })?;
-        let inject = (rows as usize)
+        let joined = format!("{prefix}down_inject.weight");
+        let (down, split) = match g.tensor(&joined) {
+            Some(_) => (joined, None),
+            None => (
+                format!("{prefix}down.weight"),
+                Some(format!("{prefix}inject.weight")).filter(|n| g.tensor(n).is_some()),
+            ),
+        };
+        let rows_of = |name: &str| {
+            g.tensor(name)
+                .and_then(|t| t.dims.get(1).copied())
+                .ok_or_else(|| ModelError::Tensor {
+                    name: name.to_string(),
+                    expected: Vec::new(),
+                })
+        };
+        let rows = rows_of(&down)? as usize + split.as_deref().map_or(Ok(0), rows_of)? as usize;
+        let inject = rows
             .checked_sub(h.rank)
             .filter(|&k| k == 0 || k == h.streams)
             .ok_or_else(|| ModelError::Tensor {
-                name: down.to_string(),
+                name: down.clone(),
                 expected: vec![(h.rank + h.streams) as u64],
             })?;
         Ok(Self {
-            norm: gpu.upload_f32(g, norm)?,
-            down: gpu.upload(g, down)?,
-            up: gpu.upload(g, up)?,
+            norm: gpu.upload_f32(g, &format!("{prefix}norm.weight"))?,
+            down: gpu.upload_or_bf16(g, &down)?,
+            up: gpu.upload_or_bf16(g, &format!("{prefix}up.weight"))?,
+            split: split.map(|n| gpu.upload_or_bf16(g, &n)).transpose()?,
             rank: h.rank as u32,
             inject: inject as u32,
         })
+    }
+}
+
+/// `y = w x` for a quantized or bf16 `w`.
+fn proj(
+    p: &mut Plan<'_>,
+    mk: &MixerKernels,
+    w: Weight,
+    x: BufferHandle,
+    y: BufferHandle,
+    rows: u32,
+    cols: u32,
+) {
+    match w.ty {
+        GgmlType::Bf16 => bf16_proj(p, mk, w.buf, x, y, rows, cols),
+        _ => p.matmul(w, x, y, rows, cols),
     }
 }
 
@@ -114,8 +144,10 @@ impl Stage {
         let (s, mk, n) = (&self.s, &self.mk, p.n);
         let (h, st) = (c.hidden as u32, streams(c));
         let r = h * st;
-        let wide = m.rank + m.inject;
-        match p.q8_slot(m.down, r).filter(|_| h % 32 == 0) {
+        let joined = if m.split.is_some() { 0 } else { m.inject };
+        let wide = m.rank + joined;
+        let quant = m.down.ty != GgmlType::Bf16;
+        match p.q8_slot(m.down, r).filter(|_| quant && h % 32 == 0) {
             Some(xq) => {
                 p.launch(
                     p.k.group_rms_q8,
@@ -131,7 +163,7 @@ impl Stage {
                 );
                 p.set_packed(s.hcn, r);
             }
-            None if let Some(xh) = p.f16_slot(m.down) => {
+            None if let Some(xh) = p.f16_slot(m.down).filter(|_| quant) => {
                 p.launch(
                     mk.post_rms,
                     &[input, s.tmp, s.inj, m.norm, s.hcn, xh],
@@ -157,11 +189,16 @@ impl Stage {
                 );
             }
         }
-        p.matmul(m.down, s.hcn, s.hlo, wide, r);
+        proj(p, mk, m.down, s.hcn, s.hlo, wide, r);
         let scale = 1.0 / st as f32;
+        if let Some(w) = m.split {
+            proj(p, mk, w, s.hcn, s.inj, m.inject, r);
+            p.scale(s.inj, scale, n * m.inject);
+        }
+        let quant = m.up.ty != GgmlType::Bf16;
         match p
             .q8_slot(m.up, m.rank)
-            .filter(|_| m.rank.is_multiple_of(32))
+            .filter(|_| quant && m.rank.is_multiple_of(32))
         {
             Some(xq) => {
                 p.launch(
@@ -170,7 +207,7 @@ impl Stage {
                     vec![
                         Scalar::U32(n),
                         Scalar::U32(m.rank),
-                        Scalar::U32(m.inject),
+                        Scalar::U32(joined),
                         Scalar::F32(scale),
                     ],
                     flat(n * wide),
@@ -178,14 +215,14 @@ impl Stage {
                 p.set_packed(s.hlo2, m.rank);
             }
             None => {
-                let half = p.f16_slot(m.up);
+                let half = p.f16_slot(m.up).filter(|_| quant);
                 p.launch(
                     mk.hc_split,
                     &[s.hlo, s.hlo2, s.inj, half.unwrap_or(s.hlo2)],
                     vec![
                         Scalar::U32(n * wide),
                         Scalar::U32(m.rank),
-                        Scalar::U32(m.inject),
+                        Scalar::U32(joined),
                         Scalar::F32(scale),
                         Scalar::U32(u32::from(half.is_some())),
                     ],
@@ -196,7 +233,7 @@ impl Stage {
                 }
             }
         }
-        p.matmul(m.up, s.hlo2, s.hgate, r, m.rank);
+        proj(p, mk, m.up, s.hlo2, s.hgate, r, m.rank);
         p.launch(
             mk.hc_pre,
             &[s.hcn, s.hgate, s.normed],

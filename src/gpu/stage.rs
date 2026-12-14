@@ -250,15 +250,7 @@ impl Stage {
         };
         let hyper = |gpu: &mut Gpu, prefix: &str| -> Result<Option<Mix>, GpuModelError> {
             match &c.hyper {
-                Some(h) => Some(Mix::load(
-                    gpu,
-                    g,
-                    h,
-                    &format!("{prefix}norm.weight"),
-                    &format!("{prefix}down.weight"),
-                    &format!("{prefix}up.weight"),
-                ))
-                .transpose(),
+                Some(h) => Mix::load(gpu, g, h, prefix).map(Some),
                 None => Ok(None),
             }
         };

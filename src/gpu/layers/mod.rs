@@ -261,22 +261,8 @@ impl Layer {
         };
         let hyper = match &c.hyper {
             Some(h) => Some([
-                Mix::load(
-                    gpu,
-                    g,
-                    h,
-                    &name("hc_attn_norm.weight"),
-                    &name("hc_attn_down_inject.weight"),
-                    &name("hc_attn_up.weight"),
-                )?,
-                Mix::load(
-                    gpu,
-                    g,
-                    h,
-                    &name("hc_ffn_norm.weight"),
-                    &name("hc_ffn_down_inject.weight"),
-                    &name("hc_ffn_up.weight"),
-                )?,
+                Mix::load(gpu, g, h, &name("hc_attn_"))?,
+                Mix::load(gpu, g, h, &name("hc_ffn_"))?,
             ]),
             None => None,
         };
