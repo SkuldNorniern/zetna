@@ -17,9 +17,11 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
-use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
+#[cfg(any(feature = "hip", feature = "cuda", all(test, feature = "vulkan")))]
+use zengpu::hal::GpuInstance;
 #[cfg(any(feature = "hip", feature = "cuda"))]
-use zengpu::hal::{GpuInstance, WaitPolicy};
+use zengpu::hal::WaitPolicy;
+use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 
 #[cfg(test)]
 use crate::gguf::test_models;
@@ -27,10 +29,12 @@ use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
 #[cfg(feature = "cuda")]
 use zengpu::cuda::CudaInstance;
+#[cfg(all(test, feature = "vulkan"))]
+use zengpu::hal::AdapterRequest;
 #[cfg(feature = "hip")]
 use zengpu::hip::HipInstance;
-#[cfg(all(test, feature = "vulkan"))]
-use zengpu::{hal::AdapterRequest, vulkan::VulkanInstance};
+#[cfg(feature = "vulkan")]
+use zengpu::vulkan::VulkanInstance;
 
 pub use engine::{CHUNK, Decoded, Engine, Fill, HeadGpu, KvFormat, PAGE, Pick};
 pub use plan::{MAX_BATCH, MAX_ROWS};
@@ -140,8 +144,6 @@ pub enum OpenError {
     },
     /// A backend left out of this build.
     NotBuilt(Backend),
-    /// A backend zetna's kernels do not run on yet.
-    NotPorted(Backend),
 }
 
 impl fmt::Display for OpenError {
@@ -164,12 +166,6 @@ impl fmt::Display for OpenError {
                 "gpus {first} and {other} share no ready backend (see zetna device)"
             ),
             OpenError::NotBuilt(b) => write!(f, "{b} is not built into this binary"),
-            OpenError::NotPorted(b) => {
-                write!(
-                    f,
-                    "zetna kernels are not ported to {b} yet, use hip or cuda"
-                )
-            }
         }
     }
 }
@@ -197,48 +193,79 @@ pub fn open_devices() -> Result<Vec<Arc<dyn GpuDevice>>, GpuError> {
     }
 }
 
+/// A physical gpu as `zetna device` numbers it, with an adapter per backend that reaches it.
+struct Slot {
+    #[cfg_attr(not(feature = "vulkan"), expect(dead_code))]
+    pci: Option<String>,
+    adapters: Vec<(Backend, Box<dyn GpuAdapter>)>,
+}
+
+impl Slot {
+    fn has(&self, b: Backend) -> bool {
+        self.adapters.iter().any(|a| a.0 == b)
+    }
+
+    fn take(&mut self, b: Backend) -> Option<Box<dyn GpuAdapter>> {
+        let i = self.adapters.iter().position(|a| a.0 == b)?;
+        Some(self.adapters.swap_remove(i).1)
+    }
+}
+
 /// Opens the gpus at `pick`, in that order, numbered as `zetna device`
-/// lists them: HIP devices, then CUDA devices. `backend` `None` takes the
-/// backend of the picked gpus, or of the first gpu when `pick` is `None`,
-/// which then opens every gpu of that backend. Gpus left out are never
-/// opened and Vulkan is never probed.
+/// lists them: HIP devices, then CUDA devices, then Vulkan devices no
+/// other backend reaches. `backend` `None` takes the first backend of the
+/// first picked gpu, or of the first gpu when `pick` is `None`, which then
+/// opens every gpu with that backend. Vulkan is probed only when asked for
+/// or when no HIP or CUDA gpu exists.
 pub fn open_devices_picked(
     backend: Option<Backend>,
     pick: Option<&[usize]>,
 ) -> Result<Vec<Arc<dyn GpuDevice>>, OpenError> {
     match backend {
-        Some(b @ Backend::Vulkan) => return Err(OpenError::NotPorted(b)),
+        Some(b @ Backend::Vulkan) if !cfg!(feature = "vulkan") => {
+            return Err(OpenError::NotBuilt(b));
+        }
         Some(b @ Backend::Hip) if !cfg!(feature = "hip") => return Err(OpenError::NotBuilt(b)),
         Some(b @ Backend::Cuda) if !cfg!(feature = "cuda") => return Err(OpenError::NotBuilt(b)),
         _ => {}
     }
-    #[cfg_attr(not(any(feature = "hip", feature = "cuda")), allow(unused_mut))]
-    let mut gpus: Vec<(Backend, Option<Box<dyn GpuAdapter>>)> = Vec::new();
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    let mut gpus: Vec<Slot> = Vec::new();
     #[cfg(feature = "hip")]
-    let hip = HipInstance::with_wait(WAIT).ok();
-    #[cfg(feature = "hip")]
-    if let Some(inst) = &hip {
-        gpus.extend(
-            inst.enumerate_adapters()
-                .into_iter()
-                .map(|a| (Backend::Hip, Some(a))),
-        );
+    if let Ok(inst) = HipInstance::with_wait(WAIT) {
+        let infos = inst.device_infos();
+        for (i, a) in inst.enumerate_adapters().into_iter().enumerate() {
+            let pci = infos.get(i).map(|d| d.pci_bus_id.clone());
+            gpus.push(Slot {
+                pci: pci.filter(|p| !p.is_empty()),
+                adapters: vec![(Backend::Hip, a)],
+            });
+        }
     }
     #[cfg(feature = "cuda")]
-    let cuda = CudaInstance::with_wait(WAIT);
-    #[cfg(feature = "cuda")]
     gpus.extend(
-        cuda.enumerate_adapters()
+        CudaInstance::with_wait(WAIT)
+            .enumerate_adapters()
             .into_iter()
-            .map(|a| (Backend::Cuda, Some(a))),
+            .map(|a| Slot {
+                pci: None,
+                adapters: vec![(Backend::Cuda, a)],
+            }),
     );
+    #[cfg(feature = "vulkan")]
+    if backend == Some(Backend::Vulkan) || gpus.is_empty() {
+        add_vulkan(&mut gpus);
+    }
 
     let count = gpus.len();
+    let first_backend = |i: usize| gpus[i].adapters.first().map(|a| a.0);
     let order: Vec<usize> = match pick {
         Some(p) => p.to_vec(),
         None => {
-            let first = backend.or_else(|| gpus.first().map(|g| g.0));
-            (0..count).filter(|&i| Some(gpus[i].0) == first).collect()
+            let first = backend.or_else(|| (0..count).find_map(first_backend));
+            (0..count)
+                .filter(|&i| first.is_some_and(|b| gpus[i].has(b)))
+                .collect()
         }
     };
     if let Some(&index) = order.iter().find(|&&i| i >= count) {
@@ -247,8 +274,10 @@ pub fn open_devices_picked(
     let Some(&first) = order.first() else {
         return Ok(Vec::new());
     };
-    let chosen = backend.unwrap_or(gpus[first].0);
-    if let Some(&index) = order.iter().find(|&&i| gpus[i].0 != chosen) {
+    let Some(chosen) = backend.or_else(|| first_backend(first)) else {
+        return Ok(Vec::new());
+    };
+    if let Some(&index) = order.iter().find(|&&i| !gpus[i].has(chosen)) {
         return Err(match backend {
             Some(backend) => OpenError::WrongBackend { index, backend },
             None => OpenError::Mixed {
@@ -259,9 +288,34 @@ pub fn open_devices_picked(
     }
     order
         .into_iter()
-        .filter_map(|i| gpus[i].1.take())
+        .filter_map(|i| gpus[i].take(chosen))
         .map(|a| Ok(Arc::from(a.open(DeviceRequest::default())?)))
         .collect()
+}
+
+/// Adds each hardware Vulkan adapter to the gpu with its PCI address, or as
+/// a new gpu when no other backend reaches it.
+#[cfg(feature = "vulkan")]
+fn add_vulkan(gpus: &mut Vec<Slot>) {
+    use zengpu::hal::DeviceType;
+
+    let Ok(inst) = VulkanInstance::new() else {
+        return;
+    };
+    for a in inst.vulkan_adapters() {
+        if a.info().device_type == DeviceType::Cpu {
+            continue;
+        }
+        let pci = a.pci_bus_id();
+        let adapter: Box<dyn GpuAdapter> = Box::new(a);
+        match gpus.iter_mut().find(|g| pci.is_some() && g.pci == pci) {
+            Some(g) => g.adapters.push((Backend::Vulkan, adapter)),
+            None => gpus.push(Slot {
+                pci,
+                adapters: vec![(Backend::Vulkan, adapter)],
+            }),
+        }
+    }
 }
 
 #[cfg(test)]

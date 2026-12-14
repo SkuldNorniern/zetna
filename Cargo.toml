@@ -13,7 +13,7 @@ default = ["hip", "vulkan"]
 gpu = ["dep:zengpu", "zengpu/compute", "zengpu/zsl-runtime"]
 hip = ["gpu", "zengpu/hip"]
 cuda = ["gpu", "zengpu/cuda"]
-vulkan = ["dep:zengpu", "zengpu/vulkan"]
+vulkan = ["gpu", "zengpu/vulkan"]
 
 [dependencies]
 llguidance = "1.9.1"

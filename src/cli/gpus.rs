@@ -72,7 +72,7 @@ fn open(
 ) -> Result<Vec<Arc<dyn GpuDevice>>, CliError> {
     let devices = open_devices_picked(backend, pick).map_err(|e| match e {
         OpenError::Gpu(e) => CliError::Gpu(e),
-        e @ (OpenError::NotBuilt(_) | OpenError::NotPorted(_)) => CliError::Backend(e.to_string()),
+        e @ OpenError::NotBuilt(_) => CliError::Backend(e.to_string()),
         e => CliError::Device(e.to_string()),
     })?;
     if devices.is_empty() {

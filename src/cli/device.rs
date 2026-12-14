@@ -43,6 +43,8 @@ impl Gpu {
             Some("hip")
         } else if self.cuda {
             Some("cuda")
+        } else if self.vulkan {
+            Some("vulkan")
         } else {
             None
         }
@@ -57,7 +59,7 @@ impl Gpu {
             out.push("cuda ready".to_string());
         }
         if self.vulkan {
-            out.push("vulkan detected, kernels not ported".to_string());
+            out.push("vulkan ready".to_string());
         }
         out
     }
@@ -254,7 +256,7 @@ fn to_json(l: &Listing) -> Value {
                 "backends": {
                     "hip": g.hip,
                     "cuda": g.cuda.then_some("ready"),
-                    "vulkan": g.vulkan.then_some("not ported"),
+                    "vulkan": g.vulkan.then_some("ready"),
                 },
             })
         })
@@ -439,10 +441,7 @@ fn vulkan(l: &mut Listing) -> Vec<VulkanGpu> {
     let (state, detail) = if gpus.is_empty() {
         ("no gpus", String::new())
     } else {
-        (
-            "detected",
-            format!("{}, zetna kernels not ported", drivers.join(", ")),
-        )
+        ("ready", drivers.join(", "))
     };
     l.backends.push(BackendState {
         name: "vulkan",
