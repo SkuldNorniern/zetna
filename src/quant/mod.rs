@@ -6,7 +6,7 @@ use std::{error, fmt};
 
 use crate::gguf::GgmlType;
 
-pub use dot::{Q8Row, fast as fast_matvec, matvec};
+pub use dot::{Q8Row, fast as fast_matvec, matmul, matvec};
 pub use half::{bf16_to_f32, f16_to_f32};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

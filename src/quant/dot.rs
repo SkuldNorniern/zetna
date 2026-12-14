@@ -70,13 +70,29 @@ pub fn matvec(
     x: &Q8Row,
     y: &mut [f32],
 ) -> Result<(), QuantError> {
-    let cols = x.len();
+    matmul(ty, w, rows, &[x], y)
+}
+
+/// `y[(r - rows.start) * k + i] = W[r] . xs[i]` for rows `rows` of `w`, a
+/// matrix in `ty` of as many columns as each of the `k` inputs, reading each
+/// weight once for all of them.
+pub fn matmul(
+    ty: GgmlType,
+    w: &[u8],
+    rows: Range<usize>,
+    xs: &[&Q8Row],
+    y: &mut [f32],
+) -> Result<(), QuantError> {
+    let cols = xs.first().map_or(0, |x| x.len());
     let (elems, size) = (ty.block_elems() as usize, ty.block_bytes() as usize);
     let row = cols / elems * size;
+    let k = xs.len();
     if !supported(ty)
+        || k == 0
+        || xs.iter().any(|x| x.len() != cols)
         || !cols.is_multiple_of(elems.max(32))
         || rows.end * row > w.len()
-        || y.len() < rows.len()
+        || y.len() < rows.len() * k
     {
         return Err(QuantError::Length {
             ty,
@@ -85,34 +101,41 @@ pub fn matvec(
         });
     }
     let w = &w[rows.start * row..rows.end * row];
+    let y = &mut y[..rows.len() * k];
     if !fast(ty) {
         let mut deq = vec![0f32; cols];
-        for (y, wr) in y.iter_mut().zip(w.chunks_exact(row)) {
+        for (y, wr) in y.chunks_exact_mut(k).zip(w.chunks_exact(row)) {
             dequantize(ty, wr, &mut deq)?;
-            *y = deq.iter().zip(&x.raw).map(|(a, b)| a * b).sum();
+            for (y, x) in y.iter_mut().zip(xs) {
+                *y = deq.iter().zip(&x.raw).map(|(a, b)| a * b).sum();
+            }
         }
         return Ok(());
     }
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         // Safety: both target features were just detected on this CPU.
-        unsafe { rows_avx2(ty, w, row, x, y) };
+        unsafe { rows_avx2(ty, w, row, xs, y) };
         return Ok(());
     }
-    rows_any(ty, w, row, x, y);
+    rows_any(ty, w, row, xs, y);
     Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn rows_avx2(ty: GgmlType, w: &[u8], row: usize, x: &Q8Row, y: &mut [f32]) {
-    for (y, wr) in y.iter_mut().zip(w.chunks_exact(row)) {
-        *y = match ty {
-            GgmlType::Q8_0 => avx2::row_q8_0(wr, x),
-            GgmlType::Q5_0 => avx2::row_q5_0(wr, x),
-            GgmlType::Q4K => avx2::row_q4_k(wr, x),
-            _ => row_q6_k(wr, x),
-        };
+fn rows_avx2(ty: GgmlType, w: &[u8], row: usize, xs: &[&Q8Row], y: &mut [f32]) {
+    let k = xs.len();
+    for (y, wr) in y.chunks_exact_mut(k).zip(w.chunks_exact(row)) {
+        for (y, xs) in y.chunks_mut(4).zip(xs.chunks(4)) {
+            match xs {
+                [a] => y.copy_from_slice(&avx2::row(ty, wr, [*a])),
+                [a, b] => y.copy_from_slice(&avx2::row(ty, wr, [*a, *b])),
+                [a, b, c] => y.copy_from_slice(&avx2::row(ty, wr, [*a, *b, *c])),
+                [a, b, c, d] => y.copy_from_slice(&avx2::row(ty, wr, [*a, *b, *c, *d])),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -120,7 +143,18 @@ fn rows_avx2(ty: GgmlType, w: &[u8], row: usize, x: &Q8Row, y: &mut [f32]) {
 mod avx2 {
     use std::arch::x86_64::*;
 
-    use super::{Q8Row, f16_at, scale_min_k4};
+    use super::{Q8Row, f16_at, row_q6_k, scale_min_k4};
+    use crate::gguf::GgmlType;
+
+    #[target_feature(enable = "avx2,fma")]
+    pub fn row<const N: usize>(ty: GgmlType, w: &[u8], xs: [&Q8Row; N]) -> [f32; N] {
+        match ty {
+            GgmlType::Q8_0 => row_q8_0(w, xs),
+            GgmlType::Q5_0 => row_q5_0(w, xs),
+            GgmlType::Q4K => row_q4_k(w, xs),
+            _ => xs.map(|x| row_q6_k(w, x)),
+        }
+    }
 
     #[target_feature(enable = "avx2,fma")]
     fn hsum(v: __m256) -> f32 {
@@ -143,6 +177,11 @@ mod avx2 {
         unsafe { _mm256_loadu_si256(v.as_ptr().cast()) }
     }
 
+    #[target_feature(enable = "avx2,fma")]
+    fn block(x: &Q8Row, b: usize) -> __m256i {
+        load(&x.q[b * 32..b * 32 + 32])
+    }
+
     /// 0xFF in byte `i` where bit `i` of `bits` is set, else 0.
     #[target_feature(enable = "avx2,fma")]
     fn bit_bytes(bits: u32) -> __m256i {
@@ -160,23 +199,26 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub fn row_q8_0(w: &[u8], x: &Q8Row) -> f32 {
-        let mut acc = _mm256_setzero_ps();
+    fn row_q8_0<const N: usize>(w: &[u8], xs: [&Q8Row; N]) -> [f32; N] {
+        let mut acc = [_mm256_setzero_ps(); N];
         for (b, blk) in w.as_chunks::<34>().0.iter().enumerate() {
-            let (wq, xq) = (load(&blk[2..]), load(&x.q[b * 32..b * 32 + 32]));
-            let p = dot(_mm256_sign_epi8(wq, wq), _mm256_sign_epi8(xq, wq));
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16_at(blk, 0) * x.d[b]), p, acc);
+            let wq = load(&blk[2..]);
+            let (abs, d) = (_mm256_sign_epi8(wq, wq), f16_at(blk, 0));
+            for (a, x) in acc.iter_mut().zip(xs) {
+                let p = dot(abs, _mm256_sign_epi8(block(x, b), wq));
+                *a = _mm256_fmadd_ps(_mm256_set1_ps(d * x.d[b]), p, *a);
+            }
         }
-        hsum(acc)
+        acc.map(|a| hsum(a))
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub fn row_q5_0(w: &[u8], x: &Q8Row) -> f32 {
-        let mut acc = _mm256_setzero_ps();
-        let mut off = 0f32;
+    fn row_q5_0<const N: usize>(w: &[u8], xs: [&Q8Row; N]) -> [f32; N] {
+        let mut acc = [_mm256_setzero_ps(); N];
+        let mut off = [0f32; N];
         let low = _mm_set1_epi8(0x0F);
         for (b, blk) in w.as_chunks::<22>().0.iter().enumerate() {
-            let d = f16_at(blk, 0) * x.d[b];
+            let d = f16_at(blk, 0);
             let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
             // SAFETY: `blk[6..22]` is 16 bytes.
             let qs = unsafe { _mm_loadu_si128(blk[6..].as_ptr().cast()) };
@@ -186,17 +228,23 @@ mod avx2 {
             );
             let fifth = _mm256_and_si256(bit_bytes(qh), _mm256_set1_epi8(0x10));
             let q = _mm256_or_si256(nib, fifth);
-            let p = dot(q, load(&x.q[b * 32..b * 32 + 32]));
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), p, acc);
-            off += d * 16.0 * x.isum[b] as f32;
+            for ((a, o), x) in acc.iter_mut().zip(&mut off).zip(xs) {
+                let dx = d * x.d[b];
+                *a = _mm256_fmadd_ps(_mm256_set1_ps(dx), dot(q, block(x, b)), *a);
+                *o += dx * 16.0 * x.isum[b] as f32;
+            }
         }
-        hsum(acc) - off
+        let mut out = [0f32; N];
+        for ((y, a), o) in out.iter_mut().zip(acc).zip(off) {
+            *y = hsum(a) - o;
+        }
+        out
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub fn row_q4_k(w: &[u8], x: &Q8Row) -> f32 {
-        let mut acc = _mm256_setzero_ps();
-        let mut mins = 0f32;
+    fn row_q4_k<const N: usize>(w: &[u8], xs: [&Q8Row; N]) -> [f32; N] {
+        let mut acc = [_mm256_setzero_ps(); N];
+        let mut mins = [0f32; N];
         let low = _mm256_set1_epi8(0x0F);
         for (sb, blk) in w.as_chunks::<144>().0.iter().enumerate() {
             let (d, dmin) = (f16_at(blk, 0), f16_at(blk, 2));
@@ -211,25 +259,33 @@ mod avx2 {
                     let j = 2 * c + k;
                     let b = sb * 8 + j;
                     let (sc, m) = scale_min_k4(j, scales);
-                    let p = dot(q, load(&x.q[b * 32..b * 32 + 32]));
-                    acc = _mm256_fmadd_ps(_mm256_set1_ps(d * sc * x.d[b]), p, acc);
-                    mins += dmin * m * x.sum[b];
+                    for ((a, mn), x) in acc.iter_mut().zip(&mut mins).zip(xs) {
+                        let p = dot(q, block(x, b));
+                        *a = _mm256_fmadd_ps(_mm256_set1_ps(d * sc * x.d[b]), p, *a);
+                        *mn += dmin * m * x.sum[b];
+                    }
                 }
             }
         }
-        hsum(acc) - mins
+        let mut out = [0f32; N];
+        for ((y, a), m) in out.iter_mut().zip(acc).zip(mins) {
+            *y = hsum(a) - m;
+        }
+        out
     }
 }
 
 #[inline(always)]
-fn rows_any(ty: GgmlType, w: &[u8], row: usize, x: &Q8Row, y: &mut [f32]) {
-    for (y, wr) in y.iter_mut().zip(w.chunks_exact(row)) {
-        *y = match ty {
-            GgmlType::Q8_0 => row_q8_0(wr, x),
-            GgmlType::Q5_0 => row_q5_0(wr, x),
-            GgmlType::Q4K => row_q4_k(wr, x),
-            _ => row_q6_k(wr, x),
-        };
+fn rows_any(ty: GgmlType, w: &[u8], row: usize, xs: &[&Q8Row], y: &mut [f32]) {
+    for (y, wr) in y.chunks_exact_mut(xs.len()).zip(w.chunks_exact(row)) {
+        for (y, x) in y.iter_mut().zip(xs) {
+            *y = match ty {
+                GgmlType::Q8_0 => row_q8_0(wr, x),
+                GgmlType::Q5_0 => row_q5_0(wr, x),
+                GgmlType::Q4K => row_q4_k(wr, x),
+                _ => row_q6_k(wr, x),
+            };
+        }
     }
 }
 
@@ -387,7 +443,7 @@ mod tests {
             if fast(ty) {
                 let row = raw.len() / rows;
                 let mut plain = vec![0f32; rows - 4];
-                rows_any(ty, &raw[4 * row..], row, &xq, &mut plain);
+                rows_any(ty, &raw[4 * row..], row, &[&xq], &mut plain);
                 for (a, b) in y.iter().zip(&plain) {
                     assert!(
                         (a - b).abs() <= 1e-4 * a.abs().max(1.0),
@@ -404,6 +460,31 @@ mod tests {
                     (got - want).abs() <= 1e-4 * mag + 1e-5,
                     "{ty:?} row {r}: {got} vs {want}"
                 );
+            }
+        }
+        let others: Vec<Q8Row> = (1..5)
+            .map(|s| {
+                let mut q = Q8Row::default();
+                let v: Vec<f32> = x
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| v * (s + i % 3) as f32)
+                    .collect();
+                q.set(&v);
+                q
+            })
+            .collect();
+        let xs: Vec<&Q8Row> = [&xq].into_iter().chain(&others).collect();
+        for ty in [GgmlType::Q8_0, GgmlType::Q5_0, GgmlType::Q4K, GgmlType::Q6K] {
+            let raw = blocks(ty, rows * cols / ty.block_elems() as usize, 5);
+            let mut all = vec![0f32; rows * xs.len()];
+            matmul(ty, &raw, 0..rows, &xs, &mut all).unwrap();
+            for (i, x) in xs.iter().enumerate() {
+                let mut one = vec![0f32; rows];
+                matvec(ty, &raw, 0..rows, x, &mut one).unwrap();
+                for (r, &v) in one.iter().enumerate() {
+                    assert_eq!(all[r * xs.len() + i], v, "{ty:?} row {r} input {i}");
+                }
             }
         }
         let mut y = vec![0f32; 4];
