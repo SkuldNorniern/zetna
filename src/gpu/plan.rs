@@ -780,7 +780,7 @@ pub(super) const PART_FLOATS: u32 = 1 << 20;
 
 /// Bytes of one expert's `rows x cols` matrix in 256-weight blocks.
 pub(super) fn expert_bytes(ty: GgmlType, rows: u32, cols: u32) -> u32 {
-    rows * (cols / 256) * ty.block_bytes() as u32
+    rows * (cols / ty.block_elems() as u32) * ty.block_bytes() as u32
 }
 
 pub(super) fn flat(count: u32) -> [u32; 3] {
