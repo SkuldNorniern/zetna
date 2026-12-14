@@ -124,7 +124,7 @@ fn row_bytes(ty: GgmlType, chunks: &str) -> String {
 }
 
 /// `{w}`, `{y}`, `{rows}` and the first block of each of the three matrices a launch walks.
-const PICK: [(&str, &str, &str, &str, &str); 3] = [
+pub(super) const PICK: [(&str, &str, &str, &str, &str); 3] = [
     ("w0", "y0", "p.r0", "0u", "blk < b0"),
     ("w1", "y1", "p.r1", "b0", "blk >= b0 && blk < b0 + b1"),
     ("w2", "y2", "p.r2", "b0 + b1", "blk >= b0 + b1"),
@@ -354,7 +354,7 @@ let xr = select(xl, m0 + lr, 0u) * p.cols
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use zengpu::hal::Scalar;
 
     use super::{embed, gemm, gemv_silu, matvec};
@@ -364,7 +364,7 @@ mod tests {
     use crate::quant::dequantize;
 
     /// Random blocks of `ty` with every f16 scale small and finite.
-    fn blocks(ty: GgmlType, count: usize, seed: u32) -> Vec<u8> {
+    pub(in crate::gpu) fn blocks(ty: GgmlType, count: usize, seed: u32) -> Vec<u8> {
         let mut s = seed.wrapping_mul(2654435761) | 1;
         let mut next = || {
             s ^= s << 13;

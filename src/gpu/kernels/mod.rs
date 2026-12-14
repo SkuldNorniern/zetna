@@ -5,6 +5,7 @@ mod deltanet;
 mod gemm;
 mod head;
 mod hyper;
+mod int8;
 mod moe;
 mod norm;
 mod ops;
