@@ -16,14 +16,16 @@ mod quant;
 
 pub(super) use attention::*;
 pub(super) use deltanet::*;
-#[allow(unused_imports)]
 pub(super) use flash::*;
 pub(super) use gemm::*;
 pub(super) use head::*;
 pub(super) use hyper::*;
+pub(super) use int8::*;
 pub(super) use moe::*;
 pub(super) use norm::*;
+pub(super) use ops::*;
 pub(super) use ple::*;
+pub(super) use qsa::*;
 pub(super) use quant::*;
 
 pub(in crate::gpu) const HIP: &str = concat!(

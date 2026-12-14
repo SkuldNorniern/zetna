@@ -6,7 +6,6 @@ use zengpu::shader::{ZslShader, zsl};
 /// Stores `{v}` at element `{i}` of `xq` packed like `quantize_q8`: int8 blocks of 32, then each
 /// block's (scale, scale * sum) after the `{total}` bytes. Every lane runs it; `{live}` guards the
 /// stores, and a 32-lane group is either all live or all dead.
-#[cfg_attr(not(test), expect(dead_code))]
 fn q8_store(v: &str, i: &str, live: &str, total: &str) -> String {
     let max: String = [16, 8, 4, 2, 1]
         .map(|o| format!("qm = max(qm, subgroup_shuffle_xor(qm, {o}u))\n"))
@@ -36,7 +35,6 @@ xq[{total} + (({i}) / 32u) * 8u + ql] = i32((qw >> (8u * (ql % 4u))) & 255u)
 
 /// `y = act(gate) * up` over `count` elements, silu when `act` is 0 and tanh gelu otherwise; with
 /// `q8` also packed into `xq` like `quantize_q8`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn glu(q8: bool) -> String {
     let (xq, pack) = if q8 {
         (
@@ -70,7 +68,6 @@ y[i] = v
 /// Per group of `n` (one workgroup each): rms norm times row `group % wrap` of `w` into `out`
 /// and packed into `xq` over `total` elements. With `streams` > 0 the group first adds row
 /// `group / streams` of `b`, gated by 2 sigmoid(`inj[group]`), into `x`. `n` is a multiple of 32.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn group_rms_q8() -> String {
     format!(
         "push P {{ n: u32, wrap: u32, eps: f32, total: u32, streams: u32 }}
@@ -120,7 +117,6 @@ out[base + i] = v
 
 /// Splits each row of `rank + k` mix inputs, scaled: silu of the first `rank` into `lo`, also
 /// packed into `xq`, and the last `k` into `inj`. `rank` is a multiple of 32.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn hc_split_q8() -> String {
     format!(
         "push P {{ rows: u32, rank: u32, k: u32, scale: f32 }}
@@ -149,7 +145,6 @@ inj[t] = x[(t / p.k) * w + p.rank + t % p.k] * p.scale
 
 /// Per (row, head) of `d` dims: rms norm, times `w` when flags & 1, then neox rope over the first
 /// `rope` dims at the row's position, angles divided by `factors` when flags & 2. `d` <= 512.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const NORM_ROPE: ZslShader = zsl!(
     push P { d: u32, heads: u32, rope: u32, base: f32, eps: f32, flags: u32 }
     @workgroup_size(128)
@@ -209,7 +204,6 @@ pub(in crate::gpu) const NORM_ROPE: ZslShader = zsl!(
 
 /// Per row of `d`: `x = (x + rms(t) * wp) * scale[0]` (scale when flags & 1), then
 /// `normed = rms(x) * wn` when flags & 2.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const POST_ADD: ZslShader = zsl!(
     push P { d: u32, eps: f32, flags: u32 }
     @workgroup_size(256)
@@ -251,7 +245,6 @@ pub(in crate::gpu) const POST_ADD: ZslShader = zsl!(
     }
 );
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const SCALE: ZslShader = zsl!(
     push P { s: f32, n: u32 }
     @workgroup_size(256)
@@ -263,7 +256,6 @@ pub(in crate::gpu) const SCALE: ZslShader = zsl!(
     }
 );
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const SOFTCAP: ZslShader = zsl!(
     push P { cap: f32, n: u32 }
     @workgroup_size(256)

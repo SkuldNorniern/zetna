@@ -334,7 +334,8 @@ pub(super) struct Matmul {
 }
 
 pub(super) struct Kernels {
-    pub hip: ShaderHandle,
+    /// The native HIP module, on HIP devices only.
+    native: Option<ShaderHandle>,
     pub spread: u32,
     mm: HashMap<GgmlType, Matmul>,
     to_f16: PipelineHandle,
@@ -354,8 +355,9 @@ pub(super) struct Kernels {
     /// Prefill attention per cache format and head dim, and the query rows
     /// each block takes.
     prefill: Vec<(KvFormat, u32, PipelineHandle, u32)>,
-    /// Decode attention per cache format, head dim and query heads per block.
-    decode: Vec<(KvFormat, u32, u32, PipelineHandle)>,
+    /// Decode attention per cache format, head dim and query heads per block, and the form for
+    /// split launches when it differs (ZSL takes the split count as a last scalar).
+    decode: Vec<(KvFormat, u32, u32, PipelineHandle, Option<PipelineHandle>)>,
     /// Quantizing cache writers per format.
     store_q: Vec<(KvFormat, PipelineHandle)>,
     pub rms: PipelineHandle,
@@ -431,7 +433,17 @@ fn portable_matmuls(
                 gemv_rows: [r2?, r4?, r8?, r16?],
                 gemv_wmma: None,
                 gemv_silu: gpu.zsl_text(&kernels::gemv_silu(ty), 256)?,
-                gemv_q8: None,
+                gemv_q8: match ty {
+                    GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K => Some(
+                        Q8_ROWS
+                            .map(|r| gpu.zsl_text(&kernels::gemv_q8(ty, r), 256))
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()?
+                            .try_into()
+                            .map_err(|_| GpuError::Unsupported("gemv_q8 rows".into()))?,
+                    ),
+                    _ => None,
+                },
                 gemm: gpu.zsl_text(&kernels::gemm(ty), 256)?,
                 embed: gpu.zsl_text(&kernels::embed(ty), 256)?,
                 gemm_q: None,
@@ -441,70 +453,179 @@ fn portable_matmuls(
     Ok(mm)
 }
 
+/// A kernel's portable form: a `zsl!` const or ZSL text.
+enum Zsl<'a> {
+    Const(&'a ZslShader),
+    Text(String),
+}
+
+impl Gpu {
+    /// The native HIP entry `name` when `native` is set, else the ZSL kernel.
+    fn either(
+        &mut self,
+        native: Option<ShaderHandle>,
+        name: &str,
+        block: u32,
+        zsl: Zsl<'_>,
+    ) -> Result<PipelineHandle, GpuError> {
+        match (native, zsl) {
+            (Some(hip), _) => self.pipe(hip, name, block),
+            (None, Zsl::Const(z)) => self.zsl(z, block),
+            (None, Zsl::Text(t)) => self.zsl_text(&t, block),
+        }
+    }
+}
+
 impl Kernels {
-    /// Kernels for a model whose quantized weights are of `types`. HIP takes the native matmuls;
-    /// every other backend the ZSL ones, built only for `types`.
+    /// Kernels for a model whose quantized weights are of `types`. HIP takes the native kernels;
+    /// every other backend the ZSL ones, quant kernels built only for `types`.
     pub fn new(gpu: &mut Gpu, types: &[GgmlType]) -> Result<Self, GpuError> {
-        let hip = gpu.shader(kernels::HIP)?;
-        let mm = if gpu.device.backend() == BackendPreference::Hip {
-            native_matmuls(gpu, hip)?
-        } else {
-            portable_matmuls(gpu, types)?
+        let native = match gpu.device.backend() {
+            BackendPreference::Hip => Some(gpu.shader(kernels::HIP)?),
+            _ => None,
         };
+        let mm = match native {
+            Some(hip) => native_matmuls(gpu, hip)?,
+            None => portable_matmuls(gpu, types)?,
+        };
+        let caps = gpu.device.compute_caps();
         let (mut prefill, mut decode, mut store_q) = (Vec::new(), Vec::new(), Vec::new());
         for f in KvFormat::ALL {
             let t = f.tag();
             for (d, rows) in [(128, 64), (256, 64), (512, 32)] {
-                if let Ok(p) = gpu.pipe(hip, &format!("attention_wmma{t}_{d}"), 256) {
+                let pipe = match native {
+                    Some(hip) => gpu
+                        .pipe(hip, &format!("attention_wmma{t}_{d}"), 256)
+                        .ok()
+                        .map(|p| (p, rows)),
+                    None => match kernels::Tile::pick(d, &caps) {
+                        Some(tile) => Some((
+                            gpu.zsl_text(&kernels::attention_prefill(f, tile), 256)?,
+                            tile.rows(),
+                        )),
+                        None => None,
+                    },
+                };
+                if let Some((p, rows)) = pipe {
                     prefill.push((f, d, p, rows));
                 }
             }
             for (d, g) in [(128, 8), (256, 8), (256, 2), (512, 4)] {
-                let p = gpu.pipe(hip, &format!("attention_decode{t}_{d}_{g}"), 128)?;
-                decode.push((f, d, g, p));
+                let (p, split) = match native {
+                    Some(hip) => (
+                        gpu.pipe(hip, &format!("attention_decode{t}_{d}_{g}"), 128)?,
+                        None,
+                    ),
+                    None => (
+                        gpu.zsl_text(&kernels::attention_decode(d, g, f, false), 128)?,
+                        Some(gpu.zsl_text(&kernels::attention_decode(d, g, f, true), 128)?),
+                    ),
+                };
+                decode.push((f, d, g, p, split));
             }
-            if f != KvFormat::F16 {
-                store_q.push((f, gpu.pipe(hip, &format!("store_kv{t}"), 256)?));
+            if let Some(src) = kernels::store_kv(f) {
+                let name = format!("store_kv{t}");
+                store_q.push((f, gpu.either(native, &name, 256, Zsl::Text(src))?));
             }
         }
+        let moe_gemm = match native {
+            Some(hip) => gpu
+                .pipe(hip, "moe_gemm_q4_k", 128)
+                .ok()
+                .zip(gpu.pipe(hip, "moe_gemm_q6_k", 128).ok()),
+            None => {
+                let mut pair = |matrix: bool| -> Result<_, GpuError> {
+                    Ok((
+                        gpu.zsl_text(&kernels::moe_gemm(GgmlType::Q4K, matrix), 128)?,
+                        gpu.zsl_text(&kernels::moe_gemm(GgmlType::Q6K, matrix), 128)?,
+                    ))
+                };
+                Some(pair(true).or_else(|_| pair(false))?)
+            }
+        };
+        let n = native;
         Ok(Self {
             spread: gpu.spread,
-            hip,
+            native,
             mm,
             to_f16: gpu.zsl(&small::TO_F16, 256)?,
-            quantize_q8: gpu.pipe(hip, "quantize_q8", 256)?,
-            glu: gpu.pipe(hip, "glu", 256)?,
+            quantize_q8: gpu.either(n, "quantize_q8", 256, Zsl::Text(kernels::quantize_q8()))?,
+            glu: gpu.either(n, "glu", 256, Zsl::Text(kernels::glu(false)))?,
             glu_f16: gpu.zsl(&small::GLU_F16, 256)?,
-            glu_q8: gpu.pipe(hip, "glu_q8", 256)?,
-            group_rms_q8: gpu.pipe(hip, "group_rms_q8", 1024)?,
-            hc_split_q8: gpu.pipe(hip, "hc_split_q8", 256)?,
-            moe_gather_q8: gpu.pipe(hip, "moe_gather_q8", 256)?,
-            norm_rope: gpu.pipe(hip, "norm_rope", 128)?,
-            post_add: gpu.pipe(hip, "post_add", 256)?,
-            scale: gpu.pipe(hip, "scale", 256)?,
-            softcap: gpu.pipe(hip, "softcap", 256)?,
-            attn: gpu.pipe(hip, "attention", 128)?,
-            combine: gpu.pipe(hip, "attention_combine", 128)?,
+            glu_q8: gpu.either(n, "glu_q8", 256, Zsl::Text(kernels::glu(true)))?,
+            group_rms_q8: gpu.either(
+                n,
+                "group_rms_q8",
+                1024,
+                Zsl::Text(kernels::group_rms_q8()),
+            )?,
+            hc_split_q8: gpu.either(n, "hc_split_q8", 256, Zsl::Text(kernels::hc_split_q8()))?,
+            moe_gather_q8: gpu.either(
+                n,
+                "moe_gather_q8",
+                256,
+                Zsl::Text(kernels::moe_gather_q8()),
+            )?,
+            norm_rope: gpu.either(n, "norm_rope", 128, Zsl::Const(&kernels::NORM_ROPE))?,
+            post_add: gpu.either(n, "post_add", 256, Zsl::Const(&kernels::POST_ADD))?,
+            scale: gpu.either(n, "scale", 256, Zsl::Const(&kernels::SCALE))?,
+            softcap: gpu.either(n, "softcap", 256, Zsl::Const(&kernels::SOFTCAP))?,
+            attn: gpu.either(n, "attention", 128, Zsl::Text(kernels::attention(false)))?,
+            combine: gpu.either(
+                n,
+                "attention_combine",
+                128,
+                Zsl::Text(kernels::attention_combine()),
+            )?,
             prefill,
             decode,
             store_q,
             rms: gpu.zsl(&kernels::RMS_NORM, 256)?,
             add: gpu.zsl(&kernels::ADD, 256)?,
             store_kv: gpu.zsl(&kernels::STORE_KV, 256)?,
-            moe_logits: gpu.pipe(hip, "moe_logits", 256)?,
+            moe_logits: gpu.either(n, "moe_logits", 256, Zsl::Const(&kernels::MOE_LOGITS))?,
             f32_gemm: gpu.zsl(&kernels::F32_GEMM, 256)?,
             split_sum: gpu.zsl(&small::SUM_SLICES, 256)?,
-            moe_combine: gpu.pipe(hip, "moe_combine", 256)?,
-            moe_q4k: gpu.pipe(hip, "moe_gemv_q4_k", 256)?,
-            moe_q6k: gpu.pipe(hip, "moe_gemv_q6_k", 256)?,
-            moe_gemm: gpu
-                .pipe(hip, "moe_gemm_q4_k", 128)
-                .ok()
-                .zip(gpu.pipe(hip, "moe_gemm_q6_k", 128).ok()),
-            moe_gather_h: gpu.pipe(hip, "moe_gather_h", 256)?,
+            moe_combine: gpu.either(n, "moe_combine", 256, Zsl::Const(&kernels::MOE_COMBINE))?,
+            moe_q4k: gpu.either(
+                n,
+                "moe_gemv_q4_k",
+                256,
+                Zsl::Text(kernels::moe_gemv(GgmlType::Q4K)),
+            )?,
+            moe_q6k: gpu.either(
+                n,
+                "moe_gemv_q6_k",
+                256,
+                Zsl::Text(kernels::moe_gemv(GgmlType::Q6K)),
+            )?,
+            moe_gemm,
+            moe_gather_h: gpu.either(n, "moe_gather_h", 256, Zsl::Const(&kernels::MOE_GATHER_H))?,
             argmax: gpu.zsl(&kernels::ARGMAX, 256)?,
             add_rms: gpu.zsl(&kernels::ADD_RMS_NORM, 256)?,
         })
+    }
+
+    /// The native HIP entry `name` when the device runs native kernels, else the ZSL kernel.
+    pub fn pick(
+        &self,
+        gpu: &mut Gpu,
+        name: &str,
+        block: u32,
+        zsl: &ZslShader,
+    ) -> Result<PipelineHandle, GpuError> {
+        gpu.either(self.native, name, block, Zsl::Const(zsl))
+    }
+
+    /// [`Kernels::pick`] with ZSL text.
+    pub fn pick_text(
+        &self,
+        gpu: &mut Gpu,
+        name: &str,
+        block: u32,
+        zsl: String,
+    ) -> Result<PipelineHandle, GpuError> {
+        gpu.either(self.native, name, block, Zsl::Text(zsl))
     }
 
     /// Prefill attention over `format` rows for head dim `d` and the query
@@ -526,7 +647,12 @@ impl Kernels {
 
     /// Decode attention for head dim `d` serving `group` query heads per
     /// kv head, and the query heads each block takes.
-    pub fn decode(&self, d: u32, group: u32, format: KvFormat) -> (PipelineHandle, u32) {
+    pub fn decode(
+        &self,
+        d: u32,
+        group: u32,
+        format: KvFormat,
+    ) -> (PipelineHandle, u32, Option<PipelineHandle>) {
         let want = match d {
             512 => 4,
             256 if group <= 2 => 2,
@@ -536,7 +662,9 @@ impl Kernels {
         let first = table.clone().next().unwrap_or(&self.decode[0]);
         table
             .find(|e| e.1 == d && e.2 == want)
-            .map_or((first.3, first.2), |&(_, _, g, p)| (p, g))
+            .map_or((first.3, first.2, first.4), |&(_, _, g, p, split)| {
+                (p, g, split)
+            })
     }
 
     fn mm(&self, ty: GgmlType) -> &Matmul {

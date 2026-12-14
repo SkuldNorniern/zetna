@@ -5,7 +5,6 @@ use zengpu::shader::{ZslShader, zsl};
 
 /// `y[r] = W x[r]` for a bf16 matrix of `rows` by `cols`: 32 lanes per output, 8 outputs per
 /// workgroup of 256, one input row per `group_id().y`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const GEMV_BF16: ZslShader = zsl!(
     push P { rows: u32, cols: u32 }
     @workgroup_size(256)
@@ -35,7 +34,6 @@ pub(in crate::gpu) const GEMV_BF16: ZslShader = zsl!(
 );
 
 /// Writes each row's raw indexer key into its cache slot as f16.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const QSA_STORE: ZslShader = zsl!(
     push P { count: u32, dim: u32, maxp: u32 }
     @workgroup_size(256)
@@ -55,7 +53,6 @@ pub(in crate::gpu) const QSA_STORE: ZslShader = zsl!(
 /// `knorm` and roped over its first 64 dims at the block's first position, against each normed
 /// roped query head, rectified, summed over heads and scaled. 32 lanes per block, 8 blocks per
 /// workgroup, one row per `group_id().y`; rows that see at most `top` blocks are skipped.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const QSA_SCORE: ZslShader = zsl!(
     push P { maxp: u32, heads: u32, pools: u32, top: u32, base: f32, eps: f32 }
     @workgroup_size(256)
@@ -129,7 +126,6 @@ pub(in crate::gpu) const QSA_SCORE: ZslShader = zsl!(
 /// select over the scores' bits (all non-negative, so their bits order like their values). Ties
 /// at the threshold go to the lowest block indices, one of the outcomes the native kernel's
 /// atomic claim order allows. One workgroup of 256 per row; `score` is read as raw f32 bits.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const QSA_SELECT: ZslShader = zsl!(
     push P { pools: u32, words: u32, top: u32 }
     @workgroup_size(256)

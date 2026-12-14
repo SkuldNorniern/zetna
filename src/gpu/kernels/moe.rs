@@ -107,7 +107,6 @@ pub(in crate::gpu) const MOE_PLACE: ZslShader = zsl!(
 
 /// Router logits, a 32-lane group per expert and `group_id().y` the row, as `moe_logits`.
 /// Launch: `[x, router, logits]`, `(h, experts)`, 256 wide, grid `[experts / 8, n]`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const MOE_LOGITS: ZslShader = zsl!(
     push P { h: u32, experts: u32 }
     @workgroup_size(256)
@@ -149,7 +148,6 @@ pub(in crate::gpu) const MOE_LOGITS: ZslShader = zsl!(
 );
 
 /// The larger of `(v, vi)` and its xor partner at `off`, the lower index on ties.
-#[cfg_attr(not(test), expect(dead_code))]
 fn top_step(off: u32) -> String {
     format!(
         "let ov{off} = subgroup_shuffle_xor(v, {off}u)
@@ -165,7 +163,6 @@ vi = oi{off}
 /// Softmax over each row's router logits, then the `k` (at most 16) largest in order with their
 /// weights renormalized over the picks, as `moe_route`. Launch: `[logits, ids, wts]`,
 /// `(k, experts)`, `width` wide (experts rounded up to 32, at most 1024), a workgroup per row.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn moe_route(width: u32) -> String {
     let waves = width / 32;
     let tsum: String = [16, 8, 4, 2, 1]
@@ -257,7 +254,6 @@ wts[row * p.k + j] = vals[j] / total
 /// Sorts the pairs by expert into `order`, `pos` and `start`, laid out as `MOE_SCAN` and
 /// `MOE_PLACE` leave them, in one workgroup, as `moe_group`. Launch: `[ids, order, pos, start]`,
 /// `(pairs, experts)`, `width` wide (experts rounded up to 32, at most 1024), one workgroup.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn moe_group(width: u32) -> String {
     let steps = width.next_power_of_two().trailing_zeros();
     format!(
@@ -317,7 +313,6 @@ j = j + 1u
 
 /// The rows of `x` for the sorted pairs, quantized like `quantize_q8`, as `moe_gather_q8`.
 /// Launch: `[x, order, xq]`, `(pairs, k, h)`, 256 wide, one thread per element.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn moe_gather_q8() -> String {
     format!(
         "push P {{ pairs: u32, k: u32, h: u32 }}
@@ -335,13 +330,11 @@ let v = x[(order[ic / p.h] / p.k) * p.h + ic % p.h]
 }
 
 /// Pairs each expert gemv takes per pass, as `R` of `moe_gemv` in moe.hip.
-#[cfg_attr(not(test), expect(dead_code))]
 const PASS: u32 = 8;
 
 /// Expert `group_id().y` of the active list in `start` over its run of sorted int8 pairs in `xq`,
 /// as `moe_gemv_{type}`. Launch: `[w, xq, y, start]`, `(rows, cols, total, expert_bytes,
 /// experts)`, 256 wide, grid `[rows / (16 * (32 / span)), min(pairs, experts)]`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn moe_gemv(ty: GgmlType) -> String {
     let mut s = format!(
         "push P {{ rows: u32, cols: u32, total: u32, expert_bytes: u32, experts: u32 }}
@@ -383,7 +376,6 @@ let tw = p.total * p.cols / 4u
 
 /// Each row's `k` expert outputs, `dn` in sorted pair order, weighted by `wts` and summed, as
 /// `moe_combine`. Launch: `[dn, wts, pos, out]`, `(n, k, h)`, 256 wide, one thread per element.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const MOE_COMBINE: ZslShader = zsl!(
     push P { n: u32, k: u32, h: u32 }
     @workgroup_size(256)
@@ -403,7 +395,6 @@ pub(in crate::gpu) const MOE_COMBINE: ZslShader = zsl!(
 
 /// The rows of `x` for the sorted pairs as f16, as `moe_gather_h`. Launch: `[x, order, y]`,
 /// `(pairs, k, h)`, 256 wide, one thread per element.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) const MOE_GATHER_H: ZslShader = zsl!(
     push P { pairs: u32, k: u32, h: u32 }
     @workgroup_size(256)
@@ -417,7 +408,6 @@ pub(in crate::gpu) const MOE_GATHER_H: ZslShader = zsl!(
 
 /// ZSL that decodes Q4_K or Q6_K chunk `cc` (32 weights) of the row at byte `rb` of word buffer
 /// `w`, passing each weight's index and value to `store`.
-#[cfg_attr(not(test), expect(dead_code))]
 fn chunk_words(ty: GgmlType, store: impl Fn(u32, &str) -> String) -> String {
     let mut s = String::new();
     if ty == GgmlType::Q4K {
@@ -478,7 +468,6 @@ let qhs = 2u * qp
 /// has none; without it each thread sums four rows by four pairs in f32. Launch:
 /// `[w, x, y, start]`, `(rows, cols, expert_bytes, experts)`, 128 wide, grid
 /// `[rows / 64, min(pairs, experts)]`; `cols` a multiple of 64.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn moe_gemm(ty: GgmlType, matrix: bool) -> String {
     let (shared, a_store, b_store) = if matrix {
         (

@@ -256,7 +256,6 @@ const DECODE_PUSH: &str = "maxp: u32, heads: u32, group: u32, kv_stride: u32, sp
 /// splits]`. With `splits` the block writes its `(m, l, acc)` to `part` for
 /// [`attention_combine`] and takes the split count as one more scalar after `top`; without it
 /// the grid must have one split and the block writes `out`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn attention_decode(d: u32, g: u32, format: KvFormat, splits: bool) -> String {
     let (kb, vb) = bits(format);
     let v = d / 32;
@@ -400,7 +399,6 @@ let a = merge[mb + 2u + i] * sc0 + merge[mb + {ws}u + 2u + i] * sc1 + merge[mb +
 
 /// Merges the `splits` partial `(m, l, acc)` rows `attention_decode` or `attention` wrote to
 /// `part`. Buffers `part, out`; scalars `d, heads, splits`; block 128; grid `[heads, rows, 1]`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn attention_combine() -> String {
     let mut z = Zsl::new();
     z.line(&format!(
@@ -469,7 +467,6 @@ out[(r * p.heads + h) * p.d + i] = a * inv
 /// kv_stride, split, scale, window, ring, first, words, top`; grid `[heads, rows, splits]`; `d` at
 /// most 512. With `splits` the block writes `part` for [`attention_combine`] and takes the split
 /// count as one more scalar after `top`; without it the grid must have one split.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn attention(splits: bool) -> String {
     let mut z = Zsl::new();
     z.line(&format!(
@@ -590,7 +587,6 @@ impl Tile {
     /// shape does not fit the kernel: `d` a multiple of 32 up to 512, `keys` a power of two from
     /// 4 to 32, `rows` a multiple of 8; on matrix units both multiples of 16 with the 16x16 score
     /// and output fragments spread evenly over 8 waves.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn new(d: u32, rows: u32, keys: u32, mma: bool) -> Option<Self> {
         let t = Self {
             d,
@@ -625,7 +621,6 @@ impl Tile {
 
     /// The largest tile for head dim `d` whose shared memory `caps` has, on matrix units when
     /// it has 16x16x16 f16 ones on 32-lane subgroups.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn pick(d: u32, caps: &ComputeCaps) -> Option<Self> {
         let mma = caps.mma.iter().any(|s| {
             (s.m, s.n, s.k, s.a, s.b, s.acc, s.subgroup)
@@ -662,7 +657,6 @@ impl Tile {
     }
 
     /// Query rows per block: the grid is `[heads, ceil(n / rows), 1]`.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn rows(self) -> u32 {
         self.rows
     }
@@ -686,7 +680,6 @@ const PREFILL_PUSH: &str = "toff: u32, pos0: u32, n: u32, heads: u32, group: u32
 ///
 /// Buffers `q, keys, values, out, table, keep`; scalars `toff, pos0, n, heads, group, kv_stride,
 /// scale, window, ring, first, words, top`; grid `[heads, ceil(n / tile.rows()), 1]`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn attention_prefill(format: KvFormat, tile: Tile) -> String {
     let (kb, vb) = bits(format);
     let Tile {
@@ -1071,7 +1064,6 @@ let ev{i} = frag_get(oa{i}, e)"
 /// thread per (token, 32-value group), keys rotated by the 32-point Hadamard transform, int4
 /// values too. Buffers `k, v, kc, vc, meta, table`; scalars `count, kvd, maxp, ring` with `count`
 /// the groups; block 256; grid `ceil(count / 256)`. `None` for f16.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(in crate::gpu) fn store_kv(format: KvFormat) -> Option<String> {
     let (kb, vb) = bits(format);
     if kb == 16 {

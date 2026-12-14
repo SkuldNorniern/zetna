@@ -60,8 +60,8 @@ impl MixerKernels {
         let moe = match experts {
             0 => None,
             _ => Some(MoeKernels {
-                route: gpu.pipe(k.hip, "moe_route", threads)?,
-                group: gpu.pipe(k.hip, "moe_group", threads)?,
+                route: k.pick_text(gpu, "moe_route", threads, kernels::moe_route(threads))?,
+                group: k.pick_text(gpu, "moe_group", threads, kernels::moe_group(threads))?,
                 count: gpu.zsl(&kernels::MOE_COUNT, 256)?,
                 scan: gpu.zsl(&kernels::MOE_SCAN, 1024)?,
                 place: gpu.zsl(&kernels::MOE_PLACE, 256)?,
@@ -86,11 +86,11 @@ impl MixerKernels {
             shared_gate: gpu.zsl(&kernels::SHARED_GATE, 256)?,
             ple_gate: gpu.zsl(&kernels::PLE_GATE, 256)?,
             ple_conv: gpu.zsl(&kernels::PLE_CONV, 256)?,
-            gemv_bf16: gpu.pipe(k.hip, "gemv_bf16", 256)?,
+            gemv_bf16: k.pick(gpu, "gemv_bf16", 256, &kernels::GEMV_BF16)?,
             gemm_bf16: gpu.zsl(&kernels::BF16_GEMM, 256)?,
-            qsa_store: gpu.pipe(k.hip, "qsa_store", 256)?,
-            qsa_score: gpu.pipe(k.hip, "qsa_score", 256)?,
-            qsa_select: gpu.pipe(k.hip, "qsa_select", 256)?,
+            qsa_store: k.pick(gpu, "qsa_store", 256, &kernels::QSA_STORE)?,
+            qsa_score: k.pick(gpu, "qsa_score", 256, &kernels::QSA_SCORE)?,
+            qsa_select: k.pick(gpu, "qsa_select", 256, &kernels::QSA_SELECT)?,
         })
     }
 }

@@ -372,7 +372,7 @@ pub(in crate::gpu) fn attention(
         let most = per.clamp(1, k.spread);
         let split = span.div_ceil(most).next_multiple_of(32).max(32);
         let splits = span.div_ceil(split);
-        let (pipe, g) = k.decode(a.d, a.group, a.format);
+        let (pipe, g, split_pipe) = k.decode(a.d, a.group, a.format);
         let mut scalars = vec![
             Scalar::U32(a.maxp),
             Scalar::U32(a.heads),
@@ -383,6 +383,13 @@ pub(in crate::gpu) fn attention(
         ];
         scalars.extend(tail);
         scalars.extend(sel);
+        let pipe = match split_pipe.filter(|_| splits > 1) {
+            Some(sp) => {
+                scalars.push(Scalar::U32(splits));
+                sp
+            }
+            None => pipe,
+        };
         p.launch(
             pipe,
             &[q, keys, values, out, part, meta, table, keep],

@@ -4,7 +4,6 @@
 //! The int8 buffer `xq` is bound as words: `n * cols` int8 values, then a `(scale, scale * sum)`
 //! f32 pair per block of 32. Weights are bound as words too; every block field read here sits at
 //! an even byte offset.
-#![cfg_attr(not(test), expect(dead_code))]
 
 use super::quant::PICK;
 use crate::gguf::GgmlType;
