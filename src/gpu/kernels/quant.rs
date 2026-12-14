@@ -186,7 +186,7 @@ let n = {nv}
         m = per - 1,
     );
     for (w, y, rows, first, test) in PICK {
-        s += &format!("if {test} {{\nlet row0 = (blk - {first}) * {per}u + g * {wide}u\n");
+        s += &format!("if {test} {{\nlet row0 = (blk - ({first})) * {per}u + g * {wide}u\n");
         for k in 0..wide {
             s += &format!(
                 "let live{k} = row0 + {k}u < {rows}\nlet rb{k} = select(live{k}, row0 + {k}u, 0u) * {stride}\n"
@@ -307,7 +307,7 @@ let chunks = p.cols / 32u
     for (w, y, rows, first, test) in PICK {
         s += &format!(
             "if {test} {{
-let o0 = (blk - {first}) * 64u
+let o0 = (blk - ({first})) * 64u
 let wl = o0 + lr < {rows}
 let rb = select(wl, o0 + lr, 0u) * {stride}
 let xl = m0 + lr < p.n
@@ -411,6 +411,7 @@ pub(super) mod tests {
                 &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
             );
             let yb = gpu.buffer(n * rows * 4).unwrap();
+            let spare = gpu.buffer(n * rows * 4).unwrap();
             for (seed, (ty, tname)) in QUANTS.into_iter().enumerate() {
                 let raw = blocks(ty, rows * cols / ty.block_elems() as usize, seed as u32 + 1);
                 let mut w = vec![0f32; rows * cols];
@@ -447,8 +448,8 @@ pub(super) mod tests {
                     wb.index(),
                     wb.index(),
                     xb.index(),
-                    yb.index(),
-                    yb.index(),
+                    spare.index(),
+                    spare.index(),
                     yb.index(),
                 ];
                 let rows_of = |m: usize| -> Vec<f32> {
@@ -463,8 +464,8 @@ pub(super) mod tests {
                     "gemv",
                     matvec(ty, 1, 1, false),
                     pick.clone(),
-                    vec![r, 0, 0, cols as u32],
-                    [r.div_ceil(8), 1, 1],
+                    vec![r, r, r, cols as u32],
+                    [3 * r.div_ceil(8), 1, 1],
                     rows_of(1),
                 );
                 check(
@@ -472,8 +473,8 @@ pub(super) mod tests {
                     "rows",
                     matvec(ty, 4, 4, true),
                     pick.clone(),
-                    vec![r, 0, 0, 3, cols as u32],
-                    [r.div_ceil(32), 1, 1],
+                    vec![r, r, r, 3, cols as u32],
+                    [3 * r.div_ceil(32), 1, 1],
                     rows_of(3),
                 );
                 check(
@@ -481,8 +482,8 @@ pub(super) mod tests {
                     "gemm",
                     gemm(ty),
                     pick.clone(),
-                    vec![r, 0, 0, n as u32, cols as u32],
-                    [r.div_ceil(64), (n as u32).div_ceil(64), 1],
+                    vec![r, r, r, n as u32, cols as u32],
+                    [3 * r.div_ceil(64), (n as u32).div_ceil(64), 1],
                     rows_of(n),
                 );
                 let act: Vec<f32> = x[..cols]

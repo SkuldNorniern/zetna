@@ -347,7 +347,7 @@ let tw = n * p.cols / 4u
     }
     for (w, y, rows, first, test) in PICK {
         s += &format!(
-            "if {test} {{\nlet row0 = (((blk - {first}) * 8u + g) * perl + sub) * {WIDE}u\n"
+            "if {test} {{\nlet row0 = (((blk - ({first})) * 8u + g) * perl + sub) * {WIDE}u\n"
         );
         for k in 0..WIDE {
             s += &format!("let rb{k} = min(row0 + {k}u, {rows} - 1u) * stride\n");
