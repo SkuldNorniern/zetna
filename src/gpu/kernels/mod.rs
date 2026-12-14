@@ -2,6 +2,7 @@
 
 mod attention;
 mod deltanet;
+mod flash;
 mod gemm;
 mod head;
 mod hyper;
@@ -15,6 +16,8 @@ mod quant;
 
 pub(super) use attention::*;
 pub(super) use deltanet::*;
+#[allow(unused_imports)]
+pub(super) use flash::*;
 pub(super) use gemm::*;
 pub(super) use head::*;
 pub(super) use hyper::*;
