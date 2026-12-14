@@ -316,9 +316,14 @@ pub struct Fill<'a> {
 
 /// Bytes of the tensors whose names start with `prefix`.
 fn tensor_bytes(g: &GgufFile, prefix: &str) -> u64 {
+    tensor_bytes_of(g, prefix, "")
+}
+
+/// Bytes of the tensors named `prefix...` that also hold `part`.
+fn tensor_bytes_of(g: &GgufFile, prefix: &str, part: &str) -> u64 {
     g.tensors
         .iter()
-        .filter(|t| t.name.starts_with(prefix))
+        .filter(|t| t.name.starts_with(prefix) && t.name.contains(part))
         .map(|t| t.size)
         .sum()
 }
@@ -429,6 +434,15 @@ impl Engine {
             HeadGpu::Last => extra[count - 1] = head_bytes + mtp_bytes,
             _ => {}
         }
+        // Weights too big for the devices keep the experts in host memory and
+        // copies of the busiest on each device, so the layers split by the rest.
+        let spill = need.saturating_add(need / 10) > weights.iter().sum::<u64>();
+        let layer_bytes: Vec<u64> = match spill {
+            true => (0..blocks)
+                .map(|i| layer_bytes[i] - tensor_bytes_of(g, &format!("blk.{i}."), "_exps."))
+                .collect(),
+            false => layer_bytes,
+        };
         let starts = split_points(&layer_bytes, &extra, &weights);
         let mut loads = stage_loads(&layer_bytes, &starts, mtp_bytes);
         let cut = match place {
@@ -445,9 +459,6 @@ impl Engine {
             place.as_str(),
             c.vocab
         );
-        // One device too small for the weights keeps the expert tensors in
-        // host memory and only the busiest experts on the device.
-        let spill = count == 1 && need.saturating_add(need / 10) > weights[0];
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
             let end = starts.get(si + 1).copied().unwrap_or(blocks);
@@ -509,16 +520,16 @@ impl Engine {
             st.alloc_kv(pages)?;
         }
         if spill {
-            // The expert copies take all the memory left, so they also leave
+            // The device slots take all the memory left, so they also leave
             // room for the graphs the device records as it runs plans.
-            let st = &mut stages[0];
-            let keep = st.gpu.device.memory_budget().map_or(0, |b| headroom(&b));
-            st.alloc_tier(2 * keep)?;
-            if let Some((on, all)) = st.tier.as_ref().map(Tier::experts) {
-                eprintln!(
-                    "zetna: experts spill to host memory, the gpu holds copies of {on} of {all}"
-                );
+            let (mut on, mut all) = (0, 0);
+            for st in &mut stages {
+                let keep = st.gpu.device.memory_budget().map_or(0, |b| headroom(&b));
+                st.alloc_tier(g, 2 * keep)?;
+                let (o, a) = st.tier.as_ref().map_or((0, 0), Tier::experts);
+                (on, all) = (on + o, all + a);
             }
+            eprintln!("zetna: experts spill to host memory, the gpus hold {on} of {all}");
         }
         let recurrent = c.recurrent();
         let c_ple = c.ple.clone();

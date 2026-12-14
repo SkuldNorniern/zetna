@@ -332,11 +332,11 @@ let v = x[(order[ic / p.h] / p.k) * p.h + ic % p.h]
 /// Pairs each expert gemv takes per pass, as `R` of `moe_gemv` in moe.hip.
 const PASS: u32 = 8;
 
-/// `map` entry of an expert without a slot in `hot`.
-const NO_SLOT: &str = "4294967295u";
+/// Bit of a `map` entry whose slot is in `w`, not `hot`, as `HOST` in moe.hip.
+const HOST: &str = "2147483648u";
 
 /// Expert `group_id().y` of the active list in `start` over its run of sorted int8 pairs in `xq`,
-/// read from slot `map[expert]` of `hot` when `mapped` is set and it has one, as
+/// read from slot `map[expert]` of `hot`, or of `w` with `HOST` set, when `mapped` is set, as
 /// `moe_gemv_{type}`. Launch: `[w, xq, y, start, hot, map]`, `(rows, cols, total, expert_bytes,
 /// experts, mapped)`, 256 wide, grid `[rows / (16 * (32 / span)), min(pairs, experts)]`.
 pub(in crate::gpu) fn moe_gemv(ty: GgmlType) -> String {
@@ -349,9 +349,8 @@ let act = gy < start[p.experts + 1u]
 let e = select(act, start[p.experts + 2u + gy], 0u)
 let s0 = start[e]
 let c = select(act, start[e + 1u] - s0, 0u)
-let slot = select(p.mapped != 0u, map[e], {NO_SLOT})
-let cold = slot == {NO_SLOT}
-let base = select(cold, e, slot) * p.expert_bytes
+let slot = select(p.mapped != 0u, map[e], e | {HOST})
+let base = (slot & 2147483647u) * p.expert_bytes
 let row0 = ((group_id().x * 8u + g) * perl + sub) * {WIDE}u
 let tw = p.total * p.cols / 4u
 ",
@@ -369,8 +368,8 @@ let tw = p.total * p.cols / 4u
             "let xw{i} = (i0 + min({i}u, n - 1u)) * (p.cols / 4u)\nlet xs{i} = tw + 2u * (i0 + min({i}u, n - 1u)) * (p.cols / 32u)\n"
         );
     }
-    for (test, w) in [("==", "w"), ("!=", "hot")] {
-        s += &format!("if slot {test} {NO_SLOT} {{\n");
+    for (test, w) in [("!=", "w"), ("==", "hot")] {
+        s += &format!("if (slot & {HOST}) {test} 0u {{\n");
         s += &dots(ty, w, PASS, "n");
         for i in 0..PASS {
             for k in 0..WIDE {
@@ -605,6 +604,7 @@ mod tests {
     use crate::gpu::plan::EXPERT_QUANTS;
     use crate::gpu::plan::{Gpu, Op};
     use crate::gpu::test_backends;
+    use crate::gpu::tier::HOST_BIT;
     use crate::quant::{dequantize, f16_to_f32};
 
     fn wave(i: usize, f: f32) -> f32 {
@@ -946,7 +946,7 @@ mod tests {
                         if e % 2 == 0 {
                             experts as u32 - 1 - e
                         } else {
-                            u32::MAX
+                            HOST_BIT | e
                         }
                     })
                     .collect();

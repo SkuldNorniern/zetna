@@ -45,10 +45,18 @@ pub enum GpuModelError {
     Model(ModelError),
     Gguf(GgufError),
     Gpu(GpuError),
-    Tensor { name: String, ty: GgmlType },
+    Tensor {
+        name: String,
+        ty: GgmlType,
+    },
     ContextFull(usize),
     KvFull,
     EmptyPrompt,
+    /// Host slots for spilled experts need `need` bytes with the reserve, the system has `free`.
+    HostMemory {
+        need: u64,
+        free: u64,
+    },
 }
 
 impl fmt::Display for GpuModelError {
@@ -63,6 +71,12 @@ impl fmt::Display for GpuModelError {
             GpuModelError::ContextFull(n) => write!(f, "context of {n} tokens is full"),
             GpuModelError::KvFull => write!(f, "kv cache pool is full"),
             GpuModelError::EmptyPrompt => write!(f, "prompt has no tokens"),
+            GpuModelError::HostMemory { need, free } => write!(
+                f,
+                "spilled experts need {} MiB of host memory, {} MiB free",
+                need >> 20,
+                free >> 20
+            ),
         }
     }
 }

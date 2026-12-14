@@ -633,14 +633,14 @@ impl Stage {
 
     /// Gives the device memory left, but `keep` bytes, to copies of the
     /// experts routed to most, when the experts spill to host memory.
-    pub fn alloc_tier(&mut self, keep: u64) -> Result<(), GpuError> {
+    pub fn alloc_tier(&mut self, g: &GgufFile, keep: u64) -> Result<(), GpuModelError> {
         let budget = self.gpu.device.memory_budget().filter(|_| self.gpu.spill);
         let Some(b) = budget else { return Ok(()) };
         let free = b.budget.saturating_sub(b.usage).saturating_sub(keep);
         let blocks = self.mtp.as_mut().map(|m| &mut m.block);
         let moes = self.layers.iter_mut().chain(blocks);
         let moes = moes.filter_map(Layer::moe_mut);
-        self.tier = Tier::new(&mut self.gpu, &self.k, moes, free)?;
+        self.tier = Tier::new(&mut self.gpu, g, moes, free)?;
         Ok(())
     }
 

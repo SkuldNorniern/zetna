@@ -150,12 +150,12 @@ extern "C" __global__ __launch_bounds__(256) void moe_gather_q8(
     q8_store(x[(size_t)(order[s] / k) * h + j], i, xq, p * h);
 }
 
-/// `map` entry of an expert that has no slot in `hot`.
-#define NO_SLOT 0xFFFFFFFFu
+/// Bit of a `map` entry whose slot is in `w`, not `hot`.
+#define HOST 0x80000000u
 
 /// Expert `blockIdx.y` over its run of sorted pairs in `xq` (`total` pairs of
 /// `cols` int8 values, then their block scales), `R` pairs per pass. With
-/// `mapped`, an expert is read from slot `map[expert]` of `hot` when it has one.
+/// `mapped`, an expert is read from slot `map[expert]` of `hot`, or of `w` with `HOST` set.
 template <int T, int R, int W>
 __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y,
                          const unsigned int* start, const unsigned char* hot,
@@ -166,9 +166,9 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
     unsigned int e = start[experts + 2 + blockIdx.y], g = threadIdx.x / 32;
     unsigned int s0 = start[e], c = start[e + 1] - s0;
     if (c == 0) return;
-    unsigned int slot = mapped ? map[e] : NO_SLOT;
-    const unsigned char* we =
-        slot == NO_SLOT ? w + (size_t)e * expert_bytes : hot + (size_t)slot * expert_bytes;
+    unsigned int slot = mapped ? map[e] : (HOST | e);
+    const unsigned char* we = (slot & HOST) ? w + (size_t)(slot & ~HOST) * expert_bytes
+                                            : hot + (size_t)slot * expert_bytes;
     unsigned int units = cols / Q8Unit<T>::ELEMS;
     unsigned int span = lane_span(units), per = 32 / span;
     unsigned int lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;

@@ -111,7 +111,7 @@ impl Gpu {
 
     /// A buffer in host memory that the device reads in place, only slower,
     /// for weights the device cannot hold.
-    fn host_buffer(&mut self, bytes: usize) -> Result<BufferHandle, GpuError> {
+    pub(super) fn host_buffer(&mut self, bytes: usize) -> Result<BufferHandle, GpuError> {
         let b = self.device.create_buffer(BufferDesc {
             memory: MemoryUsage::Host,
             ..buffer_desc(bytes)
@@ -131,7 +131,7 @@ impl Gpu {
         name: &str,
         rows: Option<Range<usize>>,
     ) -> Result<Weight, GpuModelError> {
-        self.upload_typed(g, name, rows, &QUANTS, false)
+        self.upload_typed(g, name, rows, &QUANTS)
     }
 
     /// Like `upload`, and a bf16 matrix as it is, for `bf16_proj`.
@@ -146,10 +146,30 @@ impl Gpu {
         }
     }
 
-    /// A stacked expert tensor, in a type of `EXPERT_QUANTS`; in host memory
-    /// the device reads in place when `spill` is set.
+    /// A stacked expert tensor, in a type of `EXPERT_QUANTS`. When `spill`
+    /// is set only its type is checked, and `Tier` places it later.
     pub fn upload_experts(&mut self, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
-        self.upload_typed(g, name, None, &EXPERT_QUANTS, self.spill)
+        if !self.spill {
+            return self.upload_typed(g, name, None, &EXPERT_QUANTS);
+        }
+        let ty = g.tensor(name).map(|t| t.ty);
+        match ty.filter(|ty| EXPERT_QUANTS.iter().any(|q| q.0 == *ty)) {
+            Some(ty) => Ok(Weight {
+                buf: self.buffer(4)?,
+                ty,
+            }),
+            None => Err(match ty {
+                Some(ty) => GpuModelError::Tensor {
+                    name: name.to_string(),
+                    ty,
+                },
+                None => ModelError::Tensor {
+                    name: name.to_string(),
+                    expected: Vec::new(),
+                }
+                .into(),
+            }),
+        }
     }
 
     /// Upload rows `rows` of `name`, or all of it, when it is f32 or a type
@@ -160,7 +180,6 @@ impl Gpu {
         name: &str,
         rows: Option<Range<usize>>,
         quants: &[(GgmlType, &str)],
-        host: bool,
     ) -> Result<Weight, GpuModelError> {
         let t = g.tensor(name).ok_or_else(|| ModelError::Tensor {
             name: name.to_string(),
@@ -187,10 +206,7 @@ impl Gpu {
             raw = raw[r.start * row..r.end * row].to_vec();
         }
         raw.resize(raw.len().next_multiple_of(4), 0);
-        let buf = match host {
-            true => self.host_buffer(raw.len())?,
-            false => self.buffer(raw.len())?,
-        };
+        let buf = self.buffer(raw.len())?;
         self.device.write_buffer(buf, 0, &raw)?;
         if name.starts_with("blk.") && !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0) {
             self.cols = self.cols.max(t.dims[0] as usize);
@@ -1121,7 +1137,8 @@ impl<'a> Plan<'a> {
         }
         let kinds = [m.gate.ty, m.up.ty, m.down.ty];
         let gemm = self.k.moe_gemm.filter(|_| {
-            n as usize > MAX_ROWS
+            m.hot.is_none()
+                && n as usize > MAX_ROWS
                 && hidden.is_multiple_of(64)
                 && ffn.is_multiple_of(64)
                 && kinds
@@ -1463,7 +1480,7 @@ mod tests {
     use super::*;
     use crate::gpu::layers::Hot;
     use crate::gpu::test_devices;
-    use crate::gpu::tier::NO_SLOT;
+    use crate::gpu::tier::HOST_BIT;
 
     /// Bytes of the f16 scales in one block of an expert type.
     fn scale_bytes(ty: GgmlType) -> &'static [usize] {
@@ -1522,6 +1539,7 @@ mod tests {
                 let w = Weight { buf: wb, ty };
                 let mut m = Moe {
                     experts,
+                    block: 0,
                     tally: None,
                     hot: None,
                     router: wb,
@@ -1538,7 +1556,7 @@ mod tests {
                         let zero = vec![0u8; one];
                         gpu.device.write_buffer(wb, 3 * one as u64, &zero).unwrap();
                         let mb = gpu.buffer(4 * experts as usize).unwrap();
-                        let map = [NO_SLOT, NO_SLOT, NO_SLOT, 0];
+                        let map = [HOST_BIT, HOST_BIT | 1, HOST_BIT | 2, 0];
                         let bytes: Vec<u8> = map.iter().flat_map(|v| v.to_le_bytes()).collect();
                         gpu.device.write_buffer(mb, 0, &bytes).unwrap();
                         m.hot = Some(Hot {

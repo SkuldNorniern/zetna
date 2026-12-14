@@ -103,7 +103,7 @@ pub(super) enum MixerWeights {
 /// Device memory for copies of some experts of a spilled `Moe`.
 #[derive(Clone, Copy)]
 pub(super) struct Hot {
-    /// The slot of each expert in `mats`, or `NO_SLOT`.
+    /// The slot of each expert in `mats`, or with `HOST_BIT` its host slot.
     pub map: BufferHandle,
     /// Slots of the gate, up and down matrices.
     pub mats: [BufferHandle; 3],
@@ -112,6 +112,8 @@ pub(super) struct Hot {
 /// Router and stacked expert matrices of a mixture-of-experts FFN.
 pub(super) struct Moe {
     pub experts: u32,
+    /// Block index of the expert tensors in the model file.
+    pub block: u32,
     /// Routed pairs per expert since load, counted when the experts spill.
     pub tally: Option<BufferHandle>,
     pub hot: Option<Hot>,
@@ -249,6 +251,7 @@ impl Layer {
                 };
                 let moe = Moe {
                     experts: spec.ffn.experts() as u32,
+                    block: i as u32,
                     tally,
                     hot: None,
                     router,
