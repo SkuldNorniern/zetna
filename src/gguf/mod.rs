@@ -23,7 +23,7 @@ const MAX_DIMS: u32 = 4;
 
 pub struct GgufFile {
     path: PathBuf,
-    file: File,
+    files: Vec<File>,
     file_len: u64,
     pub version: u32,
     pub alignment: u64,
@@ -33,8 +33,52 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
+    /// Opens a GGUF file. The first file of a split model (`*-00001-of-0000N.gguf`) brings in
+    /// the other parts beside it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
-        let path = path.as_ref().to_path_buf();
+        let mut g = Self::open_part(path.as_ref())?;
+        let count = g.get("split.count").and_then(Value::as_u64).unwrap_or(1);
+        if count <= 1 {
+            return Ok(g);
+        }
+        let name = g
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let stem = name
+            .strip_suffix(&format!("-00001-of-{count:05}.gguf"))
+            .ok_or_else(|| GgufError::SplitName(g.path.clone()))?
+            .to_string();
+        let mut names: HashSet<String> = g.tensors.iter().map(|t| t.name.clone()).collect();
+        for k in 2..=count {
+            let part = g
+                .path
+                .with_file_name(format!("{stem}-{k:05}-of-{count:05}.gguf"));
+            let p = Self::open_part(&part)?;
+            let index = g.files.len();
+            for mut t in p.tensors {
+                if !names.insert(t.name.clone()) {
+                    return Err(GgufError::DuplicateTensor(t.name));
+                }
+                t.part = index;
+                g.tensors.push(t);
+            }
+            g.files.extend(p.files);
+            g.file_len += p.file_len;
+        }
+        let want = g.get("split.tensors.count").and_then(Value::as_u64);
+        if want.is_some_and(|w| w != g.tensors.len() as u64) {
+            return Err(GgufError::SplitTensors {
+                expected: want.unwrap_or(0),
+                found: g.tensors.len() as u64,
+            });
+        }
+        Ok(g)
+    }
+
+    fn open_part(path: &Path) -> Result<Self, GgufError> {
+        let path = path.to_path_buf();
         let file = File::open(&path)?;
         let file_len = file.metadata()?.len();
         let mut r = Reader::new(
@@ -111,7 +155,7 @@ impl GgufFile {
         let tensors = validate_tensors(raw, alignment, data_offset, file_len)?;
         Ok(Self {
             path,
-            file,
+            files: vec![file],
             file_len,
             version,
             alignment,
@@ -123,10 +167,6 @@ impl GgufFile {
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub fn file_len(&self) -> u64 {
-        self.file_len
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -154,7 +194,7 @@ impl GgufFile {
                 got: dst.len() as u64,
             });
         }
-        self.file.read_exact_at(dst, tensor.offset)?;
+        self.part(tensor)?.read_exact_at(dst, tensor.offset)?;
         Ok(())
     }
 
@@ -175,8 +215,22 @@ impl GgufFile {
                 });
             }
         }
-        self.file.read_exact_at(dst, tensor.offset + at)?;
+        self.part(tensor)?.read_exact_at(dst, tensor.offset + at)?;
         Ok(())
+    }
+
+    fn part(&self, tensor: &TensorInfo) -> Result<&File, GgufError> {
+        self.files
+            .get(tensor.part)
+            .ok_or_else(|| GgufError::SplitPart {
+                tensor: tensor.name.clone(),
+                part: tensor.part,
+            })
+    }
+
+    /// Total bytes over every file of the model.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
     }
 }
 
@@ -242,6 +296,7 @@ fn validate_tensors(
             ty,
             offset: data_offset + rel,
             size,
+            part: 0,
         });
     }
 
@@ -326,6 +381,11 @@ mod tests {
     struct TempFile(PathBuf);
 
     impl TempFile {
+        fn at(path: PathBuf, bytes: &[u8]) -> Self {
+            fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+
         fn new(bytes: &[u8]) -> Self {
             static N: AtomicU32 = AtomicU32::new(0);
             let path = env::temp_dir().join(format!(
@@ -391,6 +451,32 @@ mod tests {
             g.read_tensor(w, &mut buf),
             Err(GgufError::BufferSize { .. })
         ));
+    }
+
+    #[test]
+    fn opens_split_model_from_first_part() {
+        let stem = env::temp_dir().join(format!("zetna-split-{}", process::id()));
+        let name = |k: u32| PathBuf::from(format!("{}-{k:05}-of-00002.gguf", stem.display()));
+        let mut first = Builder::default();
+        first
+            .str_key("general.architecture", "qwen35")
+            .u32_key("split.count", 2)
+            .u32_key("split.tensors.count", 2)
+            .tensor("a", &[8], 0, 0);
+        let mut second = Builder::default();
+        second.u32_key("split.count", 2).tensor("b", &[8], 0, 0);
+        let data = |v: f32| (0..8).flat_map(|_| v.to_le_bytes()).collect::<Vec<u8>>();
+        let parts = [
+            TempFile::at(name(1), &first.build(32, &data(1.0))),
+            TempFile::at(name(2), &second.build(32, &data(2.0))),
+        ];
+        let g = GgufFile::open(&parts[0].0).unwrap();
+        let mut buf = vec![0u8; 32];
+        g.read_tensor(g.tensor("b").unwrap(), &mut buf).unwrap();
+        assert_eq!(f32::from_le_bytes(buf[..4].try_into().unwrap()), 2.0);
+        g.read_tensor(g.tensor("a").unwrap(), &mut buf).unwrap();
+        assert_eq!(f32::from_le_bytes(buf[..4].try_into().unwrap()), 1.0);
+        drop(parts);
     }
 
     #[test]

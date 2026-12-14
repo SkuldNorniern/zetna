@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::{error, fmt, io};
 
 #[derive(Debug)]
@@ -48,6 +49,16 @@ pub enum GgufError {
         expected: u64,
         got: u64,
     },
+    /// A split model's first file not named `*-00001-of-0000N.gguf`.
+    SplitName(PathBuf),
+    SplitTensors {
+        expected: u64,
+        found: u64,
+    },
+    SplitPart {
+        tensor: String,
+        part: usize,
+    },
 }
 
 impl fmt::Display for GgufError {
@@ -97,6 +108,18 @@ impl fmt::Display for GgufError {
                 f,
                 "gguf: tensor {tensor:?} needs a {expected}-byte buffer, got {got}"
             ),
+            GgufError::SplitName(p) => write!(
+                f,
+                "gguf: {} is split but not named *-00001-of-0000N.gguf",
+                p.display()
+            ),
+            GgufError::SplitTensors { expected, found } => write!(
+                f,
+                "gguf: split model lists {expected} tensors, its files hold {found}"
+            ),
+            GgufError::SplitPart { tensor, part } => {
+                write!(f, "gguf: tensor {tensor:?} is in missing split part {part}")
+            }
         }
     }
 }

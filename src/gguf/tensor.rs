@@ -110,6 +110,8 @@ pub struct TensorInfo {
     pub ty: GgmlType,
     pub offset: u64,
     pub size: u64,
+    /// Which file of a split model holds the data, 0 for a single file.
+    pub part: usize,
 }
 
 impl TensorInfo {
