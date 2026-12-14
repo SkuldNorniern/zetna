@@ -45,7 +45,7 @@ const LINK_BYTES: u64 = 256 << 20;
 /// Most threads running host slot experts.
 const CPU_THREADS: usize = 64;
 /// Host expert passes timed per worker count while tuning.
-const TUNE_PASSES: usize = 6;
+const TUNE_PASSES: usize = 40;
 
 struct Slot {
     /// Block index of the layer in the model file.
@@ -106,6 +106,9 @@ struct Scratch {
 struct Tune {
     /// Worker count, routed pairs and seconds of each count tried so far.
     tried: Vec<(usize, f64, f64, usize)>,
+    /// Passes handed out so far; the counts take turns so load that drifts
+    /// meanwhile weighs on each alike.
+    turn: usize,
     picked: Option<usize>,
 }
 
@@ -130,17 +133,16 @@ impl Tune {
             }
             self.tried.push((max, 0.0, 0.0, 0));
         }
-        self.tried
-            .iter()
-            .find(|t| t.3 < TUNE_PASSES)
-            .map_or(max, |t| t.0)
+        self.turn += 1;
+        self.tried[self.turn % self.tried.len()].0
     }
 
     fn record(&mut self, parts: usize, pairs: f64, secs: f64) -> Tuning {
         if self.picked.is_some() {
             return Tuning::Done;
         }
-        if let Some(t) = self.tried.iter_mut().find(|t| t.0 == parts) {
+        let warm = self.turn > self.tried.len();
+        if let Some(t) = self.tried.iter_mut().find(|t| t.0 == parts && warm) {
             (t.1, t.2, t.3) = (t.1 + pairs, t.2 + secs, t.3 + 1);
         }
         if self.tried.iter().any(|t| t.3 < TUNE_PASSES) {
