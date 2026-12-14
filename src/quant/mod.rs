@@ -1,4 +1,5 @@
 mod half;
+mod iq3;
 
 use std::{error, fmt};
 
@@ -42,6 +43,8 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::Q6K
             | GgmlType::Iq4Nl
             | GgmlType::Iq4Xs
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
     )
 }
 
@@ -67,6 +70,8 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), Qua
         GgmlType::Q5K => q5_k,
         GgmlType::Q6K => q6_k,
         GgmlType::Iq4Nl => iq4_nl,
+        GgmlType::Iq3Xxs => iq3::iq3_xxs,
+        GgmlType::Iq3S => iq3::iq3_s,
         _ => iq4_xs,
     };
     for (b, y) in bytes.chunks_exact(size).zip(out.chunks_exact_mut(elems)) {
@@ -239,6 +244,8 @@ mod tests {
             ("q6_k", GgmlType::Q6K),
             ("iq4_nl", GgmlType::Iq4Nl),
             ("iq4_xs", GgmlType::Iq4Xs),
+            ("iq3_xxs", GgmlType::Iq3Xxs),
+            ("iq3_s", GgmlType::Iq3S),
         ];
         for (name, ty) in cases {
             let (blocks, expected) = fixture(name);

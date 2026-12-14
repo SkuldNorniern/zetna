@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, ptr};
 
-use zengpu::hal::{GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission};
+use zengpu::hal::{
+    BackendPreference, GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission,
+};
 
 use super::GpuModelError;
 use super::layers::Layer;
@@ -14,6 +16,7 @@ use super::lookup::{self, remember};
 use super::ngram::HostNgram;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
 use super::stage::{Loc, Shape, Stage, ring_tokens};
+use super::tier::Tier;
 use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::dequantize;
@@ -444,6 +447,11 @@ impl Engine {
             place.as_str(),
             c.vocab
         );
+        // One CUDA device too small for the weights keeps the expert
+        // tensors in host memory and only the busiest experts on the device.
+        let spill = count == 1
+            && devices[0].backend() == BackendPreference::Cuda
+            && need.saturating_add(need / 10) > weights[0];
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
             let end = starts.get(si + 1).copied().unwrap_or(blocks);
@@ -464,6 +472,7 @@ impl Engine {
                 last,
                 rows,
                 format,
+                spill,
             )?);
         }
         let fit = stages
@@ -502,6 +511,18 @@ impl Engine {
         .max(1);
         for st in &mut stages {
             st.alloc_kv(pages)?;
+        }
+        if spill {
+            // The expert copies take all the memory left, so they also leave
+            // room for the graphs the device records as it runs plans.
+            let st = &mut stages[0];
+            let keep = st.gpu.device.memory_budget().map_or(0, |b| headroom(&b));
+            st.alloc_tier(2 * keep)?;
+            if let Some((on, all)) = st.tier.as_ref().map(Tier::experts) {
+                eprintln!(
+                    "zetna: experts spill to host memory, the gpu holds copies of {on} of {all}"
+                );
+            }
         }
         let recurrent = c.recurrent();
         let c_ple = c.ple.clone();
@@ -544,6 +565,18 @@ impl Engine {
             model.reset(seq)?;
         }
         Ok(model)
+    }
+
+    /// Copies the experts routed to most since the last call into device
+    /// memory, when the experts spill to host memory. No submission may be
+    /// pending.
+    pub fn rebalance(&mut self) -> Result<(), GpuModelError> {
+        for st in &mut self.stages {
+            if let Some(tier) = &mut st.tier {
+                tier.rebalance(&st.gpu, &st.k)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn seqs(&self) -> usize {

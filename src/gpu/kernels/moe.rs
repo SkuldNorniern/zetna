@@ -332,26 +332,33 @@ let v = x[(order[ic / p.h] / p.k) * p.h + ic % p.h]
 /// Pairs each expert gemv takes per pass, as `R` of `moe_gemv` in moe.hip.
 const PASS: u32 = 8;
 
+/// `map` entry of an expert without a slot in `hot`.
+const NO_SLOT: &str = "4294967295u";
+
 /// Expert `group_id().y` of the active list in `start` over its run of sorted int8 pairs in `xq`,
-/// as `moe_gemv_{type}`. Launch: `[w, xq, y, start]`, `(rows, cols, total, expert_bytes,
-/// experts)`, 256 wide, grid `[rows / (16 * (32 / span)), min(pairs, experts)]`.
+/// read from slot `map[expert]` of `hot` when `mapped` is set and it has one, as
+/// `moe_gemv_{type}`. Launch: `[w, xq, y, start, hot, map]`, `(rows, cols, total, expert_bytes,
+/// experts, mapped)`, 256 wide, grid `[rows / (16 * (32 / span)), min(pairs, experts)]`.
 pub(in crate::gpu) fn moe_gemv(ty: GgmlType) -> String {
     let mut s = format!(
-        "push P {{ rows: u32, cols: u32, total: u32, expert_bytes: u32, experts: u32 }}
+        "push P {{ rows: u32, cols: u32, total: u32, expert_bytes: u32, experts: u32, mapped: u32 }}
 @workgroup_size(256)
-kernel moe_gemv(w: device buffer<u32>, xq: device buffer<u32>, y: device mut buffer<f32>, start: device buffer<u32>, p: P) {{
+kernel moe_gemv(w: device buffer<u32>, xq: device buffer<u32>, y: device mut buffer<f32>, start: device buffer<u32>, hot: device buffer<u32>, map: device buffer<u32>, p: P) {{
 {lanes}let gy = group_id().y
 let act = gy < start[p.experts + 1u]
 let e = select(act, start[p.experts + 2u + gy], 0u)
 let s0 = start[e]
 let c = select(act, start[e + 1u] - s0, 0u)
+let slot = select(p.mapped != 0u, map[e], {NO_SLOT})
+let cold = slot == {NO_SLOT}
+let base = select(cold, e, slot) * p.expert_bytes
 let row0 = ((group_id().x * 8u + g) * perl + sub) * {WIDE}u
 let tw = p.total * p.cols / 4u
 ",
         lanes = lanes(ty),
     );
     for k in 0..WIDE {
-        s += &format!("let rb{k} = e * p.expert_bytes + min(row0 + {k}u, p.rows - 1u) * stride\n");
+        s += &format!("let rb{k} = base + min(row0 + {k}u, p.rows - 1u) * stride\n");
     }
     s += &format!(
         "for pt in 0..(c + {m}u) / {PASS}u {{\nlet i0 = s0 + pt * {PASS}u\nlet n = min({PASS}u, s0 + c - i0)\n",
@@ -362,17 +369,41 @@ let tw = p.total * p.cols / 4u
             "let xw{i} = (i0 + min({i}u, n - 1u)) * (p.cols / 4u)\nlet xs{i} = tw + 2u * (i0 + min({i}u, n - 1u)) * (p.cols / 32u)\n"
         );
     }
-    s += &dots(ty, "w", PASS, "n");
-    for i in 0..PASS {
-        for k in 0..WIDE {
-            s += &span_sum(&format!("a{k}_{i}"));
-            s += &format!(
-                "if lane == 0u && row0 + {k}u < p.rows && {i}u < n {{\ny[(i0 + {i}u) * p.rows + row0 + {k}u] = a{k}_{i}\n}}\n"
-            );
+    for (test, w) in [("==", "w"), ("!=", "hot")] {
+        s += &format!("if slot {test} {NO_SLOT} {{\n");
+        s += &dots(ty, w, PASS, "n");
+        for i in 0..PASS {
+            for k in 0..WIDE {
+                s += &span_sum(&format!("a{k}_{i}"));
+                s += &format!(
+                    "if lane == 0u && row0 + {k}u < p.rows && {i}u < n {{\ny[(i0 + {i}u) * p.rows + row0 + {k}u] = a{k}_{i}\n}}\n"
+                );
+            }
         }
+        s += "}\n";
     }
     s + "}\n}\n"
 }
+
+/// Copies `n` experts of `bytes` bytes from expert `from` of `src` to slot `to` of `dst`, 64
+/// bytes a thread, as `moe_fetch`. Launch: `[src, dst]`, `(from, to, n, bytes)`, 256 wide, flat
+/// over `n * bytes / 64`.
+pub(in crate::gpu) const MOE_FETCH: ZslShader = zsl!(
+    push P { from: u32, to: u32, n: u32, bytes: u32 }
+    @workgroup_size(256)
+    kernel moe_fetch(src: device buffer<u32>, dst: device mut buffer<u32>, p: P, id: global_id) {
+        let words = p.bytes / 4u
+        let end = p.n * words
+        let i = id.x * 16u
+        let s = p.from * words
+        let d = p.to * words
+        for j in 0..16 {
+            if i + j < end {
+                dst[d + i + j] = src[s + i + j]
+            }
+        }
+    }
+);
 
 /// Each row's `k` expert outputs, `dn` in sorted pair order, weighted by `wts` and summed, as
 /// `moe_combine`. Launch: `[dn, wts, pos, out]`, `(n, k, h)`, 256 wide, one thread per element.
@@ -584,8 +615,8 @@ mod tests {
     use zengpu::hal::{BackendPreference, BufferHandle, DType, PipelineHandle, Scalar};
 
     use super::{
-        MOE_COMBINE, MOE_GATHER_H, MOE_LOGITS, moe_gather_q8, moe_gemm, moe_gemv, moe_group,
-        moe_route,
+        MOE_COMBINE, MOE_FETCH, MOE_GATHER_H, MOE_LOGITS, moe_gather_q8, moe_gemm, moe_gemv,
+        moe_group, moe_route,
     };
     use crate::gguf::GgmlType;
     use crate::gpu::kernels::HIP;
@@ -908,26 +939,63 @@ mod tests {
                     8.. => 8,
                     _ => 4,
                 };
+                let hot_bytes: Vec<u8> = (0..experts)
+                    .rev()
+                    .flat_map(|e| raw[e * bytes as usize..][..bytes as usize].to_vec())
+                    .collect();
+                let hot = upload(&mut gpu, &hot_bytes);
+                let map: Vec<u32> = (0..experts as u32)
+                    .map(|e| {
+                        if e % 2 == 0 {
+                            experts as u32 - 1 - e
+                        } else {
+                            u32::MAX
+                        }
+                    })
+                    .collect();
+                let mb = upload(&mut gpu, &u32s(&map));
+                let (want_q8, mag_q8) = want(&xd);
+                for mapped in [0, 1] {
+                    gpu.device
+                        .write_buffer(yb, 0, &vec![0; pairs * rows * 4])
+                        .unwrap();
+                    run(
+                        &gpu,
+                        gemv,
+                        &[wb, xq, yb, sb, hot, mb],
+                        &[
+                            rows as u32,
+                            hidden as u32,
+                            pairs as u32,
+                            bytes,
+                            experts as u32,
+                            mapped,
+                        ],
+                        [(rows as u32).div_ceil(16 * 32 / span), grid_y, 1],
+                    );
+                    close(
+                        &format!("{name} {ty:?} moe_gemv mapped {mapped}"),
+                        &gpu.read_f32(yb, pairs * rows).unwrap(),
+                        &want_q8,
+                        &mag_q8,
+                        1e-4,
+                    );
+                }
+                let fetched = gpu.buffer(2 * bytes as usize).unwrap();
+                let fetch = gpu.zsl(&MOE_FETCH, 256).unwrap();
                 run(
                     &gpu,
-                    gemv,
-                    &[wb, xq, yb, sb],
-                    &[
-                        rows as u32,
-                        hidden as u32,
-                        pairs as u32,
-                        bytes,
-                        experts as u32,
-                    ],
-                    [(rows as u32).div_ceil(16 * 32 / span), grid_y, 1],
+                    fetch,
+                    &[wb, fetched],
+                    &[1, 0, 2, bytes],
+                    [(2 * bytes).div_ceil(64 * 256), 1, 1],
                 );
-                let (want_q8, mag_q8) = want(&xd);
-                close(
-                    &format!("{name} {ty:?} moe_gemv"),
-                    &gpu.read_f32(yb, pairs * rows).unwrap(),
-                    &want_q8,
-                    &mag_q8,
-                    1e-4,
+                assert_eq!(
+                    gpu.device
+                        .read_buffer(fetched, 0, 2 * bytes as u64)
+                        .unwrap(),
+                    raw[bytes as usize..3 * bytes as usize],
+                    "{name} {ty:?} moe_fetch"
                 );
                 let (want_h, mag_h) = want(&xr);
                 for matrix in [true, false] {

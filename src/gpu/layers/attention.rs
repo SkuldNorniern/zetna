@@ -453,7 +453,7 @@ pub(in crate::gpu) fn attention(
 }
 
 /// `y[row]` = bf16 `w` (`rows` by `cols`) times `x[row]` for each of the plan's rows.
-fn bf16_proj(
+pub(super) fn bf16_proj(
     p: &mut Plan<'_>,
     mk: &MixerKernels,
     w: BufferHandle,
@@ -491,7 +491,7 @@ mod tests {
             return;
         };
         let mut gpu = Gpu::new(devices[0].clone());
-        let k = Kernels::new(&mut gpu, &[]).unwrap();
+        let k = Kernels::new(&mut gpu, &[], &[]).unwrap();
         let (d, group, n) = (128usize, 2usize, 80usize);
         let wave = |i: usize, f: f32| ((i as f32 * f).sin() * 1.7).fract();
         let keys: Vec<f32> = (0..n * d)

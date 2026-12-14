@@ -12,7 +12,7 @@ use super::kernels;
 use super::plan::{Gpu, Kernels, Plan, Weight};
 use super::stage::Scratch;
 use crate::arch::{ArchSpec, Ffn, LayerSpec, Mixer};
-use crate::gguf::{GgmlType, GgufFile};
+use crate::gguf::GgufFile;
 use crate::model::ModelError;
 use attention::AttnWeights;
 use deltanet::DeltaWeights;
@@ -100,9 +100,21 @@ pub(super) enum MixerWeights {
     DeltaNet(DeltaWeights),
 }
 
+/// Device memory for copies of some experts of a spilled `Moe`.
+#[derive(Clone, Copy)]
+pub(super) struct Hot {
+    /// The slot of each expert in `mats`, or `NO_SLOT`.
+    pub map: BufferHandle,
+    /// Slots of the gate, up and down matrices.
+    pub mats: [BufferHandle; 3],
+}
+
 /// Router and stacked expert matrices of a mixture-of-experts FFN.
 pub(super) struct Moe {
     pub experts: u32,
+    /// Routed pairs per expert since load, counted when the experts spill.
+    pub tally: Option<BufferHandle>,
+    pub hot: Option<Hot>,
     pub router: BufferHandle,
     pub gate: Weight,
     pub up: Weight,
@@ -135,7 +147,7 @@ pub(super) enum FfnWeights {
         up: Weight,
         down: Weight,
     },
-    Moe(Moe, Option<Shared>),
+    Moe(Box<Moe>, Option<Shared>),
 }
 
 /// Always-on expert added after the routed ones, scaled by its own gate.
@@ -168,18 +180,6 @@ pub(super) struct Layer {
     /// Hyper-connection mixes before the mixer and before the FFN.
     pub hyper: Option<[Mix; 2]>,
     pub ple: Option<PleWeights>,
-}
-
-/// A stacked expert tensor, which the expert gemv reads as Q4_K or Q6_K.
-fn expert_matrix(gpu: &mut Gpu, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
-    let w = gpu.upload(g, name)?;
-    match w.ty {
-        GgmlType::Q4K | GgmlType::Q6K => Ok(w),
-        ty => Err(GpuModelError::Tensor {
-            name: name.to_string(),
-            ty,
-        }),
-    }
 }
 
 impl Layer {
@@ -225,9 +225,9 @@ impl Layer {
             },
             Ffn::Moe { shared, .. } => {
                 let router = gpu.upload_f32(g, &name("ffn_gate_inp.weight"))?;
-                let gate = expert_matrix(gpu, g, &name("ffn_gate_exps.weight"))?;
-                let up = expert_matrix(gpu, g, &name("ffn_up_exps.weight"))?;
-                let down = expert_matrix(gpu, g, &name("ffn_down_exps.weight"))?;
+                let gate = gpu.upload_experts(g, &name("ffn_gate_exps.weight"))?;
+                let up = gpu.upload_experts(g, &name("ffn_up_exps.weight"))?;
+                let down = gpu.upload_experts(g, &name("ffn_down_exps.weight"))?;
                 let shared = match shared {
                     Some(f) => Some(Shared {
                         ffn: f as u32,
@@ -238,16 +238,25 @@ impl Layer {
                     }),
                     None => None,
                 };
-                FfnWeights::Moe(
-                    Moe {
-                        experts: spec.ffn.experts() as u32,
-                        router,
-                        gate,
-                        up,
-                        down,
-                    },
-                    shared,
-                )
+                let tally = match gpu.spill {
+                    true => {
+                        let zero = vec![0u8; spec.ffn.experts() * 4];
+                        let b = gpu.buffer(zero.len())?;
+                        gpu.device.write_buffer(b, 0, &zero)?;
+                        Some(b)
+                    }
+                    false => None,
+                };
+                let moe = Moe {
+                    experts: spec.ffn.experts() as u32,
+                    tally,
+                    hot: None,
+                    router,
+                    gate,
+                    up,
+                    down,
+                };
+                FfnWeights::Moe(Box::new(moe), shared)
             }
         };
         let hyper = match &c.hyper {
@@ -316,6 +325,13 @@ impl Layer {
             bytes: p.hist_bytes,
         });
         delta.chain(ple)
+    }
+
+    pub fn moe_mut(&mut self) -> Option<&mut Moe> {
+        match &mut self.weights {
+            FfnWeights::Moe(m, _) => Some(m.as_mut()),
+            FfnWeights::Glu { .. } => None,
+        }
     }
 
     pub fn attention(&self) -> Option<&AttnWeights> {
