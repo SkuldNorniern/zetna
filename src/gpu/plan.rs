@@ -18,8 +18,6 @@ use crate::arch::Act;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::ModelError;
 use crate::quant::dequantize;
-#[cfg(feature = "cuda")]
-use zengpu::cuda::CudaDevice;
 
 /// Work groups to spread one row of split work over when the device does
 /// not report its compute units.
@@ -111,16 +109,12 @@ impl Gpu {
     /// A buffer in host memory that the device reads in place, only slower,
     /// for weights the device cannot hold.
     fn host_buffer(&mut self, bytes: usize) -> Result<BufferHandle, GpuError> {
-        #[cfg(feature = "cuda")]
-        if let Some(d) = self.device.as_any().downcast_ref::<CudaDevice>() {
-            let b = d.create_host_buffer(buffer_desc(bytes))?;
-            self.buffers.push(b);
-            return Ok(b);
-        }
-        let _ = bytes;
-        Err(GpuError::Unsupported(
-            "weights in host memory need the cuda backend".into(),
-        ))
+        let b = self.device.create_buffer(BufferDesc {
+            memory: MemoryUsage::Host,
+            ..buffer_desc(bytes)
+        })?;
+        self.buffers.push(b);
+        Ok(b)
     }
 
     pub fn upload(&mut self, g: &GgufFile, name: &str) -> Result<Weight, GpuModelError> {
@@ -439,7 +433,6 @@ pub(super) struct Kernels {
 
     moe_combine: PipelineHandle,
     moe_tally: PipelineHandle,
-    pub moe_fetch: PipelineHandle,
     /// Expert gemv per type of `EXPERT_QUANTS`.
     moe_gemv: HashMap<GgmlType, PipelineHandle>,
     /// Expert gemms for q4_k and q6_k on devices with the wmma kernels.
@@ -671,7 +664,6 @@ impl Kernels {
             split_sum: gpu.zsl(&small::SUM_SLICES, 256)?,
             moe_combine: gpu.either(n, "moe_combine", 256, Zsl::Const(&kernels::MOE_COMBINE))?,
             moe_tally: gpu.either(n, "moe_tally", 256, Zsl::Const(&kernels::MOE_COUNT))?,
-            moe_fetch: gpu.either(n, "moe_fetch", 256, Zsl::Const(&kernels::MOE_FETCH))?,
             moe_gemv,
             moe_gemm,
             moe_gather_h: gpu.either(n, "moe_gather_h", 256, Zsl::Const(&kernels::MOE_GATHER_H))?,

@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, ptr};
 
-use zengpu::hal::{
-    BackendPreference, GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission,
-};
+use zengpu::hal::{GpuDevice, GpuError, MemoryBudget, ReadSubmission, Submission};
 
 use super::GpuModelError;
 use super::layers::Layer;
@@ -447,11 +445,9 @@ impl Engine {
             place.as_str(),
             c.vocab
         );
-        // One CUDA device too small for the weights keeps the expert
-        // tensors in host memory and only the busiest experts on the device.
-        let spill = count == 1
-            && devices[0].backend() == BackendPreference::Cuda
-            && need.saturating_add(need / 10) > weights[0];
+        // One device too small for the weights keeps the expert tensors in
+        // host memory and only the busiest experts on the device.
+        let spill = count == 1 && need.saturating_add(need / 10) > weights[0];
         let mut stages = Vec::with_capacity(starts.len());
         for (si, &start) in starts.iter().enumerate() {
             let end = starts.get(si + 1).copied().unwrap_or(blocks);
