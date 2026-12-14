@@ -32,8 +32,9 @@ const ROWS: [(u32, u32); 4] = [(2, 1), (4, 4), (8, 4), (16, 2)];
 /// Most rows each int8-dot gemv takes; each block covers 16 weight rows.
 const Q8_ROWS: [u32; 5] = [1, 2, 4, 8, 16];
 
-pub(super) const QUANTS: [(GgmlType, &str); 6] = [
+pub(super) const QUANTS: [(GgmlType, &str); 7] = [
     (GgmlType::Q8_0, "q8_0"),
+    (GgmlType::Q5_0, "q5_0"),
     (GgmlType::Iq4Nl, "iq4_nl"),
     (GgmlType::Q4K, "q4_k"),
     (GgmlType::Q5K, "q5_k"),
@@ -499,7 +500,7 @@ fn portable_matmuls(
                 gemv_wmma: None,
                 gemv_silu: gpu.zsl_text(&kernels::gemv_silu(ty), 256)?,
                 gemv_q8: match ty {
-                    GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K => Some(
+                    GgmlType::Q8_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q6K => Some(
                         Q8_ROWS
                             .map(|r| gpu.zsl_text(&kernels::gemv_q8(ty, r), 256))
                             .into_iter()

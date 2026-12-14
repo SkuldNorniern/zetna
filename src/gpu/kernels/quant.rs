@@ -53,6 +53,16 @@ fn chunk(ty: GgmlType) -> (String, String) {
             format!("let b = rb + c * 34u\nlet d = {}", half("b")),
             "d * f32(sbyte(w[b + 2u + l], 0u))".into(),
         ),
+        GgmlType::Q5_0 => (
+            format!(
+                "let b = rb + c * 22u\nlet d = {}\nlet qh = w[b + 2u] | (w[b + 3u] << 8u) | (w[b + 4u] << 16u) | (w[b + 5u] << 24u)",
+                half("b")
+            ),
+            format!(
+                "d * f32(i32({} | (((qh >> l) & 1u) << 4u)) - 16)",
+                nib("w[b + 6u + l % 16u]", "l / 16u")
+            ),
+        ),
         GgmlType::Iq4Nl => (
             format!("let b = rb + c * 18u\nlet d = {}", half("b")),
             format!("d * {}", iq4(&nib("w[b + 2u + l % 16u]", "l / 16u"))),

@@ -486,7 +486,7 @@ pub(super) mod tests {
                     .read_buffer(xq, 0, (n * cols + n * cols / 32 * 8) as u64)
                     .unwrap();
                 let xd = check_q8(&format!("{name} quantize {cols}"), &got, &x);
-                for (seed, ty) in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K]
+                for (seed, ty) in [GgmlType::Q8_0, GgmlType::Q5_0, GgmlType::Q4K, GgmlType::Q6K]
                     .into_iter()
                     .enumerate()
                 {
@@ -503,7 +503,7 @@ pub(super) mod tests {
                         let pipe = gpu
                             .zsl_text(&src, 256)
                             .unwrap_or_else(|e| panic!("{name} {ty:?} gemv_q8 {r}: {e}"));
-                        let span = match cols / if ty == GgmlType::Q8_0 { 32 } else { 64 } {
+                        let span = match cols / super::unit_elems(ty) as usize {
                             32.. => 32,
                             16.. => 16,
                             8.. => 8,

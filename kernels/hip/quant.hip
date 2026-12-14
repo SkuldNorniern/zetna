@@ -134,6 +134,13 @@ __device__ __forceinline__ void chunk(const unsigned char* row, unsigned int c, 
     if constexpr (T == Q8_0) {
         float d = half_at(b);
         for (int l = 0; l < 32; ++l) y[l] = d * (float)(signed char)b[2 + l];
+    } else if constexpr (T == Q5_0) {
+        float d = half_at(b);
+        unsigned int qh = b[2] | (b[3] << 8) | (b[4] << 16) | ((unsigned int)b[5] << 24);
+        for (int l = 0; l < 16; ++l) {
+            y[l] = d * (float)((int)((b[6 + l] & 0xF) | (((qh >> l) & 1) << 4)) - 16);
+            y[l + 16] = d * (float)((int)((b[6 + l] >> 4) | (((qh >> (l + 16)) & 1) << 4)) - 16);
+        }
     } else if constexpr (T == IQ4_NL) {
         float d = half_at(b);
         for (int l = 0; l < 16; ++l) {
@@ -953,6 +960,7 @@ __device__ void gemm_q(const unsigned char* w, const f16* x, float* y, float* pa
         embed<T>(w, ids, out, n, hidden);                                                         \
     }
 MATMUL_BASE(q8_0, Q8_0)
+
 #if ZETNA_WMMA
 extern "C" __global__ __launch_bounds__(128) void gemm_wmma_q8_0(
     const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const float* x,
@@ -1020,6 +1028,7 @@ extern "C" __global__ __launch_bounds__(128) void gemv_wmma_q8_0(PICKED_ARGS, un
     gemv_wmma<Q8_0>(w0, w1, w2, x, y0, y1, y2, r0, r1, r2, n, cols);
 }
 #endif
+MATMUL(q5_0, Q5_0)
 MATMUL(iq4_nl, IQ4_NL)
 MATMUL(q4_k, Q4_K)
 MATMUL(q5_k, Q5_K)
@@ -1036,5 +1045,6 @@ MATMUL(iq4_xs, IQ4_XS)
 #define Q8_ENTRY(NAME, T)                                                                         \
     GEMV_Q8(NAME, T, 1) GEMV_Q8(NAME, T, 2) GEMV_Q8(NAME, T, 4) GEMV_Q8(NAME, T, 8) GEMV_Q8(NAME, T, 16)
 Q8_ENTRY(q8_0, Q8_0)
+Q8_ENTRY(q5_0, Q5_0)
 Q8_ENTRY(q4_k, Q4_K)
 Q8_ENTRY(q6_k, Q6_K)
