@@ -42,7 +42,9 @@ pub(super) const QUANTS: [(GgmlType, &str); 6] = [
 ];
 
 /// Types the expert gemv reads a stacked expert tensor in.
-pub(super) const EXPERT_QUANTS: [(GgmlType, &str); 5] = [
+pub(super) const EXPERT_QUANTS: [(GgmlType, &str); 7] = [
+    (GgmlType::Q8_0, "q8_0"),
+    (GgmlType::Q5_0, "q5_0"),
     (GgmlType::Q4K, "q4_k"),
     (GgmlType::Q6K, "q6_k"),
     (GgmlType::Iq3Xxs, "iq3_xxs"),
@@ -613,7 +615,9 @@ impl Kernels {
                 Some(hip) => gpu.pipe(hip, &format!("moe_gemv_{name}"), 256)?,
                 None if !experts.contains(&ty) => continue,
                 None => match ty {
-                    GgmlType::Q4K | GgmlType::Q6K => gpu.zsl_text(&kernels::moe_gemv(ty), 256)?,
+                    GgmlType::Q8_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q6K => {
+                        gpu.zsl_text(&kernels::moe_gemv(ty), 256)?
+                    }
                     _ => return Err(GpuError::Unsupported(format!("{name} experts off hip"))),
                 },
             };
@@ -1233,7 +1237,7 @@ impl<'a> Plan<'a> {
                 Scalar::U32(u32::from(m.hot.is_some())),
             ],
             [
-                rows.div_ceil(16 * moe_rows_per_wave(cols)),
+                rows.div_ceil(16 * moe_rows_per_wave(w.ty, cols)),
                 pairs.min(m.experts),
                 1,
             ],
@@ -1434,8 +1438,12 @@ impl<'a> Plan<'a> {
 }
 
 /// Rows one wave of `moe_gemv` covers per output row pair.
-fn moe_rows_per_wave(cols: u32) -> u32 {
-    lane_rows(cols / 64)
+fn moe_rows_per_wave(ty: GgmlType, cols: u32) -> u32 {
+    let elems = match ty {
+        GgmlType::Q8_0 | GgmlType::Q5_0 => 32,
+        _ => 64,
+    };
+    lane_rows(cols / elems)
 }
 
 /// Weight rows that share one wave's lanes for rows of `units` dot units,

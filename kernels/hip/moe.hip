@@ -211,6 +211,8 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
         moe_gemv<T, 8, 2>(w, xq, y, start, hot, map, rows, cols, total, expert_bytes, experts,    \
                           mapped);                                                                \
     }
+MOE_GEMV(q8_0, Q8_0)
+MOE_GEMV(q5_0, Q5_0)
 MOE_GEMV(q4_k, Q4_K)
 MOE_GEMV(q6_k, Q6_K)
 MOE_GEMV(iq3_xxs, IQ3_XXS)

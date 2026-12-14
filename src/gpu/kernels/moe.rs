@@ -602,6 +602,7 @@ mod tests {
     use crate::gpu::kernels::HIP;
     use crate::gpu::kernels::int8::tests::check_q8;
     use crate::gpu::kernels::quant::tests::blocks;
+    use crate::gpu::plan::EXPERT_QUANTS;
     use crate::gpu::plan::{Gpu, Op};
     use crate::gpu::test_backends;
     use crate::quant::{dequantize, f16_to_f32};
@@ -854,7 +855,9 @@ mod tests {
             let mma = device.compute_caps().mma.iter().any(|s| {
                 (s.m, s.n, s.k, s.a, s.acc, s.subgroup) == (16, 16, 16, DType::F16, DType::F32, 32)
             });
+            let native = device.backend() == BackendPreference::Hip;
             let mut gpu = Gpu::new(device);
+            let hip = native.then(|| gpu.shader(HIP).unwrap());
             let xb = upload(&mut gpu, &f32s(&x));
             let ob = upload(&mut gpu, &u32s(&order));
             let sb = upload(&mut gpu, &u32s(&start));
@@ -891,8 +894,14 @@ mod tests {
                 .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect();
             let yb = gpu.buffer(pairs * rows * 4).unwrap();
-            for (seed, ty) in [GgmlType::Q4K, GgmlType::Q6K].into_iter().enumerate() {
-                let per = rows * hidden / 256;
+            for (seed, (ty, tname)) in EXPERT_QUANTS.into_iter().enumerate() {
+                if !matches!(
+                    ty,
+                    GgmlType::Q8_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q6K
+                ) {
+                    continue;
+                }
+                let per = rows * hidden / ty.block_elems() as usize;
                 let raw = blocks(ty, experts * per, seed as u32 + 11);
                 let mut w = vec![0f32; experts * rows * hidden];
                 dequantize(ty, &raw, &mut w).unwrap();
@@ -912,8 +921,16 @@ mod tests {
                         })
                         .unzip()
                 };
-                let gemv = gpu.zsl_text(&moe_gemv(ty), 256).unwrap();
-                let span = match hidden / 64 {
+                let mut gemvs = vec![("zsl", gpu.zsl_text(&moe_gemv(ty), 256).unwrap())];
+                if let Some(hip) = hip {
+                    let entry = format!("moe_gemv_{tname}");
+                    gemvs.push(("native", gpu.pipe(hip, &entry, 256).unwrap()));
+                }
+                let unit = match ty {
+                    GgmlType::Q8_0 | GgmlType::Q5_0 => 32,
+                    _ => 64,
+                };
+                let span = match hidden / unit {
                     32.. => 32,
                     16.. => 16,
                     8.. => 8,
@@ -935,7 +952,7 @@ mod tests {
                     .collect();
                 let mb = upload(&mut gpu, &u32s(&map));
                 let (want_q8, mag_q8) = want(&xd);
-                for mapped in [0, 1] {
+                for ((kind, gemv), mapped) in gemvs.iter().flat_map(|&g| [0, 1].map(|m| (g, m))) {
                     gpu.device
                         .write_buffer(yb, 0, &vec![0; pairs * rows * 4])
                         .unwrap();
@@ -954,7 +971,7 @@ mod tests {
                         [(rows as u32).div_ceil(16 * 32 / span), grid_y, 1],
                     );
                     close(
-                        &format!("{name} {ty:?} moe_gemv mapped {mapped}"),
+                        &format!("{name} {kind} {ty:?} moe_gemv mapped {mapped}"),
                         &gpu.read_f32(yb, pairs * rows).unwrap(),
                         &want_q8,
                         &mag_q8,
@@ -962,7 +979,8 @@ mod tests {
                     );
                 }
                 let (want_h, mag_h) = want(&xr);
-                for matrix in [true, false] {
+                let gemm_types = matches!(ty, GgmlType::Q4K | GgmlType::Q6K);
+                for matrix in [true, false].into_iter().filter(|_| gemm_types) {
                     let what = format!("{name} {ty:?} moe_gemm matrix {matrix}");
                     let pipe = match gpu.zsl_text(&moe_gemm(ty, matrix), 128) {
                         Ok(p) => p,

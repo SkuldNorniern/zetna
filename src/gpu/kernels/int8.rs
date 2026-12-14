@@ -15,7 +15,10 @@ const LOW_NIBBLES: u32 = 0x0F0F_0F0F;
 
 /// Elements in one dot unit of `ty`.
 fn unit_elems(ty: GgmlType) -> u32 {
-    if ty == GgmlType::Q8_0 { 32 } else { 64 }
+    match ty {
+        GgmlType::Q8_0 | GgmlType::Q5_0 => 32,
+        _ => 64,
+    }
 }
 
 /// Quantizes `v`, element `i` of `total`, into `xq` like `q8_store` in quant.hip: each 32 lanes
@@ -125,6 +128,32 @@ let d{t} = f16_lo(select((b{t} & 2u) != 0u, hw{t} >> 16u, hw{t}))
 {}",
             words(w, &format!("b{t} + 2u"), 8, &format!("q{t}_"))
         ),
+        GgmlType::Q5_0 => {
+            let mut s = format!(
+                "let b{t} = {rb} + u * 22u
+let hw{t} = {w}[b{t} / 4u]
+let d{t} = f16_lo(select((b{t} & 2u) != 0u, hw{t} >> 16u, hw{t}))
+"
+            );
+            s += &words(w, &format!("b{t} + 2u"), 1, &format!("h{t}_"));
+            s += &words(w, &format!("b{t} + 6u"), 4, &format!("s{t}_"));
+            for k in 0..4 {
+                for (half, sh, bit) in [(0, 0, 0), (4, 4, 16)] {
+                    let bytes: Vec<String> = (0..4)
+                        .map(|i| {
+                            format!(
+                                "((((((s{t}_{k} >> {}u) & 15u) | (((h{t}_0 >> {}u) & 1u) << 4u)) + 240u) & 255u) << {}u)",
+                                8 * i + sh,
+                                bit + 4 * k + i,
+                                8 * i
+                            )
+                        })
+                        .collect();
+                    s += &format!("let q{t}_{} = {}\n", k + half, bytes.join(" | "));
+                }
+            }
+            s
+        }
         GgmlType::Q4K => {
             let mut s = format!(
                 "let b{t} = ({rb} + (u / 4u) * 144u) / 4u
@@ -216,7 +245,7 @@ let si{t} = hh{t} * 8u + u % 2u
 /// `xw` of `xq`, whose block scales start at word `xs`, into `acc`. `g` tags its locals.
 fn unit_dot(ty: GgmlType, t: &str, xw: &str, xs: &str, acc: &str, g: &str) -> String {
     match ty {
-        GgmlType::Q8_0 => {
+        GgmlType::Q8_0 | GgmlType::Q5_0 => {
             let mut s = format!("let xb{g} = {xw} + u * 8u\nlet s{g}: i32 = 0\n");
             for k in 0..8 {
                 s += &format!("s{g} = dot4_i8(q{t}_{k}, xq[xb{g} + {k}u], s{g})\n");

@@ -113,9 +113,10 @@ __device__ __forceinline__ void scale_min_k4(int j, const unsigned char* q, floa
     }
 }
 
-enum { Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ3_XXS = 18, IQ4_NL = 20, IQ3_S = 21, IQ4_XS = 23 };
+enum { Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ3_XXS = 18, IQ4_NL = 20, IQ3_S = 21, IQ4_XS = 23 };
 
 template <int T> struct Layout;
+template <> struct Layout<Q5_0> { static constexpr int E = 32, B = 22; };
 template <> struct Layout<Q8_0> { static constexpr int E = 32, B = 34; };
 template <> struct Layout<IQ4_NL> { static constexpr int E = 32, B = 18; };
 template <> struct Layout<Q4_K> { static constexpr int E = 256, B = 144; };
@@ -302,6 +303,39 @@ template <> struct Q8Unit<Q8_0> {
         return d * xd[u].x * (float)s;
     }
 };
+/// Q5_0 unit: one block, low nibbles of `qs` with `qh` bits 0..15 then high nibbles with 16..31.
+template <> struct Q8Unit<Q5_0> {
+    static constexpr int ELEMS = 32;
+    int q[8];
+    float d;
+    __device__ void load(const unsigned char* row, unsigned int u) {
+        const unsigned short* b = (const unsigned short*)(row + (size_t)u * 22);
+        d = (float)f16_bits(b[0]);
+        unsigned int qh = b[1] | ((unsigned int)b[2] << 16);
+        for (int k = 0; k < 4; ++k) {
+            unsigned int qs = b[3 + 2 * k] | ((unsigned int)b[4 + 2 * k] << 16);
+            int lo = 0, hi = 0;
+            for (int i = 0; i < 4; ++i) {
+                unsigned int j = 4 * k + i, nib = (qs >> (8 * i)) & 0xFFu;
+                int l = (int)((nib & 15u) | (((qh >> j) & 1u) << 4)) - 16;
+                int h = (int)((nib >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+                lo |= (l & 0xFF) << (8 * i);
+                hi |= (h & 0xFF) << (8 * i);
+            }
+            q[k] = lo;
+            q[k + 4] = hi;
+        }
+    }
+    __device__ float dot(unsigned int u, const signed char* xq, const float2* xd) const {
+        const int4* xs = (const int4*)(xq + (size_t)u * 32);
+        int4 x0 = xs[0], x1 = xs[1];
+        int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        int s = 0;
+        for (int k = 0; k < 8; ++k) s = dot4(q[k], xv[k], s);
+        return d * xd[u].x * (float)s;
+    }
+};
+
 /// Q4_K unit: a superblock quarter, sub-blocks 2q (low nibbles) and 2q + 1 (high).
 template <> struct Q8Unit<Q4_K> {
     static constexpr int ELEMS = 64;
