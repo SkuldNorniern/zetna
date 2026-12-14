@@ -8,6 +8,7 @@ mod hyper;
 mod moe;
 mod norm;
 mod ple;
+mod quant;
 
 pub(super) use attention::*;
 pub(super) use deltanet::*;
@@ -17,6 +18,7 @@ pub(super) use hyper::*;
 pub(super) use moe::*;
 pub(super) use norm::*;
 pub(super) use ple::*;
+pub(super) use quant::*;
 
 pub(in crate::gpu) const HIP: &str = concat!(
     include_str!("../../../kernels/hip/common.hip"),

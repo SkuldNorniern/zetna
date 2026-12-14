@@ -9,7 +9,7 @@ use zengpu::hal::{
     ComputePipelineDesc, DispatchOp, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
     ShaderDesc, ShaderHandle, Submission,
 };
-use zengpu::shader::ZslShader;
+use zengpu::shader::{ZslShader, create_zsl};
 
 use super::engine::KvFormat;
 use super::layers::{Moe, MoeKernels, MoeScratch};
@@ -217,6 +217,13 @@ impl Gpu {
         Ok(p)
     }
 
+    /// A kernel from ZSL text, lowered for this device.
+    pub fn zsl_text(&mut self, src: &str, block: u32) -> Result<PipelineHandle, GpuError> {
+        let (shader, entry) = create_zsl(&*self.device, src)?;
+        self.shaders.push(shader);
+        self.pipe(shader, &entry, block)
+    }
+
     pub fn zsl(&mut self, z: &ZslShader, block: u32) -> Result<PipelineHandle, GpuError> {
         let (shader, entry) = z.create(&*self.device)?;
         self.shaders.push(shader);
@@ -369,40 +376,81 @@ pub(super) struct Kernels {
     pub add_rms: PipelineHandle,
 }
 
+/// The native HIP matmuls for every quant type.
+fn native_matmuls(gpu: &mut Gpu, hip: ShaderHandle) -> Result<HashMap<GgmlType, Matmul>, GpuError> {
+    let wmma = gpu.pipe(hip, "gemm_wmma_q8_0", 128).is_ok();
+    let mut mm = HashMap::new();
+    for (ty, name) in QUANTS {
+        let gemm = if wmma {
+            gpu.pipe(hip, &format!("gemm_wmma_{name}"), 128)?
+        } else {
+            gpu.pipe(hip, &format!("gemm_{name}"), 256)?
+        };
+        mm.insert(
+            ty,
+            Matmul {
+                gemv: gpu.pipe(hip, &format!("gemv_{name}"), 256)?,
+                gemv_wmma: gpu.pipe(hip, &format!("gemv_wmma_{name}"), 128).ok(),
+                gemv_rows: [
+                    gpu.pipe(hip, &format!("gemv_rows2_{name}"), 256)?,
+                    gpu.pipe(hip, &format!("gemv_rows4_{name}"), 256)?,
+                    gpu.pipe(hip, &format!("gemv_rows8_{name}"), 256)?,
+                    gpu.pipe(hip, &format!("gemv_rows16_{name}"), 256)?,
+                ],
+                gemv_silu: gpu.pipe(hip, &format!("gemv_silu_{name}"), 256)?,
+                gemv_q8: Q8_ROWS
+                    .map(|r| gpu.pipe(hip, &format!("gemv_q8_{r}_{name}"), 256).ok())
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|v| v.try_into().ok()),
+                gemm,
+                embed: gpu.pipe(hip, &format!("embed_{name}"), 256)?,
+                gemm_q: gpu.pipe(hip, &format!("gemm_q_{name}"), 256).ok(),
+            },
+        );
+    }
+    Ok(mm)
+}
+
+/// ZSL matmuls for the quant types in `types`, lowered for this device.
+fn portable_matmuls(
+    gpu: &mut Gpu,
+    types: &[GgmlType],
+) -> Result<HashMap<GgmlType, Matmul>, GpuError> {
+    let mut mm = HashMap::new();
+    for (ty, _) in QUANTS
+        .into_iter()
+        .filter(|q| types.contains(&q.0) || q.0 == GgmlType::Q8_0)
+    {
+        let rows = ROWS.map(|(r, w)| gpu.zsl_text(&kernels::matvec(ty, r, w, true), 256));
+        let [r2, r4, r8, r16] = rows;
+        mm.insert(
+            ty,
+            Matmul {
+                gemv: gpu.zsl_text(&kernels::matvec(ty, 1, 1, false), 256)?,
+                gemv_rows: [r2?, r4?, r8?, r16?],
+                gemv_wmma: None,
+                gemv_silu: gpu.zsl_text(&kernels::gemv_silu(ty), 256)?,
+                gemv_q8: None,
+                gemm: gpu.zsl_text(&kernels::gemm(ty), 256)?,
+                embed: gpu.zsl_text(&kernels::embed(ty), 256)?,
+                gemm_q: None,
+            },
+        );
+    }
+    Ok(mm)
+}
+
 impl Kernels {
-    pub fn new(gpu: &mut Gpu) -> Result<Self, GpuError> {
+    /// Kernels for a model whose quantized weights are of `types`. HIP takes the native matmuls;
+    /// every other backend the ZSL ones, built only for `types`.
+    pub fn new(gpu: &mut Gpu, types: &[GgmlType]) -> Result<Self, GpuError> {
         let hip = gpu.shader(kernels::HIP)?;
-        let wmma = gpu.pipe(hip, "gemm_wmma_q8_0", 128).is_ok();
-        let mut mm = HashMap::new();
-        for (ty, name) in QUANTS {
-            let gemm = if wmma {
-                gpu.pipe(hip, &format!("gemm_wmma_{name}"), 128)?
-            } else {
-                gpu.pipe(hip, &format!("gemm_{name}"), 256)?
-            };
-            mm.insert(
-                ty,
-                Matmul {
-                    gemv: gpu.pipe(hip, &format!("gemv_{name}"), 256)?,
-                    gemv_wmma: gpu.pipe(hip, &format!("gemv_wmma_{name}"), 128).ok(),
-                    gemv_rows: [
-                        gpu.pipe(hip, &format!("gemv_rows2_{name}"), 256)?,
-                        gpu.pipe(hip, &format!("gemv_rows4_{name}"), 256)?,
-                        gpu.pipe(hip, &format!("gemv_rows8_{name}"), 256)?,
-                        gpu.pipe(hip, &format!("gemv_rows16_{name}"), 256)?,
-                    ],
-                    gemv_silu: gpu.pipe(hip, &format!("gemv_silu_{name}"), 256)?,
-                    gemv_q8: Q8_ROWS
-                        .map(|r| gpu.pipe(hip, &format!("gemv_q8_{r}_{name}"), 256).ok())
-                        .into_iter()
-                        .collect::<Option<Vec<_>>>()
-                        .and_then(|v| v.try_into().ok()),
-                    gemm,
-                    embed: gpu.pipe(hip, &format!("embed_{name}"), 256)?,
-                    gemm_q: gpu.pipe(hip, &format!("gemm_q_{name}"), 256).ok(),
-                },
-            );
-        }
+        let mm = if gpu.device.backend() == BackendPreference::Hip {
+            native_matmuls(gpu, hip)?
+        } else {
+            portable_matmuls(gpu, types)?
+        };
         let (mut prefill, mut decode, mut store_q) = (Vec::new(), Vec::new(), Vec::new());
         for f in KvFormat::ALL {
             let t = f.tag();

@@ -29,6 +29,8 @@ use crate::model::ModelError;
 use zengpu::cuda::CudaInstance;
 #[cfg(feature = "hip")]
 use zengpu::hip::HipInstance;
+#[cfg(all(test, feature = "vulkan"))]
+use zengpu::{hal::AdapterRequest, vulkan::VulkanInstance};
 
 pub use engine::{CHUNK, Decoded, Engine, Fill, HeadGpu, KvFormat, PAGE, Pick};
 pub use plan::{MAX_BATCH, MAX_ROWS};
@@ -271,10 +273,9 @@ pub(crate) type TestGpu = (PathBuf, Vec<Arc<dyn GpuDevice>>, MutexGuard<'static,
 /// device fails the test instead.
 #[cfg(test)]
 pub(crate) fn test_setup(model: &str) -> Option<TestGpu> {
-    static GPU: Mutex<()> = Mutex::new(());
     let require = env::var_os("ZETNA_REQUIRE_GPU").is_some();
     let path = test_models().map(|r| r.join(model)).filter(|p| p.exists());
-    let lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = TEST_GPU.lock().unwrap_or_else(|e| e.into_inner());
     let devices = open_devices().unwrap_or_default();
     match path {
         Some(path) if !devices.is_empty() => Some((path, devices, lock)),
@@ -282,6 +283,47 @@ pub(crate) fn test_setup(model: &str) -> Option<TestGpu> {
         _ => None,
     }
 }
+
+/// The first device of each backend built in, HIP, CUDA then Vulkan, with the
+/// test gpu lock held.
+#[cfg(test)]
+pub(crate) fn test_backends() -> (Vec<Arc<dyn GpuDevice>>, MutexGuard<'static, ()>) {
+    let lock = TEST_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg_attr(
+        not(any(feature = "hip", feature = "cuda", feature = "vulkan")),
+        allow(unused_mut)
+    )]
+    let mut out: Vec<Arc<dyn GpuDevice>> = Vec::new();
+    let mut open = |adapter: Option<Box<dyn GpuAdapter>>| {
+        if let Some(d) = adapter.and_then(|a| a.open(DeviceRequest::default()).ok()) {
+            out.push(Arc::from(d));
+        }
+    };
+    #[cfg(feature = "hip")]
+    open(
+        HipInstance::with_wait(WAIT)
+            .ok()
+            .and_then(|i| i.enumerate_adapters().into_iter().next()),
+    );
+    #[cfg(feature = "cuda")]
+    open(
+        CudaInstance::with_wait(WAIT)
+            .enumerate_adapters()
+            .into_iter()
+            .next(),
+    );
+    #[cfg(feature = "vulkan")]
+    open(
+        VulkanInstance::new()
+            .ok()
+            .and_then(|i| i.request_adapter(AdapterRequest::default())),
+    );
+    drop(open);
+    (out, lock)
+}
+
+#[cfg(test)]
+static TEST_GPU: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -426,7 +468,7 @@ mod tests {
         };
         let device = devices[0].clone();
         let mut gpu = Gpu::new(device);
-        let k = Kernels::new(&mut gpu).unwrap();
+        let k = Kernels::new(&mut gpu, &QUANTS.map(|q| q.0)).unwrap();
         let g = GgufFile::open(&path).unwrap();
         for (ty, name) in QUANTS {
             let t = g

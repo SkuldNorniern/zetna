@@ -12,6 +12,7 @@ use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
 use super::plan::{Gpu, Kernels, MAX_ROWS, PART_FLOATS, Plan, Weight};
 use crate::arch::{ArchSpec, Ffn, Mixer};
+use crate::gguf::GgmlType;
 use crate::gguf::GgufFile;
 
 pub(super) struct Scratch {
@@ -195,7 +196,8 @@ impl Stage {
         format: KvFormat,
     ) -> Result<Self, GpuModelError> {
         let mut gpu = Gpu::new(device);
-        let k = Kernels::new(&mut gpu)?;
+        let types: Vec<GgmlType> = g.tensors.iter().map(|t| t.ty).collect();
+        let k = Kernels::new(&mut gpu, &types)?;
         let experts = c.layers.iter().map(|l| l.ffn.experts()).max().unwrap_or(0);
         let mk = MixerKernels::new(&mut gpu, &k, experts)?;
         let factors = if c.attention().any(|a| a.rope_factors) {
