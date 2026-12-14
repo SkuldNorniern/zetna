@@ -798,9 +798,8 @@ pub(super) struct Cut {
     pub at: usize,
     pub join: usize,
     pub tally: BufferHandle,
-    pub x: BufferHandle,
-    pub ids: BufferHandle,
-    pub wts: BufferHandle,
+    /// The layer's routed ids, their weights and its input rows, in turn.
+    pub pack: BufferHandle,
     pub cpu: BufferHandle,
     pub top_k: u32,
     pub hidden: u32,
@@ -1141,6 +1140,10 @@ impl<'a> Plan<'a> {
         }
         let kinds = [m.gate.ty, m.up.ty, m.down.ty];
         if let (true, Some(tally)) = (self.cold, m.tally) {
+            let ids = u64::from(pairs) * 4;
+            self.copy_to(sc.ids, 0, sc.pack, 0, ids);
+            self.copy_to(sc.wts, 0, sc.pack, ids, ids);
+            self.copy_to(x, 0, sc.pack, 2 * ids, u64::from(n * hidden) * 4);
             let at = self.ops.len();
             if m.hot.is_some() {
                 self.launch(
@@ -1160,9 +1163,7 @@ impl<'a> Plan<'a> {
                 at,
                 join,
                 tally,
-                x,
-                ids: sc.ids,
-                wts: sc.wts,
+                pack: sc.pack,
                 cpu: sc.cpu,
                 top_k,
                 hidden,

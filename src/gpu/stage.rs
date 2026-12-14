@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zengpu::hal::{BufferHandle, GpuDevice, GpuError, Scalar, Submission};
@@ -149,6 +149,8 @@ pub(super) struct Stage {
     /// Device copies of the experts routed to most, when the experts spill
     /// to host memory.
     pub tier: Option<Tier>,
+    /// Host copies for the cuts of `submit_cuts`, kept between passes.
+    io: Mutex<HostIo>,
     /// Keys and values of each attention layer, paged or a per-sequence ring.
     pub kv: Vec<(BufferHandle, BufferHandle)>,
     /// Token bytes of each layer's cache, and whether it is paged.
@@ -382,6 +384,7 @@ impl Stage {
                     up: sized(pairs * f * 4)?,
                     xh: sized(pairs * h.max(f) * 2)?,
                     cpu: sized(CPU_ROWS * h * 4)?,
+                    pack: sized(CPU_ROWS * (2 * top_k + h) * 4)?,
                     count: {
                         let b = sized(2 * experts * 4)?;
                         gpu.device.write_buffer(b, 0, &vec![0u8; 2 * experts * 4])?;
@@ -452,6 +455,7 @@ impl Stage {
         }
         Ok(Self {
             tier: None,
+            io: Mutex::default(),
             kv: Vec::new(),
             kv_rows: Vec::new(),
             qkeys: Vec::new(),
@@ -657,22 +661,36 @@ impl Stage {
         let mut from = 0;
         if let Some(tier) = &self.tier {
             let d = &self.gpu.device;
+            let mut guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            let io = &mut *guard;
             for cut in &plan.cuts {
                 self.gpu
                     .submit_async(&plan.ops[from..cut.at])?
                     .wait(Duration::MAX)?;
-                let pairs = u64::from(plan.n * cut.top_k) * 4;
-                let ids = words(&d.read_buffer(cut.ids, 0, pairs)?, u32::from_le_bytes);
-                let wts = words(&d.read_buffer(cut.wts, 0, pairs)?, f32::from_le_bytes);
-                let width = u64::from(plan.n * cut.hidden) * 4;
-                let x = words(&d.read_buffer(cut.x, 0, width)?, f32::from_le_bytes);
+                let pairs = (plan.n * cut.top_k) as usize;
+                let width = (plan.n * cut.hidden) as usize;
+                io.raw.resize((2 * pairs + width) * 4, 0);
+                d.read_buffer_into(cut.pack, 0, &mut io.raw)?;
                 if cut.join > cut.at {
                     held.push(self.gpu.submit_async(&plan.ops[cut.at..cut.join])?);
                 }
-                let mut sum = vec![0f32; x.len()];
-                tier.cold(cut, &ids, &wts, &x, &mut sum)?;
-                let raw: Vec<u8> = sum.iter().flat_map(|v| v.to_le_bytes()).collect();
-                held.push(d.submit_write_buffer(0, cut.cpu, 0, &raw)?);
+                let words = io.raw.as_chunks::<4>().0;
+                io.ids.clear();
+                io.ids
+                    .extend(words[..pairs].iter().map(|&w| u32::from_le_bytes(w)));
+                io.wts.clear();
+                io.wts.extend(
+                    words[pairs..2 * pairs]
+                        .iter()
+                        .map(|&w| f32::from_le_bytes(w)),
+                );
+                io.x.clear();
+                io.x.extend(words[2 * pairs..].iter().map(|&w| f32::from_le_bytes(w)));
+                io.sum.resize(width, 0.0);
+                tier.cold(cut, &io.ids, &io.wts, &io.x, &mut io.sum)?;
+                io.raw.clear();
+                io.raw.extend(io.sum.iter().flat_map(|v| v.to_le_bytes()));
+                held.push(d.submit_write_buffer(0, cut.cpu, 0, &io.raw)?);
                 from = cut.join;
             }
         }
@@ -937,6 +955,13 @@ pub(super) fn ring_tokens(c: &ArchSpec) -> usize {
         .map_or(0, |w| (w + CHUNK).next_multiple_of(PAGE))
 }
 
-fn words<T>(raw: &[u8], f: fn([u8; 4]) -> T) -> Vec<T> {
-    raw.as_chunks::<4>().0.iter().map(|&w| f(w)).collect()
+/// Host copies of one cut: the bytes read or written, and the routed ids,
+/// weights, input rows and host expert sum.
+#[derive(Default)]
+struct HostIo {
+    raw: Vec<u8>,
+    ids: Vec<u32>,
+    wts: Vec<f32>,
+    x: Vec<f32>,
+    sum: Vec<f32>,
 }
