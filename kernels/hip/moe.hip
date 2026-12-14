@@ -156,6 +156,7 @@ extern "C" __global__ __launch_bounds__(256) void moe_gather_q8(
 /// Expert `blockIdx.y` over its run of sorted pairs in `xq` (`total` pairs of
 /// `cols` int8 values, then their block scales), `R` pairs per pass. With
 /// `mapped`, an expert is read from slot `map[expert]` of `hot`, or of `w` with `HOST` set.
+/// With `mapped` 2, an expert in `w` gives zeros and is not read.
 template <int T, int R, int W>
 __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y,
                          const unsigned int* start, const unsigned char* hot,
@@ -169,6 +170,7 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
     unsigned int slot = mapped ? map[e] : (HOST | e);
     const unsigned char* we = (slot & HOST) ? w + (size_t)(slot & ~HOST) * expert_bytes
                                             : hot + (size_t)slot * expert_bytes;
+    bool skip = mapped == 2 && (slot & HOST);
     unsigned int units = cols / Q8Unit<T>::ELEMS;
     unsigned int span = lane_span(units), per = 32 / span;
     unsigned int lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
@@ -180,7 +182,7 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
         const signed char* xr = xq + (size_t)(s0 + i0) * cols;
         const float2* xdr = xd_all + (size_t)(s0 + i0) * cols / 32;
         float acc[W][R] = {};
-        for (unsigned int u = lane; u < units; u += span) {
+        for (unsigned int u = skip ? units : lane; u < units; u += span) {
             Q8Unit<T> wv[W];
             for (int w2 = 0; w2 < W; ++w2)
                 wv[w2].load(row_ptr<T>(we, min(row0 + w2, rows - 1), cols), u);

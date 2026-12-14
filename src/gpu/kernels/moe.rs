@@ -337,7 +337,7 @@ const HOST: &str = "2147483648u";
 
 /// Expert `group_id().y` of the active list in `start` over its run of sorted int8 pairs in `xq`,
 /// read from slot `map[expert]` of `hot`, or of `w` with `HOST` set, when `mapped` is set, as
-/// `moe_gemv_{type}`. Launch: `[w, xq, y, start, hot, map]`, `(rows, cols, total, expert_bytes,
+/// `moe_gemv_{type}`. With `mapped` 2, an expert in `w` gives zeros and is not read. Launch: `[w, xq, y, start, hot, map]`, `(rows, cols, total, expert_bytes,
 /// experts, mapped)`, 256 wide, grid `[rows / (16 * (32 / span)), min(pairs, experts)]`.
 pub(in crate::gpu) fn moe_gemv(ty: GgmlType) -> String {
     let mut s = format!(
@@ -368,8 +368,17 @@ let tw = p.total * p.cols / 4u
             "let xw{i} = (i0 + min({i}u, n - 1u)) * (p.cols / 4u)\nlet xs{i} = tw + 2u * (i0 + min({i}u, n - 1u)) * (p.cols / 32u)\n"
         );
     }
-    for (test, w) in [("!=", "w"), ("==", "hot")] {
-        s += &format!("if (slot & {HOST}) {test} 0u {{\n");
+    s += &format!("if (slot & {HOST}) != 0u && p.mapped == 2u {{\n");
+    for i in 0..PASS {
+        for k in 0..WIDE {
+            s += &format!(
+                "if lane == 0u && row0 + {k}u < p.rows && {i}u < n {{\ny[(i0 + {i}u) * p.rows + row0 + {k}u] = 0.0\n}}\n"
+            );
+        }
+    }
+    s += "}\n";
+    for (test, w) in [("!= 0u && p.mapped != 2u", "w"), ("== 0u", "hot")] {
+        s += &format!("if (slot & {HOST}) {test} {{\n");
         s += &dots(ty, w, PASS, "n");
         for i in 0..PASS {
             for k in 0..WIDE {
@@ -952,9 +961,16 @@ mod tests {
                     .collect();
                 let mb = upload(&mut gpu, &u32s(&map));
                 let (want_q8, mag_q8) = want(&xd);
-                for ((kind, gemv), mapped) in gemvs.iter().flat_map(|&g| [0, 1].map(|m| (g, m))) {
+                let mut want_skip = want_q8.clone();
+                for (i, v) in want_skip.iter_mut().enumerate() {
+                    if ids[order[i / rows] as usize] % 2 == 1 {
+                        *v = 0.0;
+                    }
+                }
+                for ((kind, gemv), mapped) in gemvs.iter().flat_map(|&g| [0, 1, 2].map(|m| (g, m)))
+                {
                     gpu.device
-                        .write_buffer(yb, 0, &vec![0; pairs * rows * 4])
+                        .write_buffer(yb, 0, &u32s(&vec![1.0f32.to_bits(); pairs * rows]))
                         .unwrap();
                     run(
                         &gpu,
@@ -973,7 +989,7 @@ mod tests {
                     close(
                         &format!("{name} {kind} {ty:?} moe_gemv mapped {mapped}"),
                         &gpu.read_f32(yb, pairs * rows).unwrap(),
-                        &want_q8,
+                        if mapped == 2 { &want_skip } else { &want_q8 },
                         &mag_q8,
                         1e-4,
                     );
