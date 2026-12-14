@@ -441,8 +441,8 @@ let qp = qj % 4u
         s += &words("w", "qb + (qj / 4u) * 64u + (qp % 2u) * 32u", 8, "qL");
         s += &words("w", "qb + 128u + (qj / 4u) * 32u", 8, "qH");
         s += &words("w", "qb + 192u + (qj / 4u) * 8u + 2u * qp", 1, "qC");
-        s += &words("w", "qb + 208u", 1, "qD");
-        s += "let qd = f16_lo(qD0)
+        s += "let qD = w[(qb + 208u) / 4u]
+let qd = f16_lo(select((qb & 2u) != 0u, qD >> 16u, qD))
 let qs0 = qd * f32(sbyte(qC0, 0u))
 let qs1 = qd * f32(sbyte(qC0, 1u))
 let qls = (qp / 2u) * 4u

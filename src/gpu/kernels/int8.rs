@@ -193,8 +193,12 @@ let l0{t} = (u % 2u) * 16u
                 &format!("H{t}_"),
             );
             s += &words(w, &format!("b{t} + 192u"), 4, &format!("S{t}_"));
-            s += &words(w, &format!("b{t} + 208u"), 1, &format!("D{t}_"));
-            s += &format!("let d{t} = f16_lo(D{t}_0)\nlet si{t} = hh{t} * 8u + u % 2u\n");
+            s += &format!(
+                "let D{t}_ = {w}[(b{t} + 208u) / 4u]
+let d{t} = f16_lo(select((b{t} & 2u) != 0u, D{t}_ >> 16u, D{t}_))
+let si{t} = hh{t} * 8u + u % 2u
+"
+            );
             for p in 0..4 {
                 let i = format!("si{t} + {}u", 2 * p);
                 s += &format!(
