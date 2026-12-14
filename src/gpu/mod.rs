@@ -28,6 +28,7 @@ use zengpu::hal::{DeviceRequest, GpuAdapter, GpuDevice, GpuError};
 use crate::gguf::test_models;
 use crate::gguf::{GgmlType, GgufError};
 use crate::model::ModelError;
+use crate::quant::QuantError;
 #[cfg(feature = "cuda")]
 use zengpu::cuda::CudaInstance;
 #[cfg(all(test, feature = "vulkan"))]
@@ -57,6 +58,7 @@ pub enum GpuModelError {
         need: u64,
         free: u64,
     },
+    Quant(QuantError),
 }
 
 impl fmt::Display for GpuModelError {
@@ -71,6 +73,7 @@ impl fmt::Display for GpuModelError {
             GpuModelError::ContextFull(n) => write!(f, "context of {n} tokens is full"),
             GpuModelError::KvFull => write!(f, "kv cache pool is full"),
             GpuModelError::EmptyPrompt => write!(f, "prompt has no tokens"),
+            GpuModelError::Quant(e) => write!(f, "host experts: {e}"),
             GpuModelError::HostMemory { need, free } => write!(
                 f,
                 "spilled experts need {} MiB of host memory, {} MiB free",
@@ -86,6 +89,12 @@ impl error::Error for GpuModelError {}
 impl From<ModelError> for GpuModelError {
     fn from(e: ModelError) -> Self {
         GpuModelError::Model(e)
+    }
+}
+
+impl From<QuantError> for GpuModelError {
+    fn from(e: QuantError) -> Self {
+        GpuModelError::Quant(e)
     }
 }
 

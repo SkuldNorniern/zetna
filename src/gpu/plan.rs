@@ -786,6 +786,27 @@ pub(super) struct Plan<'a> {
     /// wide chunks, with its width, row count, and the op count right after
     /// it was written; valid only while no other op has run since.
     packed: Option<(BufferHandle, u32, u32, usize)>,
+    /// Whether the host runs the host slot experts of spilled layers.
+    pub cold: bool,
+    pub cuts: Vec<Cut>,
+}
+
+/// Host slot experts of one spilled layer, which the host runs once ops up
+/// to `at` are done, while ops up to `join` run the device slot ones. Ops
+/// from `join` add the host sum in `cpu` to the layer output.
+pub(super) struct Cut {
+    pub at: usize,
+    pub join: usize,
+    pub tally: BufferHandle,
+    pub x: BufferHandle,
+    pub ids: BufferHandle,
+    pub wts: BufferHandle,
+    pub cpu: BufferHandle,
+    pub top_k: u32,
+    pub hidden: u32,
+    pub ffn: u32,
+    pub act: Act,
+    pub types: [GgmlType; 3],
 }
 
 /// Workgroups below which a prefill gemm splits along `cols`.
@@ -815,6 +836,8 @@ impl<'a> Plan<'a> {
             half: None,
             part: None,
             packed: None,
+            cold: false,
+            cuts: Vec::new(),
         }
     }
 
@@ -1092,7 +1115,6 @@ impl<'a> Plan<'a> {
     ) {
         let (n, pairs) = (self.n, self.n * top_k);
         let act = Scalar::U32(u32::from(func == Act::GeluTanh));
-        let (rows_in, rows_ffn) = (hidden, ffn);
         if n as usize > MAX_ROWS && hidden.is_multiple_of(16) {
             self.tiled_gemm(self.k.f32_gemm, x, m.router, sc.gate, m.experts, hidden);
         } else {
@@ -1116,6 +1138,39 @@ impl<'a> Plan<'a> {
                 vec![Scalar::U32(pairs)],
                 flat(pairs),
             );
+        }
+        let kinds = [m.gate.ty, m.up.ty, m.down.ty];
+        if let (true, Some(tally)) = (self.cold, m.tally) {
+            let at = self.ops.len();
+            if m.hot.is_some() {
+                self.launch(
+                    mo.group,
+                    &[sc.ids, sc.order, sc.pos, sc.start],
+                    vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
+                    [1, 1, 1],
+                );
+                self.moe_rows(m, sc, x, out, hidden, ffn, top_k, act, 2);
+            }
+            let join = self.ops.len();
+            match m.hot {
+                Some(_) => self.add(out, sc.cpu, n * hidden),
+                None => self.copy_to(sc.cpu, 0, out, 0, u64::from(n * hidden) * 4),
+            }
+            self.cuts.push(Cut {
+                at,
+                join,
+                tally,
+                x,
+                ids: sc.ids,
+                wts: sc.wts,
+                cpu: sc.cpu,
+                top_k,
+                hidden,
+                ffn,
+                act: func,
+                types: kinds,
+            });
+            return;
         }
         if n as usize > MAX_ROWS {
             self.launch(
@@ -1144,7 +1199,6 @@ impl<'a> Plan<'a> {
                 [1, 1, 1],
             );
         }
-        let kinds = [m.gate.ty, m.up.ty, m.down.ty];
         let gemm = self.k.moe_gemm.filter(|_| {
             m.hot.is_none()
                 && n as usize > MAX_ROWS
@@ -1180,21 +1234,41 @@ impl<'a> Plan<'a> {
             );
             return;
         }
+        let mapped = u32::from(m.hot.is_some());
+        self.moe_rows(m, sc, x, out, hidden, ffn, top_k, act, mapped);
+    }
+
+    /// Groups the routed pairs of few rows by expert, runs the int8 expert
+    /// gemvs with `mapped` as `moe_gemv` takes it, and sums them into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_rows(
+        &mut self,
+        m: &Moe,
+        sc: &MoeScratch,
+        x: BufferHandle,
+        out: BufferHandle,
+        hidden: u32,
+        ffn: u32,
+        top_k: u32,
+        act: Scalar,
+        mapped: u32,
+    ) {
+        let (n, pairs) = (self.n, self.n * top_k);
         self.launch(
             self.k.moe_gather_q8,
             &[x, sc.order, sc.xq],
-            vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(rows_in)],
+            vec![Scalar::U32(pairs), Scalar::U32(top_k), Scalar::U32(hidden)],
             flat(pairs * hidden),
         );
-        self.moe_matmul(m, 0, sc.xq, sc.gate, sc.start, ffn, hidden, pairs);
-        self.moe_matmul(m, 1, sc.xq, sc.up, sc.start, ffn, hidden, pairs);
+        self.moe_matmul(m, 0, sc.xq, sc.gate, sc.start, ffn, hidden, pairs, mapped);
+        self.moe_matmul(m, 1, sc.xq, sc.up, sc.start, ffn, hidden, pairs, mapped);
         self.launch(
             self.k.glu_q8,
             &[sc.gate, sc.up, sc.gate, sc.xq2],
-            vec![Scalar::U32(pairs * rows_ffn), act],
+            vec![Scalar::U32(pairs * ffn), act],
             flat(pairs * ffn),
         );
-        self.moe_matmul(m, 2, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs);
+        self.moe_matmul(m, 2, sc.xq2, sc.dn, sc.start, hidden, ffn, pairs, mapped);
         self.launch(
             self.k.moe_combine,
             &[sc.dn, sc.wts, sc.pos, out],
@@ -1247,6 +1321,7 @@ impl<'a> Plan<'a> {
         rows: u32,
         cols: u32,
         pairs: u32,
+        mapped: u32,
     ) {
         let w = [m.gate, m.up, m.down][mat];
         let blocks = expert_bytes(w.ty, rows, cols);
@@ -1261,7 +1336,7 @@ impl<'a> Plan<'a> {
                 Scalar::U32(pairs),
                 Scalar::U32(blocks),
                 Scalar::U32(m.experts),
-                Scalar::U32(u32::from(m.hot.is_some())),
+                Scalar::U32(mapped),
             ],
             [
                 rows.div_ceil(16 * rows_per_wave(w.ty, cols)),
@@ -1643,7 +1718,7 @@ mod tests {
                         vec![Scalar::U32(n), Scalar::U32(c)],
                         flat(n * c),
                     );
-                    p.moe_matmul(&m, 0, xq, yb, sb, r, c, n);
+                    p.moe_matmul(&m, 0, xq, yb, sb, r, c, n, u32::from(m.hot.is_some()));
                     gpu.submit(&p.ops).unwrap();
                     let got = gpu.read_f32(yb, pairs * rows).unwrap();
                     let mut dense = vec![0f32; rows * cols];

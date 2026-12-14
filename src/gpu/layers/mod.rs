@@ -141,6 +141,8 @@ pub(super) struct MoeScratch {
     pub xh: BufferHandle,
     /// Pairs per expert, then each expert's placed pairs; zero between passes.
     pub count: BufferHandle,
+    /// Sum of the host slot experts of `CPU_ROWS` rows.
+    pub cpu: BufferHandle,
 }
 
 pub(super) enum FfnWeights {

@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::mem;
 use std::ops::Range;
+use std::panic;
+use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
@@ -15,9 +17,11 @@ use zengpu::hal::{BufferHandle, GpuError};
 
 use super::GpuModelError;
 use super::layers::{Hot, Moe};
-use super::plan::{Gpu, Kernels, Plan};
+use super::plan::{Cut, Gpu, Kernels, Plan};
+use crate::arch::Act;
 use crate::gguf::{GgufError, GgufFile};
 use crate::model::ModelError;
+use crate::quant::{Q8Row, QuantError, matvec};
 
 /// Bit of a `Hot::map` entry whose slot is a host slot.
 pub(super) const HOST_BIT: u32 = 1 << 31;
@@ -31,11 +35,17 @@ const HOST_RESERVE: u64 = 8 << 30;
 const FILL_BYTES: u64 = 64 << 20;
 /// Threads reading the model file at once while filling the slots.
 const READERS: usize = 3;
+/// Most rows of a pass whose host slot experts the host runs.
+pub(super) const CPU_ROWS: usize = 4;
+/// Most threads running host slot experts.
+const CPU_THREADS: usize = 8;
 
 struct Slot {
     tally: BufferHandle,
     /// Host slots of the gate, up and down matrices and the bytes of one expert in each.
     cold: [(BufferHandle, u64); 3],
+    /// Where the host reads each of `cold` in place, and its length.
+    host: Option<[(usize, usize); 3]>,
     /// Device slots, when the layer has any.
     hot: Option<Hot>,
     /// The tally at the last `rebalance`.
@@ -53,6 +63,20 @@ pub(super) struct Tier {
     bounce: Option<BufferHandle>,
     /// Reads from the model file that `fill` still has to run.
     pending: Vec<Job>,
+    threads: usize,
+    scratch: Mutex<Scratch>,
+}
+
+/// Host buffers for the host slot experts of one pass, kept between passes.
+#[derive(Default)]
+struct Scratch {
+    xq: Vec<Q8Row>,
+    aq: Vec<Q8Row>,
+    /// Routed pairs to host slots: row, host slot and weight.
+    pairs: Vec<(usize, usize, f32)>,
+    gu: Vec<f32>,
+    dn: Vec<f32>,
+    act: Vec<f32>,
 }
 
 impl Tier {
@@ -141,9 +165,18 @@ impl Tier {
                     Some(Hot { map, mats: hot })
                 }
             };
+            let host = cold.map(|(b, bytes)| {
+                let (at, len) = gpu.device.host_address(b)?;
+                let need = (n - held) * bytes as usize;
+                (len >= need).then_some((at.as_ptr() as usize, need))
+            });
             slots.push(Slot {
                 tally,
                 cold,
+                host: host
+                    .iter()
+                    .all(Option::is_some)
+                    .then(|| host.map(|h| h.unwrap_or_default())),
                 hot: m.hot,
                 seen: vec![0; n],
                 score: vec![0.0; n],
@@ -151,10 +184,13 @@ impl Tier {
                 held: (0..held).collect(),
             });
         }
+        let threads = thread::available_parallelism().map_or(1, |n| n.get() / 2);
         Ok(Some(Self {
             slots,
             bounce,
             pending: jobs,
+            threads: threads.clamp(1, CPU_THREADS),
+            scratch: Mutex::new(Scratch::default()),
         }))
     }
 
@@ -162,6 +198,91 @@ impl Tier {
     /// slow once reads fill the page cache, so every tier is made first.
     pub fn fill(&mut self, gpu: &Gpu, g: &GgufFile) -> Result<(), GpuModelError> {
         fill(gpu, g, &mem::take(&mut self.pending))
+    }
+
+    /// Whether the host can read every host slot in place, so `cold` runs.
+    pub fn cpu_ready(&self) -> bool {
+        self.slots.iter().all(|s| s.host.is_some())
+    }
+
+    /// The weighted sum, per row of `x`, of the routed experts of the layer
+    /// `cut` names that sit in host slots, into `out`, from that layer's
+    /// `ids` and `wts`. No submission that writes a host slot may be pending.
+    pub fn cold(
+        &self,
+        cut: &Cut,
+        ids: &[u32],
+        wts: &[f32],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), QuantError> {
+        out.fill(0.0);
+        let Some((slot, host)) = self
+            .slots
+            .iter()
+            .find(|s| s.tally == cut.tally)
+            .and_then(|s| Some((s, s.host?)))
+        else {
+            return Ok(());
+        };
+        let (h, f, k) = (cut.hidden as usize, cut.ffn as usize, cut.top_k as usize);
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let sc = &mut *guard;
+        sc.pairs.clear();
+        for (i, (&e, &w)) in ids.iter().zip(wts).enumerate() {
+            if let Some(&at) = slot.at.get(e as usize)
+                && at & HOST_BIT != 0
+            {
+                sc.pairs.push((i / k, (at & !HOST_BIT) as usize, w));
+            }
+        }
+        let p = sc.pairs.len();
+        if p == 0 {
+            return Ok(());
+        }
+        let rows = x.len() / h;
+        sc.xq.resize_with(rows, Q8Row::default);
+        for (q, xr) in sc.xq.iter_mut().zip(x.chunks_exact(h)) {
+            q.set(xr);
+        }
+        // SAFETY: each host slot buffer stays alive with the device that owns
+        // it, as long as this tier, and no pending submission writes it.
+        let mats = host.map(|(at, len)| unsafe { slice::from_raw_parts(at as *const u8, len) });
+        let bytes = slot.cold.map(|c| c.1 as usize);
+        let (pairs, xq) = (&sc.pairs, &sc.xq);
+        sc.gu.resize(p * 2 * f, 0.0);
+        spread(&mut sc.gu, self.threads, |start, part| {
+            each_run(start, part, f, |run, rows, y| {
+                let (row, at, _) = pairs[run / 2];
+                let j = run % 2;
+                let w = &mats[j][at * bytes[j]..(at + 1) * bytes[j]];
+                matvec(cut.types[j], w, rows, &xq[row], y)
+            })
+        })?;
+        sc.aq.resize_with(p, Q8Row::default);
+        sc.act.resize(f, 0.0);
+        for (q, gu) in sc.aq.iter_mut().zip(sc.gu.chunks_exact(2 * f)) {
+            let (g, u) = gu.split_at(f);
+            for ((a, &g), &u) in sc.act.iter_mut().zip(g).zip(u) {
+                *a = act(cut.act, g) * u;
+            }
+            q.set(&sc.act);
+        }
+        let aq = &sc.aq;
+        sc.dn.resize(p * h, 0.0);
+        spread(&mut sc.dn, self.threads, |start, part| {
+            each_run(start, part, h, |run, rows, y| {
+                let at = pairs[run].1;
+                let w = &mats[2][at * bytes[2]..(at + 1) * bytes[2]];
+                matvec(cut.types[2], w, rows, &aq[run], y)
+            })
+        })?;
+        for (&(row, _, w), dn) in sc.pairs.iter().zip(sc.dn.chunks_exact(h)) {
+            for (o, &d) in out[row * h..(row + 1) * h].iter_mut().zip(dn) {
+                *o += w * d;
+            }
+        }
+        Ok(())
     }
 
     /// Experts the device holds, and all experts.
@@ -208,6 +329,64 @@ impl Tier {
             gpu.device.write_buffer(map, 0, &bytes)?;
         }
         Ok(())
+    }
+}
+
+/// Runs `f` on `threads` contiguous parts of `out`, each with the index in
+/// `out` it starts at.
+fn spread(
+    out: &mut [f32],
+    threads: usize,
+    f: impl Fn(usize, &mut [f32]) -> Result<(), QuantError> + Sync,
+) -> Result<(), QuantError> {
+    let per = out.len().div_ceil(threads).max(1);
+    thread::scope(|s| {
+        let mut parts = out.chunks_mut(per).enumerate();
+        let first = parts.next();
+        let mut held = [const { None }; CPU_THREADS];
+        for ((i, part), h) in parts.zip(&mut held) {
+            let f = &f;
+            *h = Some(s.spawn(move || f(i * per, part)));
+        }
+        let mut done = match first {
+            Some((_, part)) => f(0, part),
+            None => Ok(()),
+        };
+        for h in held.into_iter().flatten() {
+            let r = h.join().unwrap_or_else(|e| panic::resume_unwind(e));
+            done = done.and(r);
+        }
+        done
+    })
+}
+
+/// Splits `part`, which starts at index `start` of runs of `len` values
+/// each, at run ends, and calls `f` with the run, its rows and their values.
+fn each_run(
+    start: usize,
+    part: &mut [f32],
+    len: usize,
+    mut f: impl FnMut(usize, Range<usize>, &mut [f32]) -> Result<(), QuantError>,
+) -> Result<(), QuantError> {
+    let mut at = start;
+    let mut rest = part;
+    while !rest.is_empty() {
+        let (run, row) = (at / len, at % len);
+        let take = (len - row).min(rest.len());
+        let (now, next) = rest.split_at_mut(take);
+        f(run, row..row + take, now)?;
+        (at, rest) = (at + take, next);
+    }
+    Ok(())
+}
+
+fn act(a: Act, g: f32) -> f32 {
+    match a {
+        Act::Silu => g / (1.0 + (-g).exp()),
+        Act::GeluTanh => {
+            let t = (0.797_884_6 * (g + 0.044_715 * g * g * g)).tanh();
+            0.5 * g * (1.0 + t)
+        }
     }
 }
 
@@ -332,6 +511,7 @@ mod tests {
         Slot {
             tally: none,
             cold: [(none, 0); 3],
+            host: None,
             hot: None,
             seen: vec![0; experts],
             score: vec![0.0; experts],

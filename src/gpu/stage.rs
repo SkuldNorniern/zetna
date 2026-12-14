@@ -1,8 +1,9 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
-use zengpu::hal::{BufferHandle, GpuDevice, GpuError, Scalar};
+use zengpu::hal::{BufferHandle, GpuDevice, GpuError, Scalar, Submission};
 
 use super::GpuModelError;
 use super::engine::{CHUNK, KvFormat, PAGE, SNAPSHOTS};
@@ -11,7 +12,7 @@ use super::layers::deltanet::spec_slot;
 use super::layers::hyper::Mix;
 use super::layers::{Layer, MixerKernels, MixerWeights, MoeScratch};
 use super::plan::{Gpu, Kernels, MAX_ROWS, PART_FLOATS, Plan, Weight};
-use super::tier::Tier;
+use super::tier::{CPU_ROWS, Tier};
 use crate::arch::{ArchSpec, Ffn, Mixer};
 use crate::gguf::GgmlType;
 use crate::gguf::GgufFile;
@@ -380,6 +381,7 @@ impl Stage {
                     gate: sized(pairs * f * 4)?,
                     up: sized(pairs * f * 4)?,
                     xh: sized(pairs * h.max(f) * 2)?,
+                    cpu: sized(CPU_ROWS * h * 4)?,
                     count: {
                         let b = sized(2 * experts * 4)?;
                         gpu.device.write_buffer(b, 0, &vec![0u8; 2 * experts * 4])?;
@@ -644,6 +646,39 @@ impl Stage {
         Ok(())
     }
 
+    /// Queues `plan`, running the host slot experts at each of its cuts on
+    /// the host. Submissions that must finish before the pass is read go in
+    /// `held`.
+    pub fn submit_cuts(
+        &self,
+        plan: &Plan<'_>,
+        held: &mut Vec<Submission>,
+    ) -> Result<Submission, GpuModelError> {
+        let mut from = 0;
+        if let Some(tier) = &self.tier {
+            let d = &self.gpu.device;
+            for cut in &plan.cuts {
+                self.gpu
+                    .submit_async(&plan.ops[from..cut.at])?
+                    .wait(Duration::MAX)?;
+                let pairs = u64::from(plan.n * cut.top_k) * 4;
+                let ids = words(&d.read_buffer(cut.ids, 0, pairs)?, u32::from_le_bytes);
+                let wts = words(&d.read_buffer(cut.wts, 0, pairs)?, f32::from_le_bytes);
+                let width = u64::from(plan.n * cut.hidden) * 4;
+                let x = words(&d.read_buffer(cut.x, 0, width)?, f32::from_le_bytes);
+                if cut.join > cut.at {
+                    held.push(self.gpu.submit_async(&plan.ops[cut.at..cut.join])?);
+                }
+                let mut sum = vec![0f32; x.len()];
+                tier.cold(cut, &ids, &wts, &x, &mut sum)?;
+                let raw: Vec<u8> = sum.iter().flat_map(|v| v.to_le_bytes()).collect();
+                held.push(d.submit_write_buffer(0, cut.cpu, 0, &raw)?);
+                from = cut.join;
+            }
+        }
+        Ok(self.gpu.submit_async(&plan.ops[from..])?)
+    }
+
     /// Copies the experts into the slots `alloc_tier` made.
     pub fn fill_tier(&mut self, g: &GgufFile) -> Result<(), GpuModelError> {
         match &mut self.tier {
@@ -900,4 +935,8 @@ pub(super) fn ring_tokens(c: &ArchSpec) -> usize {
         .filter_map(|a| a.window)
         .max()
         .map_or(0, |w| (w + CHUNK).next_multiple_of(PAGE))
+}
+
+fn words<T>(raw: &[u8], f: fn([u8; 4]) -> T) -> Vec<T> {
+    raw.as_chunks::<4>().0.iter().map(|&w| f(w)).collect()
 }

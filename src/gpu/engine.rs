@@ -14,7 +14,7 @@ use super::lookup::{self, remember};
 use super::ngram::HostNgram;
 use super::plan::{MAX_BATCH, MAX_ROWS, Plan};
 use super::stage::{Loc, Shape, Stage, ring_tokens};
-use super::tier::Tier;
+use super::tier::{CPU_ROWS, Tier};
 use crate::arch::ArchSpec;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::dequantize;
@@ -1351,6 +1351,7 @@ impl Engine {
             put(st.s.ple, rows)?;
         }
         let mut plan = st.new_plan(ch.ids.len() as u32);
+        plan.cold = ch.ids.len() <= CPU_ROWS && st.tier.as_ref().is_some_and(Tier::cpu_ready);
         st.copy_pages(&mut plan, &ch.copies);
         for &(seq, step, lane) in &ch.restore {
             st.roll_back(&mut plan, seq, step, lane);
@@ -1359,7 +1360,7 @@ impl Engine {
         if let Some((seq, slot)) = ch.snap {
             st.snap_copy(&mut plan, Loc::Live(seq), Loc::Snap(seq, slot));
         }
-        let run = st.gpu.submit_async(&plan.ops)?;
+        let run = st.submit_cuts(&plan, &mut writes)?;
         let x = if si + 1 < self.stages.len() {
             let len = (ch.ids.len() * self.spec.residual() * 4) as u64;
             let pieces = (0..len)
