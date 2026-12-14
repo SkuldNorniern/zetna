@@ -337,7 +337,8 @@ const HOST: &str = "2147483648u";
 
 /// Expert `group_id().y` of the active list in `start` over its run of sorted int8 pairs in `xq`,
 /// read from slot `map[expert]` of `hot`, or of `w` with `HOST` set, when `mapped` is set, as
-/// `moe_gemv_{type}`. With `mapped` 2, an expert in `w` gives zeros and is not read. Launch: `[w, xq, y, start, hot, map]`, `(rows, cols, total, expert_bytes,
+/// `moe_gemv_{type}`. With `mapped` 2, an expert in `w` gives zeros and is not read; with 3,
+/// every expert does. Launch: `[w, xq, y, start, hot, map]`, `(rows, cols, total, expert_bytes,
 /// experts, mapped)`, 256 wide, grid `[rows / (16 * (32 / span)), min(pairs, experts)]`.
 pub(in crate::gpu) fn moe_gemv(ty: GgmlType) -> String {
     let mut s = format!(
@@ -349,7 +350,7 @@ let act = gy < start[p.experts + 1u]
 let e = select(act, start[p.experts + 2u + gy], 0u)
 let s0 = start[e]
 let c = select(act, start[e + 1u] - s0, 0u)
-let slot = select(p.mapped != 0u, map[e], e | {HOST})
+let slot = select(p.mapped == 1u || p.mapped == 2u, map[e], e | {HOST})
 let base = (slot & 2147483647u) * p.expert_bytes
 let row0 = ((group_id().x * 8u + g) * perl + sub) * {WIDE}u
 let tw = p.total * p.cols / 4u
@@ -368,7 +369,7 @@ let tw = p.total * p.cols / 4u
             "let xw{i} = (i0 + min({i}u, n - 1u)) * (p.cols / 4u)\nlet xs{i} = tw + 2u * (i0 + min({i}u, n - 1u)) * (p.cols / 32u)\n"
         );
     }
-    s += &format!("if (slot & {HOST}) != 0u && p.mapped == 2u {{\n");
+    s += &format!("if (slot & {HOST}) != 0u && p.mapped >= 2u {{\n");
     for i in 0..PASS {
         for k in 0..WIDE {
             s += &format!(
@@ -377,7 +378,7 @@ let tw = p.total * p.cols / 4u
         }
     }
     s += "}\n";
-    for (test, w) in [("!= 0u && p.mapped != 2u", "w"), ("== 0u", "hot")] {
+    for (test, w) in [("!= 0u && p.mapped < 2u", "w"), ("== 0u", "hot")] {
         s += &format!("if (slot & {HOST}) {test} {{\n");
         s += &dots(ty, w, PASS, "n");
         for i in 0..PASS {
@@ -961,13 +962,15 @@ mod tests {
                     .collect();
                 let mb = upload(&mut gpu, &u32s(&map));
                 let (want_q8, mag_q8) = want(&xd);
+                let zeros = vec![0f32; want_q8.len()];
                 let mut want_skip = want_q8.clone();
                 for (i, v) in want_skip.iter_mut().enumerate() {
                     if ids[order[i / rows] as usize] % 2 == 1 {
                         *v = 0.0;
                     }
                 }
-                for ((kind, gemv), mapped) in gemvs.iter().flat_map(|&g| [0, 1, 2].map(|m| (g, m)))
+                for ((kind, gemv), mapped) in
+                    gemvs.iter().flat_map(|&g| [0, 1, 2, 3].map(|m| (g, m)))
                 {
                     gpu.device
                         .write_buffer(yb, 0, &u32s(&vec![1.0f32.to_bits(); pairs * rows]))
@@ -989,7 +992,11 @@ mod tests {
                     close(
                         &format!("{name} {kind} {ty:?} moe_gemv mapped {mapped}"),
                         &gpu.read_f32(yb, pairs * rows).unwrap(),
-                        if mapped == 2 { &want_skip } else { &want_q8 },
+                        match mapped {
+                            2 => &want_skip,
+                            3 => &zeros,
+                            _ => &want_q8,
+                        },
                         &mag_q8,
                         1e-4,
                     );
