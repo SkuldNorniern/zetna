@@ -53,21 +53,31 @@ GGUF files, one file or split ones (give the `-00001-of-0000N` part). Architectu
 Qwen4 runs with all of it: hyper-connections, gated delta-net layers, gated attention,
 QSA sparse attention, 256 expert MoE, the n-gram embedding table (kept in host memory) and the MTP draft head.
 
-MoE experts load as Q4_K, Q6_K, IQ3_XXS, IQ3_S or IQ4_XS, so the Unsloth dynamic quants down to UD-IQ3_XXS run.
+MoE experts load as Q8_0, Q5_0, Q4_K, Q6_K, IQ3_XXS, IQ3_S or IQ4_XS, so the Unsloth dynamic quants down to UD-IQ3_XXS run.
 IQ3 and IQ4_XS experts need HIP or CUDA for now.
 
-## Model bigger than the card
+## Model bigger than the cards
 
-When one card is too small for the weights, the expert tensors stay in host memory and the card reads them in place.
-The card keeps copies of the experts the router picks most, and `serve` updates the copies when no request runs.
-Speed depends on how many copies fit, so a smaller `--ctx` or `--kv` gives the experts more room.
-Works on HIP, CUDA and Vulkan, for one card. Two cards plus host memory is next.
+When the cards are too small for the weights, each expert sits either on a card or in host memory, and the card reads host experts in place.
+Every card takes as many experts as its free memory holds, the rest go to host memory, so host memory needs the experts that do not fit plus 8 GB spare.
+`serve` moves the experts the router picks most onto the cards when no request runs, so the first request is slow and it gets faster after.
+Speed depends on how many experts fit on the cards, so a smaller `--ctx` or `--kv` gives them more room.
+Works on HIP, CUDA and Vulkan, on one card or more.
 
 Qwen4-35B-A3B Q4_K_M (20 GB) on one RX 9060 XT (16 GB), copies of 6437 of the 10496 experts on the card. Greedy, tok/s.
 
 | | HIP | Vulkan |
 |---|---:|---:|
 | decode | 19.6 | 19.1 |
+
+Qwen3.8-Flash-Next Q4_K_M (112 GB, 75 GB of it experts) on 2x RX 9060 XT, HIP. 6446 of the 24576 experts on the cards, the rest in host memory.
+`serve` with `--ctx 8192`, 4 chat requests of 128 tokens one after another, greedy, tok/s.
+
+| | first round | second round |
+|---|---:|---:|
+| decode | 3.6 to 12.3 | 11.7 to 14.8 |
+
+loading takes about 7 minutes, most of it reading the experts from a SATA SSD.
 
 Qwen4-35B-A3B UD-IQ3_XXS (16.4 GB) on one RTX 4080 SUPER (16 GB, about 14 GB free under a desktop session), driver 620.85, one stream, greedy, tok/s.
 
