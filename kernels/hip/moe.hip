@@ -98,18 +98,6 @@ extern "C" __global__ __launch_bounds__(256) void moe_tally(
     if (i < p) atomicAdd(&tally[ids[i]], 1u);
 }
 
-/// Copies `n` experts of `bytes` bytes each from expert `from` of `src` to
-/// slot `to` of `dst`, 64 bytes per thread. `bytes` is a multiple of 8.
-extern "C" __global__ __launch_bounds__(256) void moe_fetch(
-    const unsigned long long* src, unsigned long long* dst, unsigned int from, unsigned int to,
-    unsigned int n, unsigned int bytes) {
-    size_t words = bytes / 8, end = (size_t)n * words;
-    size_t i = ((size_t)blockIdx.x * 256 + threadIdx.x) * 8;
-    const unsigned long long* s = src + (size_t)from * words;
-    unsigned long long* d = dst + (size_t)to * words;
-    for (size_t j = i; j < min(i + 8, end); ++j) d[j] = s[j];
-}
-
 /// Sorts the `p` pairs by expert: `order` lists pair indices expert by
 /// expert, `pos` gives each pair its slot in `order`, and `start[e]` is the
 /// first slot of expert `e` (`start[E]` is `p`); `start[E + 1]` counts the

@@ -3,10 +3,10 @@
 //! slower. Each layer also has device memory for some of its experts and
 //! keeps copies of those routed to most there.
 
-use zengpu::hal::{BufferHandle, GpuError, Scalar};
+use zengpu::hal::{BufferHandle, GpuError};
 
 use super::layers::{Hot, Moe};
-use super::plan::{Gpu, Kernels, Plan, flat};
+use super::plan::{Gpu, Kernels, Plan};
 
 /// `Hot::map` entry of an expert no device slot holds.
 pub(super) const NO_SLOT: u32 = u32::MAX;
@@ -56,11 +56,7 @@ impl Tier {
             return Ok(None);
         }
         let sizes = || found.iter().flat_map(|f| f.2).map(|mat| mat.1);
-        // `moe_fetch` copies whole 8-byte words.
-        let count = match sizes().all(|bytes| bytes.is_multiple_of(8)) {
-            true => budget.checked_div(sizes().sum()).unwrap_or(0) as usize,
-            false => 0,
-        };
+        let count = budget.checked_div(sizes().sum()).unwrap_or(0) as usize;
         let mut slots = Vec::with_capacity(found.len());
         for (m, tally, cold) in found {
             let n = m.experts as usize;
@@ -119,18 +115,18 @@ impl Tier {
                     run += 1;
                 }
                 for (&(src, bytes), &dst) in s.cold.iter().zip(&hot.mats) {
-                    let scalars = [e, slot, run, bytes as usize].map(|v| Scalar::U32(v as u32));
-                    let threads = (run as u64 * bytes).div_ceil(64) as u32;
-                    p.launch(k.moe_fetch, &[src, dst], scalars.to_vec(), flat(threads));
+                    let at = |n: usize| n as u64 * bytes;
+                    p.copy_to(src, at(e), dst, at(slot), at(run));
                 }
                 i += run;
             }
+            gpu.submit(&p.ops)?;
+            p.ops.clear();
             if !moved.is_empty() {
                 let map: Vec<u8> = s.at.iter().flat_map(|a| a.to_le_bytes()).collect();
                 maps.push((hot.map, map));
             }
         }
-        gpu.submit(&p.ops)?;
         for (map, bytes) in maps {
             gpu.device.write_buffer(map, 0, &bytes)?;
         }

@@ -385,26 +385,6 @@ let tw = p.total * p.cols / 4u
     s + "}\n}\n"
 }
 
-/// Copies `n` experts of `bytes` bytes from expert `from` of `src` to slot `to` of `dst`, 64
-/// bytes a thread, as `moe_fetch`. Launch: `[src, dst]`, `(from, to, n, bytes)`, 256 wide, flat
-/// over `n * bytes / 64`.
-pub(in crate::gpu) const MOE_FETCH: ZslShader = zsl!(
-    push P { from: u32, to: u32, n: u32, bytes: u32 }
-    @workgroup_size(256)
-    kernel moe_fetch(src: device buffer<u32>, dst: device mut buffer<u32>, p: P, id: global_id) {
-        let words = p.bytes / 4u
-        let end = p.n * words
-        let i = id.x * 16u
-        let s = p.from * words
-        let d = p.to * words
-        for j in 0..16 {
-            if i + j < end {
-                dst[d + i + j] = src[s + i + j]
-            }
-        }
-    }
-);
-
 /// Each row's `k` expert outputs, `dn` in sorted pair order, weighted by `wts` and summed, as
 /// `moe_combine`. Launch: `[dn, wts, pos, out]`, `(n, k, h)`, 256 wide, one thread per element.
 pub(in crate::gpu) const MOE_COMBINE: ZslShader = zsl!(
@@ -615,8 +595,8 @@ mod tests {
     use zengpu::hal::{BackendPreference, BufferHandle, DType, PipelineHandle, Scalar};
 
     use super::{
-        MOE_COMBINE, MOE_FETCH, MOE_GATHER_H, MOE_LOGITS, moe_gather_q8, moe_gemm, moe_gemv,
-        moe_group, moe_route,
+        MOE_COMBINE, MOE_GATHER_H, MOE_LOGITS, moe_gather_q8, moe_gemm, moe_gemv, moe_group,
+        moe_route,
     };
     use crate::gguf::GgmlType;
     use crate::gpu::kernels::HIP;
@@ -981,22 +961,6 @@ mod tests {
                         1e-4,
                     );
                 }
-                let fetched = gpu.buffer(2 * bytes as usize).unwrap();
-                let fetch = gpu.zsl(&MOE_FETCH, 256).unwrap();
-                run(
-                    &gpu,
-                    fetch,
-                    &[wb, fetched],
-                    &[1, 0, 2, bytes],
-                    [(2 * bytes).div_ceil(64 * 256), 1, 1],
-                );
-                assert_eq!(
-                    gpu.device
-                        .read_buffer(fetched, 0, 2 * bytes as u64)
-                        .unwrap(),
-                    raw[bytes as usize..3 * bytes as usize],
-                    "{name} {ty:?} moe_fetch"
-                );
                 let (want_h, mag_h) = want(&xr);
                 for matrix in [true, false] {
                     let what = format!("{name} {ty:?} moe_gemm matrix {matrix}");
