@@ -1,7 +1,6 @@
 use zengpu::shader::{ZslShader, zsl};
 
-use super::int8::{WIDE, dots, lanes, q8_store, span_sum};
-use super::quant::decode;
+use super::int8::{WIDE, dots, k4_scale, lanes, q8_store, span_sum, words};
 use crate::gguf::GgmlType;
 
 /// Adds the shared expert output scaled by the sigmoid of its gate's dot
@@ -416,6 +415,63 @@ pub(in crate::gpu) const MOE_GATHER_H: ZslShader = zsl!(
     }
 );
 
+/// ZSL that decodes Q4_K or Q6_K chunk `cc` (32 weights) of the row at byte `rb` of word buffer
+/// `w`, passing each weight's index and value to `store`.
+#[cfg_attr(not(test), expect(dead_code))]
+fn chunk_words(ty: GgmlType, store: impl Fn(u32, &str) -> String) -> String {
+    let mut s = String::new();
+    if ty == GgmlType::Q4K {
+        s += "let qb = (rb + (cc / 8u) * 144u) / 4u
+let qj = cc % 8u
+let qh0 = w[qb]
+let qh1 = w[qb + 1u]
+let qh2 = w[qb + 2u]
+let qh3 = w[qb + 3u]
+";
+        s += &k4_scale("qh{}", "qj", "qsc", "qmn");
+        s += "let qa = f16_lo(qh0) * f32(qsc)
+let qo = f16_hi(qh0) * f32(qmn)
+let qsh = (qj % 2u) * 4u
+let qw = qb + 4u + 8u * (qj / 2u)
+";
+        for k in 0..8 {
+            s += &format!("let q{k} = w[qw + {k}u]\n");
+            for i in 0..4 {
+                s += &store(
+                    4 * k + i,
+                    &format!("qa * f32((q{k} >> ({}u + qsh)) & 15u) - qo", 8 * i),
+                );
+            }
+        }
+    } else {
+        s += "let qb = rb + (cc / 8u) * 210u
+let qj = cc % 8u
+let qp = qj % 4u
+";
+        s += &words("w", "qb + (qj / 4u) * 64u + (qp % 2u) * 32u", 8, "qL");
+        s += &words("w", "qb + 128u + (qj / 4u) * 32u", 8, "qH");
+        s += &words("w", "qb + 192u + (qj / 4u) * 8u + 2u * qp", 1, "qC");
+        s += &words("w", "qb + 208u", 1, "qD");
+        s += "let qd = f16_lo(qD0)
+let qs0 = qd * f32(sbyte(qC0, 0u))
+let qs1 = qd * f32(sbyte(qC0, 1u))
+let qls = (qp / 2u) * 4u
+let qhs = 2u * qp
+";
+        for l in 0..32 {
+            let (k, sh) = (l / 4, 8 * (l % 4));
+            s += &store(
+                l,
+                &format!(
+                    "qs{} * f32(i32(((qL{k} >> ({sh}u + qls)) & 15u) | (((qH{k} >> ({sh}u + qhs)) & 3u) << 4u)) - 32)",
+                    l / 16
+                ),
+            );
+        }
+    }
+    s
+}
+
 /// Active expert `group_id().y`, weight rows from `group_id().x * 64`, over its run of sorted f16
 /// pairs in `x`, 32 pairs per pass, as `moe_gemm_{type}`. With `matrix` each 32-lane group takes
 /// 16 rows by `mma` on 16x16x16 f16 fragments, and the pipeline fails to build where the device
@@ -428,19 +484,19 @@ pub(in crate::gpu) fn moe_gemm(ty: GgmlType, matrix: bool) -> String {
         (
             "shared xs: array<f16, 2304>\nshared bs: array<f16, 4608>\nshared ys: array<f32, 2048>\n",
             "xs[ar * 72u + ak + q]",
-            "bs[r * 72u + k0 + l] = v",
+            "bs[r * 72u + k0 + {l}u] = {v}\n",
         )
     } else {
         (
             "shared xs: array<f32, 2048>\nshared bs: array<f32, 4096>\n",
             "xs[(ak + q) * 32u + ar]",
-            "bs[(k0 + l) * 64u + r] = v",
+            "bs[(k0 + {l}u) * 64u + r] = {v}\n",
         )
     };
     let mut s = format!(
         "push P {{ rows: u32, cols: u32, expert_bytes: u32, experts: u32 }}
 @workgroup_size(128)
-kernel moe_gemm(w: device buffer<u8>, x: device buffer<f16>, y: device mut buffer<f32>, start: device buffer<u32>, p: P) {{
+kernel moe_gemm(w: device buffer<u32>, x: device buffer<f16>, y: device mut buffer<f32>, start: device buffer<u32>, p: P) {{
 {shared}let t = local_id().x
 let gy = group_id().y
 let act = gy < start[p.experts + 1u]
@@ -483,7 +539,9 @@ let cc = (k + k0) / 32u
 {}
 barrier()
 ",
-        decode(ty, "w", "rb", "cc", "act", b_store)
+        chunk_words(ty, |l, v| b_store
+            .replace("{l}", &l.to_string())
+            .replace("{v}", v))
     );
     if matrix {
         s += "for kk in 0..4 {

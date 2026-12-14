@@ -73,7 +73,7 @@ let v = x[min(i, total - 1u)]
 }
 
 /// Binds `{name}0..{name}{n - 1}` to the `n` little-endian words from even byte `at` of `w`.
-fn words(w: &str, at: &str, n: u32, name: &str) -> String {
+pub(super) fn words(w: &str, at: &str, n: u32, name: &str) -> String {
     let mut s = format!("let {name}_i = ({at}) / 4u\nlet {name}_h = (({at}) & 2u) / 2u\n");
     for k in 0..n {
         s += &format!("let {name}_r{k} = {w}[{name}_i + {k}u]\n");
@@ -86,6 +86,27 @@ fn words(w: &str, at: &str, n: u32, name: &str) -> String {
         );
     }
     s
+}
+
+/// Binds `sc` and `mn` to the six-bit scale and min of Q4_K sub-block `j`, from the block's
+/// header words `h` (with `{}` for 1..3), which hold the 12 scale bytes.
+pub(super) fn k4_scale(h: &str, j: &str, sc: &str, mn: &str) -> String {
+    let at = |k: &str| {
+        format!(
+            "byte(select(({k}) < 4u, {}, select(({k}) < 8u, {}, {})), ({k}) % 4u)",
+            h.replace("{}", "1"),
+            h.replace("{}", "2"),
+            h.replace("{}", "3"),
+        )
+    };
+    format!(
+        "let {sc} = select({j} < 4u, {a} & 63u, ({b} & 15u) | (({c} >> 6u) << 4u))
+let {mn} = select({j} < 4u, {b} & 63u, ({b} >> 4u) | (({a} >> 6u) << 4u))
+",
+        a = at(j),
+        b = at(&format!("{j} + 4u")),
+        c = at(&format!("{j} - 4u")),
+    )
 }
 
 /// The word among `{name}0..{name}3` that holds byte `i` of their 16.
@@ -124,24 +145,17 @@ let hi{t}_{k} = (wq{t}_{k} >> 4u) & {LOW_NIBBLES}u
 "
                 );
             }
-            let at = |k: &str| {
-                format!(
-                    "byte(select(({k}) < 4u, h1{t}, select(({k}) < 8u, h2{t}, h3{t})), ({k}) % 4u)"
-                )
-            };
             for (half, j) in [
                 ("0", format!("2u * qq{t}")),
                 ("1", format!("2u * qq{t} + 1u")),
             ] {
                 let jj = format!("j{half}{t}");
-                s += &format!(
-                    "let {jj} = {j}
-let sc{half}{t} = select({jj} < 4u, {a} & 63u, ({b} & 15u) | (({c} >> 6u) << 4u))
-let mn{half}{t} = select({jj} < 4u, {b} & 63u, ({b} >> 4u) | (({a} >> 6u) << 4u))
-",
-                    a = at(&jj),
-                    b = at(&format!("{jj} + 4u")),
-                    c = at(&format!("{jj} - 4u")),
+                s += &format!("let {jj} = {j}\n");
+                s += &k4_scale(
+                    &format!("h{{}}{t}"),
+                    &jj,
+                    &format!("sc{half}{t}"),
+                    &format!("mn{half}{t}"),
                 );
             }
             s + &format!(

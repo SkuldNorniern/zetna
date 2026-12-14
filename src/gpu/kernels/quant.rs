@@ -134,7 +134,7 @@ const PICK_PARAMS: &str = "w0: device buffer<u8>, w1: device buffer<u8>, w2: dev
 
 /// Chunk `c` of the row at byte `rb` of buffer `w`, decoded into `out(l, v)` for each of its
 /// 32 weights, in its own scope.
-pub(super) fn decode(ty: GgmlType, w: &str, rb: &str, c: &str, guard: &str, out: &str) -> String {
+fn decode(ty: GgmlType, w: &str, rb: &str, c: &str, guard: &str, out: &str) -> String {
     let (setup, elem) = chunk(ty);
     let setup = setup
         .replace("w[", &format!("{w}["))
