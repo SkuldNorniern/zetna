@@ -14,7 +14,15 @@ pub fn spec(g: &GgufFile) -> Result<ArchSpec, ModelError> {
     let nextn = m.int("nextn_predict_layers").unwrap_or(0);
     let all = m.int("block_count")?;
     let blocks = all - nextn;
-    let recurrent = m.bools("attention.recurrent_layers")?;
+    let recurrent = match m.bools("attention.recurrent_layers") {
+        Ok(r) => r,
+        Err(e) => {
+            let interval = m.int("full_attention_interval").map_err(|_| e)?;
+            (0..all)
+                .map(|i| !(i + 1).is_multiple_of(interval))
+                .collect()
+        }
+    };
     let ratios = m.ints("attention.compress_ratios", all)?;
     let head_dim = m.int("attention.key_length")?;
     let v_heads = m.int("ssm.time_step_rank")?;
