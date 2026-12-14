@@ -148,6 +148,81 @@ let {s} = select(((({at}) / 32u) & 1u) == 1u, f16_hi({sw}), f16_lo({sw}))"
     }
 }
 
+/// Raw words of the 8 values at `at` of cache row `slot` in `buf`, into `{p}0`.. and the scale
+/// word `{p}s`, declared when `decl`. Decoded by [`kv_decode`].
+fn kv_fetch(z: &mut Zsl, bits: u32, buf: &str, slot: &str, at: &str, p: &str, decl: bool) {
+    let set = |z: &mut Zsl, name: String, e: String| {
+        if decl {
+            z.line(&format!("let {name}: u32 = {e}"));
+        } else {
+            z.line(&format!("{name} = {e}"));
+        }
+    };
+    let kvs = "p.kv_stride";
+    if bits == 16 {
+        for j in 0..4 {
+            set(
+                z,
+                format!("{p}{j}"),
+                format!("{buf}[({slot} * {kvs} + {at}) / 2u + {j}u]"),
+            );
+        }
+        return;
+    }
+    let data = if bits == 8 {
+        kvs.to_string()
+    } else {
+        format!("{kvs} / 2u")
+    };
+    let b = z.tmp();
+    z.line(&format!("let {b} = {slot} * (({data} + {kvs} / 16u) / 4u)"));
+    set(
+        z,
+        format!("{p}s"),
+        format!("{buf}[{b} + ({data} + 2u * ({at} / 32u)) / 4u]"),
+    );
+    for j in 0..bits / 4 {
+        set(
+            z,
+            format!("{p}{j}"),
+            format!("{buf}[{b} + {at} / {per}u + {j}u]", per = 32 / bits),
+        );
+    }
+}
+
+/// `let`s `out` (8 values) to the words [`kv_fetch`] read into `{p}`.
+fn kv_decode(z: &mut Zsl, bits: u32, p: &str, at: &str, out: &[String]) {
+    if bits == 16 {
+        for (i, o) in out.iter().enumerate() {
+            let half = if i % 2 == 0 { "lo" } else { "hi" };
+            z.line(&format!("let {o} = f16_{half}({p}{})", i / 2));
+        }
+        return;
+    }
+    let s = z.tmp();
+    z.line(&format!(
+        "let {s} = select((({at} / 32u) & 1u) == 1u, f16_hi({p}s), f16_lo({p}s))"
+    ));
+    if bits == 8 {
+        for (i, o) in out.iter().enumerate() {
+            z.line(&format!(
+                "let {o} = f32(sbyte({p}{}, {}u)) * {s}",
+                i / 4,
+                i % 4
+            ));
+        }
+        return;
+    }
+    let zero = z.tmp();
+    z.line(&format!("let {zero} = -8.0 * {s}"));
+    for (i, o) in out.iter().enumerate() {
+        z.line(&format!(
+            "let {o} = f32(({p}0 >> {}u) & 15u) * {s} + {zero}",
+            4 * i
+        ));
+    }
+}
+
 /// Lanes of `v` within aligned groups of `width` lanes reduced by `op` (`max` or `+`), left in
 /// every lane of the group.
 fn lane_reduce(z: &mut Zsl, v: &str, width: u32, op: &str) {
@@ -282,7 +357,7 @@ merge[mb{gi} + 1u] = l{gi}
     }
     let ws = g * w;
     z.line(&format!(
-        "barrier()
+        "shared_barrier()
 for gi in 0..{rounds} {{
 let gg = wave + gi * 4u
 if gg < count {{
@@ -367,7 +442,7 @@ l = l + part[src + zi * w + 1u] * fast_exp(mz - m)
 red[0u] = m
 red[1u] = l
 }
-barrier()
+shared_barrier()
 let mm = red[0u]
 let inv = 1.0 / red[1u]
 for j in 0..(p.d + 127u) / 128u {
@@ -423,7 +498,7 @@ if i < p.d {{
 qs[i] = q[qh + i]
 }}
 }}
-barrier()
+shared_barrier()
 let m: f32 = {NEG}
 let l: f32 = 0.0
 let acc0: f32 = 0.0
@@ -456,7 +531,7 @@ let e = select(live, fast_exp(s - mn), 0.0)
 sc[tid] = e
 let corr = fast_exp(m - mn)
 l = l * corr + workgroup_reduce_add(e)
-barrier()
+shared_barrier()
 let span = min(128u, end - c)"
     ));
     for j in 0..4 {
@@ -473,7 +548,7 @@ acc{j} = a{j}
 }}"
         ));
     }
-    z.line("m = mn\nbarrier()\n}");
+    z.line("m = mn\nshared_barrier()\n}");
     if splits {
         z.line(
             "let dst = ((r * p.heads + h) * p.splits + z) * (p.d + 2u)
@@ -504,6 +579,7 @@ pub(in crate::gpu) struct Tile {
     rows: u32,
     keys: u32,
     mma: bool,
+    regs: bool,
 }
 
 /// Shared memory a static ZSL array may take on every backend.
@@ -516,7 +592,13 @@ impl Tile {
     /// and output fragments spread evenly over 8 waves.
     #[cfg_attr(not(test), expect(dead_code))]
     pub fn new(d: u32, rows: u32, keys: u32, mma: bool) -> Option<Self> {
-        let t = Self { d, rows, keys, mma };
+        let t = Self {
+            d,
+            rows,
+            keys,
+            mma,
+            regs: false,
+        };
         let base = d.is_multiple_of(32)
             && (32..=512).contains(&d)
             && keys.is_power_of_two()
@@ -568,6 +650,17 @@ impl Tile {
             .find(|t| t.shared_bytes() <= caps.shared_bytes)
     }
 
+    /// The tile keeping its output in matrix accumulators, rescaled element by element. For
+    /// backends whose fragment elements are lane registers (HIP, CUDA), not those that reach them
+    /// through shared memory (Vulkan).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn frag_registers(self) -> Self {
+        Self {
+            regs: self.mma,
+            ..self
+        }
+    }
+
     /// Query rows per block: the grid is `[heads, ceil(n / rows), 1]`.
     #[cfg_attr(not(test), expect(dead_code))]
     pub fn rows(self) -> u32 {
@@ -601,6 +694,7 @@ pub(in crate::gpu) fn attention_prefill(format: KvFormat, tile: Tile) -> String 
         rows: r,
         keys: kt,
         mma,
+        regs,
     } = tile;
     let mut z = Zsl::new();
     z.line(&format!(
@@ -699,7 +793,7 @@ let wd0 = (job0 % {sd}u) * {dq}u",
             dq = d / sd
         ));
         stage_q(&mut z, r, 0, "kvs", ldk);
-        z.line("barrier()");
+        z.line("shared_barrier()");
         for f in 0..fq {
             z.line(&format!(
                 "let qa{f}: frag<f16, 16, 16, a> = frag_load_a(kvs, wrg * {o1}u + wd0 + {o2}u, {ldk}u)",
@@ -707,7 +801,7 @@ let wd0 = (job0 % {sd}u) * {dq}u",
                 o2 = f * 16
             ));
         }
-        z.line("barrier()");
+        z.line("shared_barrier()");
     } else {
         stage_q(&mut z, r, 0, "qs", d);
     }
@@ -742,16 +836,19 @@ let l{i}: f32 = 0.0",
         } else {
             z.line(&format!("let or{i} = wave + {o}u", o = 8 * i));
         }
+        if regs {
+            z.line(&format!(
+                "let oa{i}: frag<f32, 16, 16, acc> = frag_zero_acc()"
+            ));
+            continue;
+        }
         for j in 0..ocols {
             z.line(&format!("let o{i}_{j}: f32 = 0.0"));
         }
     }
-    z.line(&format!(
-        "for it in 0..tiles {{\nlet c = cstart + it * {kt}u"
-    ));
     let total = kt * d / 8;
-    for c in 0..total.div_ceil(256) {
-        let z = &mut z;
+    let passes = total.div_ceil(256);
+    for c in 0..passes {
         z.line(&format!(
             "let ce{c} = tid + {o}u
 let cl{c} = ce{c} < {total}u
@@ -762,19 +859,27 @@ let kat{c} = kv + kj{c}",
             dc = d / 8,
             kl = kt - 1
         ));
-        slot(
-            z,
-            &format!("kslot{c}"),
-            &format!("min(c + kt{c}, kend - 1u)"),
-            "p.toff",
-        );
+    }
+    let fetch = |z: &mut Zsl, at: &str, decl: bool| {
+        for c in 0..passes {
+            let sl = format!("ksl{c}");
+            slot(z, &sl, &format!("min({at} + kt{c}, kend - 1u)"), "p.toff");
+            let a = format!("kat{c}");
+            kv_fetch(z, kb, "keys", &sl, &a, &format!("kw{c}_"), decl);
+            kv_fetch(z, vb, "values", &sl, &a, &format!("vw{c}_"), decl);
+        }
+    };
+    fetch(&mut z, "cstart", true);
+    z.line(&format!(
+        "for it in 0..tiles {{\nlet c = cstart + it * {kt}u"
+    ));
+    for c in 0..passes {
         let (kx, vx) = (names(&format!("kx{c}_"), 8), names(&format!("vx{c}_"), 8));
         let at = format!("kat{c}");
-        let sl = format!("kslot{c}");
-        kv_load(z, kb, "keys", &sl, &at, "p.kv_stride", &kx);
-        kv_load(z, vb, "values", &sl, &at, "p.kv_stride", &vx);
+        kv_decode(&mut z, kb, &format!("kw{c}_"), &at, &kx);
+        kv_decode(&mut z, vb, &format!("vw{c}_"), &at, &vx);
         if vb == 4 {
-            had(z, &vx, "tid");
+            had(&mut z, &vx, "tid");
         }
         z.line(&format!("if cl{c} {{"));
         for i in 0..8 {
@@ -784,7 +889,8 @@ let kat{c} = kv + kj{c}",
         }
         z.line("}");
     }
-    z.line("barrier()");
+    z.line("shared_barrier()");
+    fetch(&mut z, &format!("c + {kt}u"), false);
     if mma {
         for jj in 0..jw {
             z.line(&format!(
@@ -802,7 +908,7 @@ sa{jj} = mma(qa{f}, kf{jj}_{f}, sa{jj})",
             }
             z.line(&format!("frag_store(sx, jb{jj} * 256u, 16u, sa{jj})"));
         }
-        z.line("barrier()");
+        z.line("shared_barrier()");
     }
     for i in 0..sp {
         z.line(&format!("let t{i} = c + sk"));
@@ -847,8 +953,28 @@ rc[sr{i}] = cr{i}
 }}"
         ));
     }
-    z.line("barrier()");
-    if mma {
+    z.line("shared_barrier()");
+    if regs {
+        for cf in 0..orows {
+            z.line(&format!(
+                "for e in 0..8 {{
+let er = frag_row(oa{cf}, e)
+oa{cf} = frag_set(oa{cf}, e, frag_get(oa{cf}, e) * rc[pg{cf} * 16u + er])
+}}"
+            ));
+            for kk in 0..nk {
+                z.line(&format!(
+                    "let pp{cf}_{kk}: frag<f16, 16, 16, a> = frag_load_a(ps, pg{cf} * {o1}u + {o2}u, {ldp}u)
+let pv{cf}_{kk}: frag<f16, 16, 16, b> = frag_load_b(kvs, {o3}u + pc{cf} * 16u, {ldv}u)
+oa{cf} = mma(pp{cf}_{kk}, pv{cf}_{kk}, oa{cf})",
+                    o1 = 16 * ldp,
+                    o2 = kk * 16,
+                    o3 = vo + kk * 16 * ldv
+                ));
+            }
+        }
+        z.line("shared_barrier()");
+    } else if mma {
         let cpw = orows;
         for cf in 0..cpw {
             z.line(&format!(
@@ -865,7 +991,7 @@ pa{cf} = mma(pp{cf}_{kk}, pv{cf}_{kk}, pa{cf})",
                 ));
             }
             z.line(&format!(
-                "frag_store(sx, wave * 256u, 16u, pa{cf})\nbarrier()"
+                "frag_store(sx, wave * 256u, 16u, pa{cf})\nshared_barrier()"
             ));
             for e in 0..8 {
                 z.line(&format!(
@@ -874,7 +1000,7 @@ pa{cf} = mma(pp{cf}_{kk}, pv{cf}_{kk}, pa{cf})",
                     o = 32 * e
                 ));
             }
-            z.line("barrier()");
+            z.line("shared_barrier()");
         }
     } else {
         for i in 0..orows {
@@ -893,19 +1019,35 @@ pa{cf} = mma(pp{cf}_{kk}, pv{cf}_{kk}, pa{cf})",
                 ));
             }
         }
-        z.line("}\nbarrier()");
+        z.line("}\nshared_barrier()");
     }
     z.line("}");
     for i in 0..sp {
         z.line(&format!("if sv{i} && sk == 0u {{\nrl[sr{i}] = l{i}\n}}"));
     }
-    z.line("barrier()");
+    z.line("shared_barrier()");
     let store = |z: &mut Zsl, row: &str, col: &str, val: &str| {
         z.line(&format!(
             "if q0 + {row} < p.n {{\nout[((p.first + q0 + {row}) * p.heads + h) * {d}u + {col}] = {val} / rl[{row}]\n}}"
         ));
     };
     for i in 0..orows {
+        if regs {
+            z.line(&format!(
+                "for e in 0..8 {{
+let er{i} = pg{i} * 16u + frag_row(oa{i}, e)
+let ec{i} = pc{i} * 16u + frag_col(oa{i}, e)
+let ev{i} = frag_get(oa{i}, e)"
+            ));
+            store(
+                &mut z,
+                &format!("er{i}"),
+                &format!("ec{i}"),
+                &format!("ev{i}"),
+            );
+            z.line("}");
+            continue;
+        }
         for j in 0..ocols {
             if mma {
                 let row = format!("(pg{i} * 16u + lane / 16u + {}u)", 2 * j);
@@ -1445,7 +1587,12 @@ mod tests {
                             }
                         };
                         let (wnd, fst) = (c.window as u32, first as u32);
-                        let tiles = [Tile::pick(d, &caps), Tile::pick(d, &scalar_caps)];
+                        let mma = Tile::pick(d, &caps);
+                        let tiles = [
+                            mma,
+                            mma.map(Tile::frag_registers),
+                            Tile::pick(d, &scalar_caps),
+                        ];
                         for tile in tiles.into_iter().flatten() {
                             let mut sc: Vec<Scalar> =
                                 [toff, c.pos0 as u32, nu, hu, group as u32, kvd as u32]
