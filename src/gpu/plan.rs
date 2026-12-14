@@ -919,14 +919,7 @@ impl<'a> Plan<'a> {
         let class = ROWS.iter().position(|&(cap, _)| n <= cap).unwrap_or(3);
         let wmma = m.gemv_wmma.filter(|_| rows_gemv && n > ROWS[2].0);
         let per = match n {
-            _ if q8.is_some() => {
-                let elems = if mats[0].0.ty == GgmlType::Q8_0 {
-                    32
-                } else {
-                    64
-                };
-                16 * lane_rows(cols / elems)
-            }
+            _ if q8.is_some() => 16 * rows_per_wave(mats[0].0.ty, cols),
             _ if wmma.is_some() => 64,
             1 => 8,
             _ if rows_gemv => 8 * ROWS[class].1,
@@ -1255,7 +1248,7 @@ impl<'a> Plan<'a> {
                 Scalar::U32(u32::from(m.hot.is_some())),
             ],
             [
-                rows.div_ceil(16 * moe_rows_per_wave(w.ty, cols)),
+                rows.div_ceil(16 * rows_per_wave(w.ty, cols)),
                 pairs.min(m.experts),
                 1,
             ],
@@ -1455,8 +1448,8 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Rows one wave of `moe_gemv` covers per output row pair.
-fn moe_rows_per_wave(ty: GgmlType, cols: u32) -> u32 {
+/// Weight rows one wave of the int8 gemvs covers.
+fn rows_per_wave(ty: GgmlType, cols: u32) -> u32 {
     let elems = match ty {
         GgmlType::Q8_0 | GgmlType::Q5_0 => 32,
         _ => 64,
