@@ -251,6 +251,9 @@ mod tests {
             .collect();
         let mut xq = Q8Row::default();
         xq.set(&x);
+        let xr: Vec<f32> = (0..cols)
+            .map(|i| f32::from(xq.q[i]) * xq.d[i / 32])
+            .collect();
         for ty in [
             GgmlType::Q8_0,
             GgmlType::Q5_0,
@@ -265,10 +268,11 @@ mod tests {
             matvec(ty, &raw, 4..rows, &xq, &mut y).unwrap();
             for (r, &got) in y.iter().enumerate() {
                 let wr = &w[(r + 4) * cols..(r + 5) * cols];
-                let want: f32 = wr.iter().zip(&x).map(|(a, b)| a * b).sum();
+                let xin = if fast(ty) { &xr } else { &x };
+                let want: f32 = wr.iter().zip(xin).map(|(a, b)| a * b).sum();
                 let mag: f32 = wr.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum();
                 assert!(
-                    (got - want).abs() <= 1e-2 * mag + 1e-5,
+                    (got - want).abs() <= 1e-4 * mag + 1e-5,
                     "{ty:?} row {r}: {got} vs {want}"
                 );
             }
