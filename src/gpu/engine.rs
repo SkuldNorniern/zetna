@@ -529,6 +529,9 @@ impl Engine {
                 let (o, a) = st.tier.as_ref().map_or((0, 0), Tier::experts);
                 (on, all) = (on + o, all + a);
             }
+            for st in &mut stages {
+                st.fill_tier(g)?;
+            }
             eprintln!("zetna: experts spill to host memory, the gpus hold {on} of {all}");
         }
         let recurrent = c.recurrent();

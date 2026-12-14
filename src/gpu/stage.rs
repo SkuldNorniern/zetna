@@ -644,6 +644,14 @@ impl Stage {
         Ok(())
     }
 
+    /// Copies the experts into the slots `alloc_tier` made.
+    pub fn fill_tier(&mut self, g: &GgufFile) -> Result<(), GpuModelError> {
+        match &mut self.tier {
+            Some(t) => t.fill(&self.gpu, g),
+            None => Ok(()),
+        }
+    }
+
     /// Copy every delta-net layer's conv history and state, and the MTP
     /// hidden input, from one place to another.
     pub fn snap_copy(&self, p: &mut Plan<'_>, from: Loc, to: Loc) {

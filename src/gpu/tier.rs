@@ -4,14 +4,19 @@
 //! most into the device slots.
 
 use std::fs;
+use std::io;
+use std::mem;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread;
 
 use zengpu::hal::{BufferHandle, GpuError};
 
 use super::GpuModelError;
 use super::layers::{Hot, Moe};
 use super::plan::{Gpu, Kernels, Plan};
-use crate::gguf::{GgufFile, TensorInfo};
+use crate::gguf::{GgufError, GgufFile};
 use crate::model::ModelError;
 
 /// Bit of a `Hot::map` entry whose slot is a host slot.
@@ -24,6 +29,8 @@ const KEEP: f32 = 1.25;
 const HOST_RESERVE: u64 = 8 << 30;
 /// Bytes read from the model file per copy while filling the slots.
 const FILL_BYTES: u64 = 64 << 20;
+/// Threads reading the model file at once while filling the slots.
+const READERS: usize = 3;
 
 struct Slot {
     tally: BufferHandle,
@@ -44,12 +51,15 @@ pub(super) struct Tier {
     slots: Vec<Slot>,
     /// Device memory for one expert of any matrix, for swaps.
     bounce: Option<BufferHandle>,
+    /// Reads from the model file that `fill` still has to run.
+    pending: Vec<Job>,
 }
 
 impl Tier {
-    /// Device and host slots for the spilled layers of `moes`, filled from
-    /// `g`: the same device slot count in each layer, as many as `budget`
-    /// bytes hold, and host slots for the rest. `None` when no layer spills.
+    /// Device and host slots for the spilled layers of `moes`, which `fill`
+    /// fills from `g`: the same device slot count in each layer, as many as
+    /// `budget` bytes hold, and host slots for the rest. `None` when no layer
+    /// spills.
     pub fn new<'a>(
         gpu: &mut Gpu,
         g: &GgufFile,
@@ -63,13 +73,15 @@ impl Tier {
             let mut mats = Vec::with_capacity(3);
             for part in ["gate", "up", "down"] {
                 let name = format!("blk.{}.ffn_{part}_exps.weight", m.block);
-                let t = g.tensor(&name).filter(|t| n > 0 && t.size % n == 0).ok_or(
-                    ModelError::Tensor {
+                let t = g
+                    .tensors
+                    .iter()
+                    .position(|t| t.name == name && n > 0 && t.size % n == 0)
+                    .ok_or(ModelError::Tensor {
                         name,
                         expected: vec![n],
-                    },
-                )?;
-                mats.push((t, t.size / n));
+                    })?;
+                mats.push((t, g.tensors[t].size / n));
             }
             found.push((m, tally, mats));
         }
@@ -98,6 +110,7 @@ impl Tier {
             .then(|| gpu.buffer(widest as usize))
             .transpose()?;
         let mut slots = Vec::with_capacity(found.len());
+        let mut jobs = Vec::new();
         for (m, tally, mats) in found {
             let n = m.experts as usize;
             let held = count.min(n);
@@ -108,8 +121,8 @@ impl Tier {
                 if held > 0 {
                     hot[j] = gpu.buffer(held * bytes as usize)?;
                 }
-                fill(gpu, g, t, bytes, 0..held, hot[j])?;
-                fill(gpu, g, t, bytes, held..n, host)?;
+                jobs.extend(chunks(t, bytes, 0..held, hot[j]));
+                jobs.extend(chunks(t, bytes, held..n, host));
                 cold[j] = (host, bytes);
             }
             [m.gate.buf, m.up.buf, m.down.buf] = cold.map(|c| c.0);
@@ -138,7 +151,17 @@ impl Tier {
                 held: (0..held).collect(),
             });
         }
-        Ok(Some(Self { slots, bounce }))
+        Ok(Some(Self {
+            slots,
+            bounce,
+            pending: jobs,
+        }))
+    }
+
+    /// Copies every expert from `g` into its slot. Pinning host memory gets
+    /// slow once reads fill the page cache, so every tier is made first.
+    pub fn fill(&mut self, gpu: &Gpu, g: &GgufFile) -> Result<(), GpuModelError> {
+        fill(gpu, g, &mem::take(&mut self.pending))
     }
 
     /// Experts the device holds, and all experts.
@@ -188,26 +211,76 @@ impl Tier {
     }
 }
 
-/// Copies experts `experts` of stacked tensor `t`, `bytes` each, from the
-/// model file to the start of `dst`.
-fn fill(
-    gpu: &Gpu,
-    g: &GgufFile,
-    t: &TensorInfo,
+/// One read from the model file into device memory: `len` bytes `from`
+/// into tensor `t` of the file, to `to` in `dst`.
+struct Job {
+    t: usize,
+    from: u64,
+    len: usize,
+    dst: BufferHandle,
+    to: u64,
+}
+
+/// Jobs that copy experts `experts` of stacked tensor `t`, `bytes` each, to
+/// the start of `dst`.
+fn chunks(
+    t: usize,
     bytes: u64,
     experts: Range<usize>,
     dst: BufferHandle,
-) -> Result<(), GpuModelError> {
+) -> impl Iterator<Item = Job> {
     let step = (FILL_BYTES / bytes).max(1) as usize;
-    let mut raw = Vec::new();
-    for at in experts.clone().step_by(step) {
-        let len = step.min(experts.end - at);
-        raw.resize(len * bytes as usize, 0);
-        g.read_tensor_at(t, at as u64 * bytes, &mut raw)?;
-        let to = (at - experts.start) as u64 * bytes;
-        gpu.device.write_buffer(dst, to, &raw)?;
+    experts.clone().step_by(step).map(move |at| Job {
+        t,
+        from: at as u64 * bytes,
+        len: step.min(experts.end - at) * bytes as usize,
+        dst,
+        to: (at - experts.start) as u64 * bytes,
+    })
+}
+
+/// Runs `jobs`, reading ahead from the model file on `READERS` threads
+/// while the last read goes to the device.
+fn fill(gpu: &Gpu, g: &GgufFile, jobs: &[Job]) -> Result<(), GpuModelError> {
+    let (full, filled) = mpsc::sync_channel::<Result<(usize, Vec<u8>), GgufError>>(READERS);
+    let (empty, spare) = mpsc::channel::<Vec<u8>>();
+    for _ in 0..=READERS {
+        let _ = empty.send(Vec::new());
     }
-    Ok(())
+    let spare = Mutex::new(spare);
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..READERS {
+            let full = full.clone();
+            let (spare, next) = (&spare, &next);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(i) else { return };
+                    let raw = spare.lock().ok().and_then(|r| r.recv().ok());
+                    let Some(mut raw) = raw else { return };
+                    raw.resize(job.len, 0);
+                    let read = g
+                        .read_tensor_at(&g.tensors[job.t], job.from, &mut raw)
+                        .map(|()| (i, raw));
+                    let failed = read.is_err();
+                    if full.send(read).is_err() || failed {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(full);
+        for _ in jobs {
+            let read = filled
+                .recv()
+                .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
+            let (i, raw) = read?;
+            gpu.device.write_buffer(jobs[i].dst, jobs[i].to, &raw)?;
+            let _ = empty.send(raw);
+        }
+        Ok(())
+    })
 }
 
 /// Host memory the system can still give out, where it says.
