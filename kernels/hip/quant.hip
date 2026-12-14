@@ -302,7 +302,7 @@ __device__ void gemv_q8(const unsigned char* w0, const unsigned char* w1, const 
     Pick m = pick(w0, w1, w2, y0, y1, y2, r0, r1, r2, 8 * W * per);
     unsigned int g = threadIdx.x / 32, lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
     unsigned int row0 = ((m.block * 8 + g) * per + sub) * W;
-    if (row0 >= m.rows) return;
+    if ((m.block * 8 + g) * per * W >= m.rows) return;
     const float2* xd = (const float2*)(xq + (size_t)n * cols);
     float acc[W][R] = {};
     for (unsigned int u = lane; u < units; u += span) {

@@ -158,7 +158,7 @@ __device__ void moe_gemv(const unsigned char* w, const signed char* xq, float* y
     unsigned int span = lane_span(units), per = 32 / span;
     unsigned int lane = threadIdx.x % span, sub = (threadIdx.x & 31) / span;
     unsigned int row0 = ((blockIdx.x * 8 + g) * per + sub) * W;
-    if (row0 >= rows) return;
+    if ((blockIdx.x * 8 + g) * per * W >= rows) return;
     const float2* xd_all = (const float2*)(xq + (size_t)total * cols);
     for (unsigned int i0 = 0; i0 < c; i0 += R) {
         unsigned int n = min((unsigned int)R, c - i0);
