@@ -1,13 +1,11 @@
 # zetna
 
 LLM inference engine in Rust, on top of [ZenGPU](https://github.com/SkuldNorniern/ZenGPU).
-zetna owns the model side: batching, kv cache layout, memory placement, sampling and the server.
-ZenGPU owns devices, buffers, kernel loading and dispatch.
+zetna does the model side: batching, kv cache layout, memory placement, sampling and the server.
+ZenGPU does devices, buffers, kernel loading and dispatch.
 
-Tested on AMD RDNA4 with ROCm. CUDA backend builds but is not tested on real cards yet.
-
-MoE expert tensors load as Q4_K, Q6_K, IQ3_XXS, IQ3_S or IQ4_XS, so the Unsloth dynamic quants down to UD-IQ3_XXS run.
-Split GGUF files are not read yet, merge the shards into one file first.
+Runs on HIP (ROCm), CUDA and Vulkan. Most testing is on AMD RDNA4 with ROCm.
+CUDA was run on an RTX 4080 SUPER. Vulkan was run on RADV.
 
 ## Install
 
@@ -15,7 +13,7 @@ Needs Rust 1.88 or newer and a GPU runtime:
 
 - AMD: ROCm with `hipcc`, found from `ROCM_PATH` or `/opt/rocm`. Tested on ROCm 7.2.4.
 - NVIDIA: CUDA toolkit with nvrtc, found from `CUDA_PATH`. nvrtc reads the CUDA headers from `CUDA_PATH/include`. Build with `--no-default-features --features cuda`.
-- Vulkan loader for the `vulkan` backend, on by default.
+- Vulkan: the Vulkan loader. On by default.
 
 ```
 cargo install --git https://github.com/SkuldNorniern/zetna
@@ -29,7 +27,7 @@ cd zetna
 cargo build --release
 ```
 
-`zetna device` should list the GPUs before running anything.
+Run `zetna device` first, it should list the GPUs.
 
 ## Use
 
@@ -45,19 +43,46 @@ zetna serve model.gguf --port 1235        OpenAI-compatible server
 `serve` has `/v1/chat/completions`, `/v1/responses`, `/v1/models` and `/health`, with streaming,
 tool calls and json schema output. Drafts come from the MTP head and from prompt lookup, `--draft 0` turns them off.
 
-The model is split over all GPUs it needs, sized by free memory on each card. `--device 0,1` picks them
-and their order. `--kv-format k8v4` fits about 2.5x more tokens in the kv cache.
+The model is split over all the GPUs it needs, by free memory on each card. `--device 0,1` picks the cards
+and their order, `--backend vulkan` picks the backend. `--kv-format k8v4` fits about 2.5x more tokens in the kv cache.
 
 ## Models
 
-GGUF files. Architectures: `qwen3`, `qwen3moe`, `qwen35`, `qwen4exp`, `gemma4`.
+GGUF files, one file or split ones (give the `-00001-of-0000N` part). Architectures: `qwen3`, `qwen3moe`, `qwen35`, `qwen4exp`, `gemma4`.
 
-Qwen4 runs with everything it has: hyper-connections, gated delta-net layers, gated attention,
+Qwen4 runs with all of it: hyper-connections, gated delta-net layers, gated attention,
 QSA sparse attention, 256 expert MoE, the n-gram embedding table (kept in host memory) and the MTP draft head.
 
-One CUDA card that is too small for the weights still runs a MoE model. The expert tensors stay in host memory and the card reads them in place.
+MoE experts load as Q4_K, Q6_K, IQ3_XXS, IQ3_S or IQ4_XS, so the Unsloth dynamic quants down to UD-IQ3_XXS run.
+IQ3 and IQ4_XS experts need HIP or CUDA for now.
+
+## Model bigger than the card
+
+When one card is too small for the weights, the expert tensors stay in host memory and the card reads them in place.
 The card keeps copies of the experts the router picks most, and `serve` updates the copies when no request runs.
 Speed depends on how many copies fit, so a smaller `--ctx` or `--kv` gives the experts more room.
+Works on HIP, CUDA and Vulkan, for one card. Two cards plus host memory is next.
+
+Qwen4-35B-A3B Q4_K_M (20 GB) on one RX 9060 XT (16 GB), copies of 6437 of the 10496 experts on the card. Greedy, tok/s.
+
+| | HIP | Vulkan |
+|---|---:|---:|
+| decode | 19.6 | 19.1 |
+
+Qwen4-35B-A3B UD-IQ3_XXS (16.4 GB) on one RTX 4080 SUPER (16 GB, about 14 GB free under a desktop session), driver 620.85, one stream, greedy, tok/s.
+
+| | zetna | Strata |
+|---|---:|---:|
+| decode, 52 token prompt | 83.2 | 203.5 |
+| decode, 3.7k token prompt | 70.3 | 215.4 |
+| decode, 14.6k token prompt | 50.0 | 206.3 |
+| prefill 3.7k | 860 | 4728 |
+| prefill 14.6k | 851 | 5580 |
+
+- measured at the client over the OpenAI API, median of 4 runs with a different prompt each. prefill is prompt tokens over time to first token.
+- both run the same file with a 131072 token context, int8 kv cache (`--kv-format k8v8`) and MTP drafts. Strata is 0.2.29.
+- zetna holds copies of 5002 of the 10496 experts and reads the rest from host memory over PCIe. that read is the limit for decode and prefill here.
+- the first request after load decodes at 30, before the copies follow the router.
 
 ## Perf
 
@@ -86,23 +111,7 @@ prefill 512 is still behind vLLM and drafts behind Strata. working on both.
 
 ## Tuning
 
-- `ZENGPU_HIP_SYNC=spin|yield|block` picks how the host waits on the GPU. zetna asks for `yield`, which keeps a core busy while waiting; `block` saves the core and costs about 4% on prefill.
-
-Qwen4-35B-A3B UD-IQ3_XXS on one RTX 4080 SUPER (16 GB, about 14 GB free under a desktop session), driver 620.85, one stream, greedy, tok/s.
-The weights are 16.4 GB, so the model does not fit the card.
-
-| | zetna | Strata |
-|---|---:|---:|
-| decode, 52 token prompt | 83.2 | 203.5 |
-| decode, 3.7k token prompt | 70.3 | 215.4 |
-| decode, 14.6k token prompt | 50.0 | 206.3 |
-| prefill 3.7k | 860 | 4728 |
-| prefill 14.6k | 851 | 5580 |
-
-- measured at the client over the OpenAI API, median of 4 runs with a different prompt each. prefill is prompt tokens over time to first token.
-- both run the same file with a 131072 token context, int8 kv cache (`--kv-format k8v8`) and MTP drafts. Strata is 0.2.29.
-- zetna holds copies of 5002 of the 10496 experts on the card and reads the rest from host memory over PCIe. that read is the limit for decode and prefill here.
-- the first request after load decodes at 30, before the copies follow the router.
+`ZENGPU_HIP_SYNC=spin|yield|block` picks how the host waits on the GPU. zetna asks for `yield`, which keeps a core busy while waiting. `block` saves the core and costs about 4% on prefill.
 
 ## License
 
