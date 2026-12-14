@@ -1501,7 +1501,7 @@ mod tests {
         let mut gpu = Gpu::new(devices[0].clone());
         let k = Kernels::new(&mut gpu, &[GgmlType::Q5_0], &[]).unwrap();
         let rows = 300usize;
-        let hb = gpu.buffer(16 * 2560 * 4).unwrap();
+        let hb = gpu.buffer(64 * 2560 * 4).unwrap();
         for (ty, cols) in [GgmlType::F32, GgmlType::Q5_0]
             .into_iter()
             .flat_map(|ty| [(ty, 320usize), (ty, 2560)])
@@ -1525,7 +1525,7 @@ mod tests {
             dequantize(ty, &raw, &mut w).unwrap();
             let wb = gpu.buffer(raw.len()).unwrap();
             gpu.device.write_buffer(wb, 0, &raw).unwrap();
-            for n in [1usize, 4, 16] {
+            for n in [1usize, 4, 16, 64] {
                 let x: Vec<f32> = (0..n * cols)
                     .map(|i| ((i * 31) % 257) as f32 / 128.0 - 1.0)
                     .collect();
