@@ -1026,3 +1026,520 @@ if live {{"
     z.line("}");
     Some(z.s)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use zengpu::hal::{BufferHandle, ComputeCaps, Scalar};
+
+    use super::{
+        Tile, attention, attention_combine, attention_decode, attention_prefill, bits, store_kv,
+    };
+    use crate::gpu::engine::KvFormat;
+    use crate::gpu::kernels::STORE_KV;
+    use crate::gpu::plan::{Gpu, Op};
+    use crate::gpu::test_backends;
+    use crate::quant::f16_to_f32;
+
+    /// Nearest f16 of `x` below the f16 range's top, ties to even.
+    fn to_f16(x: f32) -> u16 {
+        let b = x.to_bits();
+        let sign = (b >> 16) & 0x8000;
+        if x.abs() < 6.103_515_6e-5 {
+            return (sign | (x.abs() * 16_777_216.0).round_ties_even() as u32) as u16;
+        }
+        let exp = ((b >> 23) & 0xff) + 15 - 127;
+        let mant = b & 0x7f_ffff;
+        let mut h = (exp << 10) | (mant >> 13);
+        let rem = mant & 0x1fff;
+        if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+            h += 1;
+        }
+        (sign | h) as u16
+    }
+
+    fn round16(x: f32) -> f32 {
+        f16_to_f32(to_f16(x))
+    }
+
+    fn had32(x: &mut [f32]) {
+        let mut h = 1;
+        while h < 32 {
+            for i in (0..32).filter(|i| i & h == 0) {
+                let (a, b) = (x[i], x[i + h]);
+                x[i] = a + b;
+                x[i + h] = a - b;
+            }
+            h *= 2;
+        }
+        x.iter_mut().for_each(|v| *v *= 0.176_776_7);
+    }
+
+    /// Cache row bytes of `x` at `b` bits, as the HIP `quant_group` writes them.
+    fn quant_row(x: &[f32], b: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut scales = Vec::new();
+        for g in x.chunks(32) {
+            let (mut amax, mut big) = (0f32, 0f32);
+            for &v in g {
+                if v.abs() > amax {
+                    amax = v.abs();
+                    big = v;
+                }
+            }
+            let s = if b == 8 {
+                round16(amax.max(1e-3) / 127.0)
+            } else {
+                round16(if amax < 1e-3 { 1.25e-4 } else { big / -8.0 })
+            };
+            if b == 8 {
+                data.extend(
+                    g.iter()
+                        .map(|v| (v / s).round_ties_even().clamp(-127.0, 127.0) as i8 as u8),
+                );
+            } else {
+                let q: Vec<u8> = g
+                    .iter()
+                    .map(|v| ((v / s).round_ties_even().clamp(-8.0, 7.0) + 8.0) as u8)
+                    .collect();
+                data.extend(q.chunks(2).map(|p| p[0] | (p[1] << 4)));
+            }
+            scales.extend(to_f16(s).to_le_bytes());
+        }
+        data.extend(scales);
+        data
+    }
+
+    fn dequant_row(row: &[u8], kvd: usize, b: u32) -> Vec<f32> {
+        let at = kvd * b as usize / 8;
+        (0..kvd)
+            .map(|i| {
+                let o = at + 2 * (i / 32);
+                let s = f16_to_f32(u16::from_le_bytes([row[o], row[o + 1]]));
+                if b == 8 {
+                    f32::from(row[i] as i8) * s
+                } else {
+                    f32::from((row[i / 2] >> (4 * (i % 2))) & 15) * s - 8.0 * s
+                }
+            })
+            .collect()
+    }
+
+    /// The values attention sees for `x` stored at `b` bits, rotated back when stored rotated.
+    fn seen(x: &[f32], b: u32, rotate: bool) -> Vec<f32> {
+        if b == 16 {
+            return x.iter().map(|&v| round16(v)).collect();
+        }
+        let mut r = x.to_vec();
+        if rotate {
+            r.chunks_mut(32).for_each(had32);
+        }
+        let mut out = dequant_row(&quant_row(&r, b), x.len(), b);
+        if rotate {
+            out.chunks_mut(32).for_each(had32);
+        }
+        out
+    }
+
+    fn wave(i: usize, f: f32) -> f32 {
+        ((i as f32 * f).sin() * 1.7).fract()
+    }
+
+    fn upload(gpu: &mut Gpu, bytes: &[u8]) -> BufferHandle {
+        let b = gpu.buffer(bytes.len().max(4)).unwrap();
+        gpu.device.write_buffer(b, 0, bytes).unwrap();
+        b
+    }
+
+    fn f32s(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn u32s(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn run(
+        gpu: &mut Gpu,
+        src: &str,
+        block: u32,
+        bufs: &[BufferHandle],
+        scalars: Vec<Scalar>,
+        grid: [u32; 3],
+    ) {
+        let name = format!("{:?}", gpu.device.backend());
+        let pipe = gpu
+            .zsl_text(src, block)
+            .unwrap_or_else(|e| panic!("{name}: {e}\n{src}"));
+        gpu.submit(&[Op::Launch {
+            pipeline: pipe,
+            buffers: bufs.iter().map(|b| b.index()).collect(),
+            scalars,
+            grid,
+        }])
+        .unwrap();
+    }
+
+    #[test]
+    fn zsl_store_kv_matches_cpu_quant() {
+        let (devices, _lock) = test_backends();
+        let (n, kvd, maxp) = (70usize, 256usize, 2u32);
+        let k: Vec<f32> = (0..n * kvd)
+            .map(|i| wave(i, 0.37) * if i % 32 == 5 { 20.0 } else { 2.0 })
+            .collect();
+        let v: Vec<f32> = (0..n * kvd).map(|i| wave(i, 0.73)).collect();
+        let meta: Vec<u32> = (0..n as u32).flat_map(|p| [p, 1]).collect();
+        let table = [7u32, 7, 1, 0];
+        for device in devices {
+            let mut gpu = Gpu::new(device);
+            let name = format!("{:?}", gpu.device.backend());
+            let (kb, vb, mb, tb) = (
+                upload(&mut gpu, &f32s(&k)),
+                upload(&mut gpu, &f32s(&v)),
+                upload(&mut gpu, &u32s(&meta)),
+                upload(&mut gpu, &u32s(&table)),
+            );
+            for format in [KvFormat::Q8, KvFormat::K8V4] {
+                let (kbits, vbits) = bits(format);
+                let (krow, vrow) = format.row_bytes(kvd);
+                let kc = upload(&mut gpu, &vec![0; 128 * krow]);
+                let vc = upload(&mut gpu, &vec![0; 128 * vrow]);
+                let groups = (n * kvd / 32) as u32;
+                run(
+                    &mut gpu,
+                    &store_kv(format).unwrap(),
+                    256,
+                    &[kb, vb, kc, vc, mb, tb],
+                    [groups, kvd as u32, maxp, 0].map(Scalar::U32).to_vec(),
+                    [groups.div_ceil(256), 1, 1],
+                );
+                for (src, cache, row, b, rotate) in [
+                    (&k, kc, krow, kbits, true),
+                    (&v, vc, vrow, vbits, vbits == 4),
+                ] {
+                    let got = gpu
+                        .device
+                        .read_buffer(cache, 0, (128 * row) as u64)
+                        .unwrap();
+                    for t in 0..n {
+                        let slot = table[2 + t / 64] as usize * 64 + t % 64;
+                        let mut x = src[t * kvd..][..kvd].to_vec();
+                        if rotate {
+                            x.chunks_mut(32).for_each(had32);
+                        }
+                        let want = dequant_row(&quant_row(&x, b), kvd, b);
+                        let have = dequant_row(&got[slot * row..][..row], kvd, b);
+                        let step = want.iter().fold(0f32, |m, v| m.max(v.abs())) / 100.0;
+                        for (i, (h, w)) in have.iter().zip(&want).enumerate() {
+                            assert!(
+                                (h - w).abs() <= step.max(1e-3),
+                                "{name} {format} b{b} token {t} [{i}]: {h} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct Case {
+        pos0: usize,
+        n: usize,
+        window: usize,
+        ring: usize,
+        top: Option<u32>,
+    }
+
+    /// Softmax attention of `qh` at `qpos` over the cache rows `k`, `v` of `kvd` from `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn reference(
+        qh: &[f32],
+        k: &[f32],
+        v: &[f32],
+        kvd: usize,
+        at: usize,
+        qpos: usize,
+        c: &Case,
+        keep: u32,
+        scale: f32,
+    ) -> Vec<f32> {
+        let d = qh.len();
+        let dense = c.top.is_none_or(|top| (qpos as u32 + 1) / 4 <= top);
+        let full = (qpos + 1) / 4 * 4;
+        let live: Vec<usize> = (0..=qpos)
+            .filter(|&t| c.window == 0 || qpos - t < c.window)
+            .filter(|&t| dense || t >= full || (keep >> ((t / 4) % 32)) & 1 == 1)
+            .collect();
+        let s: Vec<f32> = live
+            .iter()
+            .map(|&t| {
+                qh.iter()
+                    .zip(&k[t * kvd + at..][..d])
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    * scale
+            })
+            .collect();
+        let m = s.iter().copied().fold(f32::MIN, f32::max);
+        let p: Vec<f32> = s.iter().map(|x| (x - m).exp()).collect();
+        let l: f32 = p.iter().sum();
+        (0..d)
+            .map(|i| {
+                live.iter()
+                    .zip(&p)
+                    .map(|(&t, p)| p * v[t * kvd + at + i])
+                    .sum::<f32>()
+                    / l
+            })
+            .collect()
+    }
+
+    #[test]
+    fn zsl_attention_matches_cpu() {
+        let (devices, _lock) = test_backends();
+        let (kv_heads, group, first, total) = (2usize, 3usize, 1usize, 100usize);
+        let heads = kv_heads * group;
+        let hu = heads as u32;
+        let failed = RefCell::new(Vec::new());
+        let cases = [
+            Case {
+                pos0: 20,
+                n: 80,
+                window: 0,
+                ring: 0,
+                top: None,
+            },
+            Case {
+                pos0: 60,
+                n: 40,
+                window: 24,
+                ring: 64,
+                top: None,
+            },
+            Case {
+                pos0: 20,
+                n: 80,
+                window: 0,
+                ring: 0,
+                top: Some(3),
+            },
+        ];
+        for device in devices {
+            let mut gpu = Gpu::new(device);
+            let name = format!("{:?}", gpu.device.backend());
+            let caps = gpu.device.compute_caps();
+            let scalar_caps = ComputeCaps {
+                mma: Vec::new(),
+                ..caps.clone()
+            };
+            for (d, g) in [(128u32, 8u32), (256, 8), (256, 2), (512, 4)] {
+                let du = d as usize;
+                let kvd = kv_heads * du;
+                let scale = 1.0 / (d as f32).sqrt();
+                let k: Vec<f32> = (0..total * kvd)
+                    .map(|i| wave(i, 0.37) * if i % du == 5 { 8.0 } else { 2.0 })
+                    .collect();
+                let v: Vec<f32> = (0..total * kvd).map(|i| wave(i, 0.73)).collect();
+                let q: Vec<f32> = (0..(first + total) * heads * du)
+                    .map(|i| wave(i, 1.31))
+                    .collect();
+                let keep: Vec<u32> = (0..first + total)
+                    .map(|i| (i as u32).wrapping_mul(2654435761) ^ 0x5555_5555)
+                    .collect();
+                let (qb, keepb) = (upload(&mut gpu, &f32s(&q)), upload(&mut gpu, &u32s(&keep)));
+                for format in KvFormat::ALL {
+                    let (kbits, vbits) = bits(format);
+                    let ks: Vec<f32> = k.chunks(kvd).flat_map(|r| seen(r, kbits, true)).collect();
+                    let vs: Vec<f32> = v
+                        .chunks(kvd)
+                        .flat_map(|r| seen(r, vbits, vbits == 4))
+                        .collect();
+                    let (krow, vrow) = format.row_bytes(kvd);
+                    for c in &cases {
+                        let (maxp, table, toff) = if c.ring > 0 {
+                            (1u32, vec![5u32, 2], 1u32)
+                        } else {
+                            (4, vec![9, 9, 9, 9, 2, 0, 3, 1], 4)
+                        };
+                        let lo = if c.ring > 0 { total - c.ring } else { 0 };
+                        let ring = c.ring as u32;
+                        let tb = upload(&mut gpu, &u32s(&table));
+                        let kc = upload(&mut gpu, &vec![0; 256 * krow]);
+                        let vc = upload(&mut gpu, &vec![0; 256 * vrow]);
+                        let stored: Vec<u32> =
+                            (lo as u32..total as u32).flat_map(|p| [p, 1]).collect();
+                        let sm = upload(&mut gpu, &u32s(&stored));
+                        let kin = upload(&mut gpu, &f32s(&k[lo * kvd..]));
+                        let vin = upload(&mut gpu, &f32s(&v[lo * kvd..]));
+                        let cnt = (total - lo) * kvd;
+                        let store = [kin, vin, kc, vc, sm, tb];
+                        match store_kv(format) {
+                            Some(src) => {
+                                let groups = (cnt / 32) as u32;
+                                let sc = [groups, kvd as u32, maxp, ring];
+                                let grid = [groups.div_ceil(256), 1, 1];
+                                run(
+                                    &mut gpu,
+                                    &src,
+                                    256,
+                                    &store,
+                                    sc.map(Scalar::U32).to_vec(),
+                                    grid,
+                                );
+                            }
+                            None => {
+                                let pipe = gpu.zsl(&STORE_KV, 256).unwrap();
+                                let all = cnt as u32;
+                                gpu.submit(&[Op::Launch {
+                                    pipeline: pipe,
+                                    buffers: store.map(|b| b.index()).to_vec(),
+                                    scalars: [all, kvd as u32, maxp, ring]
+                                        .map(Scalar::U32)
+                                        .to_vec(),
+                                    grid: [all.div_ceil(256), 1, 1],
+                                }])
+                                .unwrap();
+                            }
+                        }
+                        let n = c.n;
+                        let nu = n as u32;
+                        let want: Vec<Vec<f32>> = (0..n * heads)
+                            .map(|i| {
+                                let (r, h) = (i / heads, i % heads);
+                                let qh = &q[((first + r) * heads + h) * du..][..du];
+                                let at = h / group * du;
+                                let kr = keep[first + r];
+                                reference(qh, &ks, &vs, kvd, at, c.pos0 + r, c, kr, scale)
+                            })
+                            .collect();
+                        let (words, top) = c.top.map_or((0, u32::MAX), |t| (1, t));
+                        let out = upload(&mut gpu, &vec![0; (first + n) * heads * du * 4]);
+                        let check = |gpu: &Gpu, what: &str, buf: BufferHandle, skip: usize| {
+                            let got = gpu.read_f32(buf, (skip + n) * heads * du).unwrap();
+                            let mut worst = 0f32;
+                            for (i, w) in want.iter().enumerate() {
+                                let row = &got[(skip * heads + i) * du..][..du];
+                                for (a, b) in row.iter().zip(w) {
+                                    let e = (a - b).abs();
+                                    if e > 1e-2
+                                        && a == &row[0]
+                                        && what.starts_with("decode g8")
+                                        && format == KvFormat::F16
+                                    {
+                                        eprintln!(
+                                            "DBG {what} row {} head {} : {a} vs {b}",
+                                            i / heads,
+                                            i % heads
+                                        );
+                                    }
+                                    assert!(e.is_finite(), "{name} {what} {format} d{d}: {a}");
+                                    worst = worst.max(e);
+                                }
+                            }
+                            if worst >= 2e-3 {
+                                failed.borrow_mut().push(format!(
+                                    "{name} {what} {format} d{d} pos0 {} window {} top {:?}: off by {worst}",
+                                    c.pos0, c.window, c.top
+                                ));
+                            }
+                        };
+                        let (wnd, fst) = (c.window as u32, first as u32);
+                        let tiles = [Tile::pick(d, &caps), Tile::pick(d, &scalar_caps)];
+                        for tile in tiles.into_iter().flatten() {
+                            let mut sc: Vec<Scalar> =
+                                [toff, c.pos0 as u32, nu, hu, group as u32, kvd as u32]
+                                    .map(Scalar::U32)
+                                    .to_vec();
+                            sc.push(Scalar::F32(scale));
+                            sc.extend([wnd, ring, fst, words, top].map(Scalar::U32));
+                            let grid = [hu, nu.div_ceil(tile.rows()), 1];
+                            let bufs = [qb, kc, vc, out, tb, keepb];
+                            run(
+                                &mut gpu,
+                                &attention_prefill(format, tile),
+                                256,
+                                &bufs,
+                                sc,
+                                grid,
+                            );
+                            check(&gpu, &format!("prefill {tile:?}"), out, first);
+                        }
+                        let span = if c.window > 0 {
+                            c.window.min(c.pos0 + n)
+                        } else {
+                            c.pos0 + n
+                        };
+                        let split = 32u32;
+                        let parts = (c.pos0 + n).div_ceil(32).max(span.div_ceil(32));
+                        let part = upload(&mut gpu, &vec![0; n * heads * parts * (du + 2) * 4]);
+                        let combined = upload(&mut gpu, &vec![0; n * heads * du * 4]);
+                        let combine = |gpu: &mut Gpu, splits: u32| {
+                            let sc = [d, hu, splits].map(Scalar::U32).to_vec();
+                            let src = attention_combine();
+                            run(gpu, &src, 128, &[part, combined], sc, [hu, nu, 1]);
+                        };
+                        if format == KvFormat::F16 {
+                            for split_out in [false, true] {
+                                let (sp, z) = if split_out {
+                                    (split, ((c.pos0 + n) as u32).div_ceil(split))
+                                } else {
+                                    (u32::MAX, 1)
+                                };
+                                let mut sc: Vec<Scalar> =
+                                    [toff, c.pos0 as u32, d, hu, group as u32, kvd as u32, sp]
+                                        .map(Scalar::U32)
+                                        .to_vec();
+                                sc.push(Scalar::F32(scale));
+                                sc.extend([wnd, ring, fst, words, top].map(Scalar::U32));
+                                if split_out {
+                                    sc.push(Scalar::U32(z));
+                                }
+                                let bufs = [qb, kc, vc, out, part, tb, keepb];
+                                run(&mut gpu, &attention(split_out), 128, &bufs, sc, [hu, nu, z]);
+                                if split_out {
+                                    combine(&mut gpu, z);
+                                    check(&gpu, "attention split", combined, 0);
+                                } else {
+                                    check(&gpu, "attention", out, first);
+                                }
+                            }
+                        }
+                        let dmeta: Vec<u32> =
+                            (0..nu).flat_map(|r| [c.pos0 as u32 + r, 1]).collect();
+                        let dm = upload(&mut gpu, &u32s(&dmeta));
+                        let qd = upload(&mut gpu, &f32s(&q[first * heads * du..]));
+                        let dkeep = upload(&mut gpu, &u32s(&keep[first..]));
+                        for split_out in [false, true] {
+                            let (sp, z) = if split_out {
+                                (split, (span as u32).div_ceil(split))
+                            } else {
+                                (4096, 1)
+                            };
+                            let mut sc: Vec<Scalar> = [maxp, hu, group as u32, kvd as u32, sp]
+                                .map(Scalar::U32)
+                                .to_vec();
+                            sc.push(Scalar::F32(scale));
+                            sc.extend([wnd, ring, words, top].map(Scalar::U32));
+                            if split_out {
+                                sc.push(Scalar::U32(z));
+                            }
+                            let grid = [kv_heads as u32 * (group as u32).div_ceil(g), nu, z];
+                            let bufs = [qd, kc, vc, out, part, dm, tb, dkeep];
+                            let src = attention_decode(d, g, format, split_out);
+                            run(&mut gpu, &src, 128, &bufs, sc, grid);
+                            if split_out {
+                                combine(&mut gpu, z);
+                                check(&gpu, &format!("decode g{g} split"), combined, 0);
+                            } else {
+                                check(&gpu, &format!("decode g{g}"), out, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let failed = failed.into_inner();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+}
