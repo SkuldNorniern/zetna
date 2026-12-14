@@ -7,6 +7,7 @@ mod head;
 mod hyper;
 mod moe;
 mod norm;
+mod ops;
 mod ple;
 mod quant;
 
