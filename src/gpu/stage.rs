@@ -671,13 +671,24 @@ impl Stage {
                 let width = (plan.n * cut.hidden) as usize;
                 io.raw.resize((2 * pairs + width) * 4, 0);
                 d.read_buffer_into(cut.pack, 0, &mut io.raw)?;
-                if cut.join > cut.at {
-                    held.push(self.gpu.submit_async(&plan.ops[cut.at..cut.join])?);
-                }
                 let words = io.raw.as_chunks::<4>().0;
                 io.ids.clear();
                 io.ids
                     .extend(words[..pairs].iter().map(|&w| u32::from_le_bytes(w)));
+                let on_host = tier.prefers_host(cut, &io.ids);
+                let ops = match on_host {
+                    true => &plan.ops[cut.at..cut.mid],
+                    false => &plan.ops[cut.mid..cut.join],
+                };
+                held.push(self.gpu.submit_async(ops)?);
+                if !on_host {
+                    io.raw.clear();
+                    io.raw.resize(width * 4, 0);
+                    held.push(d.submit_write_buffer(0, cut.cpu, 0, &io.raw)?);
+                    from = cut.join;
+                    continue;
+                }
+                let words = io.raw.as_chunks::<4>().0;
                 io.wts.clear();
                 io.wts.extend(
                     words[pairs..2 * pairs]
@@ -700,7 +711,10 @@ impl Stage {
     /// Copies the experts into the slots `alloc_tier` made.
     pub fn fill_tier(&mut self, g: &GgufFile) -> Result<(), GpuModelError> {
         match &mut self.tier {
-            Some(t) => t.fill(&self.gpu, g),
+            Some(t) => {
+                t.fill(&self.gpu, g)?;
+                Ok(t.measure_link(&self.gpu, &self.k)?)
+            }
             None => Ok(()),
         }
     }

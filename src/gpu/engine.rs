@@ -533,6 +533,13 @@ impl Engine {
                 st.fill_tier(g)?;
             }
             eprintln!("zetna: experts spill to host memory, the gpus hold {on} of {all}");
+            for (i, st) in stages.iter().enumerate() {
+                if let Some((gbs, threads)) = st.tier.as_ref().and_then(Tier::host_path) {
+                    eprintln!(
+                        "zetna: stage {i} reads host experts at {gbs:.1} GB/s, runs them on {threads} host threads"
+                    );
+                }
+            }
         }
         let recurrent = c.recurrent();
         let c_ple = c.ple.clone();

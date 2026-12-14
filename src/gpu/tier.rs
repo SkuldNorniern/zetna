@@ -3,14 +3,16 @@
 //! reads in place, only slower, and `rebalance` swaps the experts routed to
 //! most into the device slots.
 
+use std::array;
 use std::fs;
 use std::io;
 use std::mem;
 use std::ops::Range;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use zengpu::hal::{BufferHandle, GpuError};
 
@@ -21,7 +23,7 @@ use super::workers::Workers;
 use crate::arch::Act;
 use crate::gguf::{GgufError, GgufFile};
 use crate::model::ModelError;
-use crate::quant::{Q8Row, QuantError, matvec};
+use crate::quant::{Q8Row, QuantError, matmul};
 
 /// Bit of a `Hot::map` entry whose slot is a host slot.
 pub(super) const HOST_BIT: u32 = 1 << 31;
@@ -36,7 +38,9 @@ const FILL_BYTES: u64 = 64 << 20;
 /// Threads reading the model file at once while filling the slots.
 const READERS: usize = 3;
 /// Most rows of a pass whose host slot experts the host runs.
-pub(super) const CPU_ROWS: usize = 4;
+pub(super) const CPU_ROWS: usize = 16;
+/// Bytes copied to time the link from host slots to the device.
+const LINK_BYTES: u64 = 256 << 20;
 /// Most threads running host slot experts.
 const CPU_THREADS: usize = 8;
 
@@ -60,11 +64,16 @@ struct Slot {
 pub(super) struct Tier {
     slots: Vec<Slot>,
     /// Device memory for one expert of any matrix, for swaps.
-    bounce: Option<BufferHandle>,
+    bounce: BufferHandle,
     /// Reads from the model file that `fill` still has to run.
     pending: Vec<Job>,
     workers: Workers,
     scratch: Mutex<Scratch>,
+    /// Experts per second the link moves from host slots to the device.
+    link: f64,
+    /// Routed pairs per second the host runs, as f64 bits; infinite until
+    /// the first run.
+    host_rate: AtomicU64,
 }
 
 /// Host buffers for the host slot experts of one pass, kept between passes.
@@ -72,10 +81,16 @@ pub(super) struct Tier {
 struct Scratch {
     xq: Vec<Q8Row>,
     aq: Vec<Q8Row>,
-    /// Routed pairs to host slots: row, host slot and weight.
+    /// Routed pairs to host slots: host slot, row and weight, by slot.
     pairs: Vec<(usize, usize, f32)>,
+    /// First pair and pair count of each host slot.
+    groups: Vec<(usize, usize)>,
+    /// Gate and up outputs, then down outputs, of each slot's pairs, each
+    /// row's values next to each other, from `gu_at` and `dn_at`.
     gu: Vec<f32>,
     dn: Vec<f32>,
+    gu_at: Vec<usize>,
+    dn_at: Vec<usize>,
     act: Vec<f32>,
 }
 
@@ -130,9 +145,7 @@ impl Tier {
                 free,
             });
         }
-        let bounce = (count > 0)
-            .then(|| gpu.buffer(widest as usize))
-            .transpose()?;
+        let bounce = gpu.buffer(widest as usize)?;
         let mut slots = Vec::with_capacity(found.len());
         let mut jobs = Vec::new();
         for (m, tally, mats) in found {
@@ -190,6 +203,8 @@ impl Tier {
             bounce,
             pending: jobs,
             workers: Workers::new(threads.clamp(1, CPU_THREADS)),
+            link: f64::INFINITY,
+            host_rate: AtomicU64::new(f64::INFINITY.to_bits()),
             scratch: Mutex::new(Scratch::default()),
         }))
     }
@@ -205,9 +220,38 @@ impl Tier {
         self.slots.iter().all(|s| s.host.is_some())
     }
 
+    /// Whether the host runs the routed host slot experts of `ids` sooner
+    /// than the device reads them over the link: the host pays per routed
+    /// pair, the link per expert.
+    pub fn prefers_host(&self, cut: &Cut, ids: &[u32]) -> bool {
+        let Some(slot) = self.slot(cut) else {
+            return false;
+        };
+        let (mut pairs, mut unique) = (0f64, 0f64);
+        for (i, &e) in ids.iter().enumerate() {
+            let Some(&at) = slot.at.get(e as usize) else {
+                continue;
+            };
+            if at & HOST_BIT == 0 {
+                continue;
+            }
+            pairs += 1.0;
+            if !ids[..i].contains(&e) {
+                unique += 1.0;
+            }
+        }
+        let rate = f64::from_bits(self.host_rate.load(Ordering::Relaxed));
+        pairs / rate <= unique / self.link
+    }
+
+    fn slot(&self, cut: &Cut) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.tally == cut.tally)
+    }
+
     /// The weighted sum, per row of `x`, of the routed experts of the layer
     /// `cut` names that sit in host slots, into `out`, from that layer's
-    /// `ids` and `wts`. No submission that writes a host slot may be pending.
+    /// `ids` and `wts`. Rows routed to one expert share its weight reads. No
+    /// submission that writes a host slot may be pending.
     pub fn cold(
         &self,
         cut: &Cut,
@@ -217,14 +261,10 @@ impl Tier {
         out: &mut [f32],
     ) -> Result<(), QuantError> {
         out.fill(0.0);
-        let Some((slot, host)) = self
-            .slots
-            .iter()
-            .find(|s| s.tally == cut.tally)
-            .and_then(|s| Some((s, s.host?)))
-        else {
+        let Some((slot, host)) = self.slot(cut).and_then(|s| Some((s, s.host?))) else {
             return Ok(());
         };
+        let start = Instant::now();
         let (h, f, k) = (cut.hidden as usize, cut.ffn as usize, cut.top_k as usize);
         let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let sc = &mut *guard;
@@ -233,12 +273,19 @@ impl Tier {
             if let Some(&at) = slot.at.get(e as usize)
                 && at & HOST_BIT != 0
             {
-                sc.pairs.push((i / k, (at & !HOST_BIT) as usize, w));
+                sc.pairs.push(((at & !HOST_BIT) as usize, i / k, w));
             }
         }
-        let p = sc.pairs.len();
-        if p == 0 {
+        if sc.pairs.is_empty() {
             return Ok(());
+        }
+        sc.pairs.sort_unstable_by_key(|p| p.0);
+        sc.groups.clear();
+        for (i, p) in sc.pairs.iter().enumerate() {
+            match sc.groups.last_mut() {
+                Some(g) if sc.pairs[g.0].0 == p.0 => g.1 += 1,
+                _ => sc.groups.push((i, 1)),
+            }
         }
         let rows = x.len() / h;
         sc.xq.resize_with(rows, Q8Row::default);
@@ -249,40 +296,101 @@ impl Tier {
         // it, as long as this tier, and no pending submission writes it.
         let mats = host.map(|(at, len)| unsafe { slice::from_raw_parts(at as *const u8, len) });
         let bytes = slot.cold.map(|c| c.1 as usize);
-        let (pairs, xq) = (&sc.pairs, &sc.xq);
+        let expert = |j: usize, at: usize| &mats[j][at * bytes[j]..(at + 1) * bytes[j]];
+        let p = sc.pairs.len();
+        offsets(&mut sc.gu_at, &sc.groups, 2 * f);
+        offsets(&mut sc.dn_at, &sc.groups, h);
+        let (pairs, groups, xq) = (&sc.pairs, &sc.groups, &sc.xq);
         sc.gu.resize(p * 2 * f, 0.0);
-        spread(&self.workers, &mut sc.gu, |start, part| {
-            each_run(start, part, f, |run, rows, y| {
-                let (row, at, _) = pairs[run / 2];
-                let j = run % 2;
-                let w = &mats[j][at * bytes[j]..(at + 1) * bytes[j]];
-                matvec(cut.types[j], w, rows, &xq[row], y)
-            })
+        let gu_at = &sc.gu_at;
+        spread(&self.workers, &mut sc.gu, 2 * f, gu_at, |g, units, y| {
+            let (first, count) = groups[g];
+            let inputs = refs(|i| &xq[pairs[first + i.min(count - 1)].1]);
+            let mut u = units.start;
+            let mut y = y;
+            while u < units.end {
+                let (j, r) = (u / f, u % f);
+                let take = (f - r).min(units.end - u);
+                let (now, rest) = y.split_at_mut(take * count);
+                let w = expert(j, pairs[first].0);
+                matmul(cut.types[j], w, r..r + take, &inputs[..count], now)?;
+                (u, y) = (u + take, rest);
+            }
+            Ok(())
         })?;
         sc.aq.resize_with(p, Q8Row::default);
         sc.act.resize(f, 0.0);
-        for (q, gu) in sc.aq.iter_mut().zip(sc.gu.chunks_exact(2 * f)) {
-            let (g, u) = gu.split_at(f);
-            for ((a, &g), &u) in sc.act.iter_mut().zip(g).zip(u) {
-                *a = act(cut.act, g) * u;
+        for (g, &(first, count)) in groups.iter().enumerate() {
+            let gu = &sc.gu[sc.gu_at[g]..sc.gu_at[g + 1]];
+            for i in 0..count {
+                for (r, a) in sc.act.iter_mut().enumerate() {
+                    *a = act(cut.act, gu[r * count + i]) * gu[(f + r) * count + i];
+                }
+                sc.aq[first + i].set(&sc.act);
             }
-            q.set(&sc.act);
         }
         let aq = &sc.aq;
         sc.dn.resize(p * h, 0.0);
-        spread(&self.workers, &mut sc.dn, |start, part| {
-            each_run(start, part, h, |run, rows, y| {
-                let at = pairs[run].1;
-                let w = &mats[2][at * bytes[2]..(at + 1) * bytes[2]];
-                matvec(cut.types[2], w, rows, &aq[run], y)
-            })
+        let dn_at = &sc.dn_at;
+        spread(&self.workers, &mut sc.dn, h, dn_at, |g, units, y| {
+            let (first, count) = groups[g];
+            let inputs = refs(|i| &aq[first + i.min(count - 1)]);
+            let w = expert(2, pairs[first].0);
+            matmul(cut.types[2], w, units, &inputs[..count], y)
         })?;
-        for (&(row, _, w), dn) in sc.pairs.iter().zip(sc.dn.chunks_exact(h)) {
-            for (o, &d) in out[row * h..(row + 1) * h].iter_mut().zip(dn) {
-                *o += w * d;
+        for (g, &(first, count)) in groups.iter().enumerate() {
+            let dn = &sc.dn[sc.dn_at[g]..sc.dn_at[g + 1]];
+            for i in 0..count {
+                let (_, row, w) = pairs[first + i];
+                for (r, o) in out[row * h..(row + 1) * h].iter_mut().enumerate() {
+                    *o += w * dn[r * count + i];
+                }
             }
         }
+        let done = p as f64 / start.elapsed().as_secs_f64();
+        let old = f64::from_bits(self.host_rate.load(Ordering::Relaxed));
+        let rate = if old.is_finite() {
+            0.75 * old + 0.25 * done
+        } else {
+            done
+        };
+        self.host_rate.store(rate.to_bits(), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Times copies from host slots into device memory, for `prefers_host`.
+    pub fn measure_link(&mut self, gpu: &Gpu, k: &Kernels) -> Result<(), GpuError> {
+        let Some(s) = self.slots.iter().find(|s| s.at.len() > s.held.len()) else {
+            return Ok(());
+        };
+        let (host, bytes) = s.cold[0];
+        let count = ((LINK_BYTES / bytes) as usize).clamp(1, s.at.len() - s.held.len());
+        let mut p = Plan::new(k, 1);
+        p.copy_to(host, 0, self.bounce, 0, bytes);
+        gpu.submit(&p.ops)?;
+        p.ops.clear();
+        for i in 0..count as u64 {
+            p.copy_to(host, i * bytes, self.bounce, 0, bytes);
+        }
+        let start = Instant::now();
+        gpu.submit(&p.ops)?;
+        let per = start.elapsed().as_secs_f64() / count as f64;
+        let all = self
+            .slots
+            .iter()
+            .map(|s| s.cold.map(|c| c.1 as usize))
+            .next();
+        let share = all.map_or(1.0, |b| expert_bytes(&b) / bytes as f64);
+        self.link = 1.0 / (per * share);
+        Ok(())
+    }
+
+    /// GB/s the link moves host slot experts at, and the host threads that
+    /// run them instead, when the host can.
+    pub fn host_path(&self) -> Option<(f64, usize)> {
+        let bytes = self.slots.first()?.cold.map(|c| c.1 as usize);
+        let gbs = self.link * expert_bytes(&bytes) / 1e9;
+        (self.cpu_ready() && gbs.is_finite()).then_some((gbs, self.workers.count()))
     }
 
     /// Experts the device holds, and all experts.
@@ -294,9 +402,7 @@ impl Tier {
     /// Reads the tallies and swaps the experts routed to most into the
     /// device slots of those routed to least. No submission may be pending.
     pub fn rebalance(&mut self, gpu: &Gpu, k: &Kernels) -> Result<(), GpuError> {
-        let Some(bounce) = self.bounce else {
-            return Ok(());
-        };
+        let bounce = self.bounce;
         let mut p = Plan::new(k, 1);
         let mut maps = Vec::new();
         for s in &mut self.slots {
@@ -332,24 +438,44 @@ impl Tier {
     }
 }
 
-/// Runs `f` on one contiguous part of `out` per worker, each with the index
-/// in `out` it starts at.
+/// Runs `f` over `per` units of each group whose values start at `at[g]`
+/// of `out`, split into one contiguous range of units per worker, with the
+/// group, its units and their values.
 fn spread(
     workers: &Workers,
     out: &mut [f32],
-    f: impl Fn(usize, &mut [f32]) -> Result<(), QuantError> + Sync,
+    per: usize,
+    at: &[usize],
+    f: impl Fn(usize, Range<usize>, &mut [f32]) -> Result<(), QuantError> + Sync,
 ) -> Result<(), QuantError> {
-    let len = out.len();
-    let per = len.div_ceil(workers.count()).max(1);
+    let units = per * (at.len() - 1);
+    let value = |u: usize| match at.get(u / per) {
+        Some(&a) => a + (u % per) * (at[u / per + 1] - a) / per,
+        None => at[at.len() - 1],
+    };
+    let share = units.div_ceil(workers.count()).max(1);
     let base = Parts(out.as_mut_ptr());
     let done = Mutex::new(Ok(()));
     workers.run(&|i| {
-        let start = (i * per).min(len);
-        let end = (start + per).min(len);
-        // SAFETY: each part index gets its own range of `out`, which outlives `run`.
-        let part = unsafe { slice::from_raw_parts_mut(base.at(start), end - start) };
-        if let Err(e) = f(start, part) {
-            *done.lock().unwrap_or_else(|p| p.into_inner()) = Err(e);
+        let (first, end) = ((i * share).min(units), ((i + 1) * share).min(units));
+        let mut u = first;
+        while u < end {
+            let g = u / per;
+            let stop = end.min((g + 1) * per);
+            let (from, to) = (
+                value(u),
+                if stop == (g + 1) * per {
+                    at[g + 1]
+                } else {
+                    value(stop)
+                },
+            );
+            // SAFETY: each unit range maps to its own values of `out`, which outlives `run`.
+            let part = unsafe { slice::from_raw_parts_mut(base.at(from), to - from) };
+            if let Err(e) = f(g, u % per..u % per + (stop - u), part) {
+                *done.lock().unwrap_or_else(|p| p.into_inner()) = Err(e);
+            }
+            u = stop;
         }
     });
     done.into_inner().unwrap_or_else(|p| p.into_inner())
@@ -368,24 +494,23 @@ impl Parts {
     }
 }
 
-/// Splits `part`, which starts at index `start` of runs of `len` values
-/// each, at run ends, and calls `f` with the run, its rows and their values.
-fn each_run(
-    start: usize,
-    part: &mut [f32],
-    len: usize,
-    mut f: impl FnMut(usize, Range<usize>, &mut [f32]) -> Result<(), QuantError>,
-) -> Result<(), QuantError> {
-    let mut at = start;
-    let mut rest = part;
-    while !rest.is_empty() {
-        let (run, row) = (at / len, at % len);
-        let take = (len - row).min(rest.len());
-        let (now, next) = rest.split_at_mut(take);
-        f(run, row..row + take, now)?;
-        (at, rest) = (at + take, next);
+/// Where each group's values start, `per` per member, and their end.
+fn offsets(at: &mut Vec<usize>, groups: &[(usize, usize)], per: usize) {
+    at.clear();
+    at.push(0);
+    for &(_, count) in groups {
+        at.push(at[at.len() - 1] + count * per);
     }
-    Ok(())
+}
+
+/// Inputs of one expert's members, at most `CPU_ROWS`.
+fn refs<'a>(get: impl Fn(usize) -> &'a Q8Row) -> [&'a Q8Row; CPU_ROWS] {
+    array::from_fn(get)
+}
+
+/// Bytes of one expert's gate, up and down matrices.
+fn expert_bytes(bytes: &[usize; 3]) -> f64 {
+    bytes.iter().sum::<usize>() as f64
 }
 
 fn act(a: Act, g: f32) -> f32 {
@@ -513,6 +638,132 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf::GgmlType;
+    use crate::quant::dequantize;
+
+    fn blocks(ty: GgmlType, count: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(2_654_435_761) | 1;
+        let size = ty.block_bytes() as usize;
+        let mut out: Vec<u8> = (0..count * size)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                s as u8
+            })
+            .collect();
+        let scales: &[usize] = if ty == GgmlType::Q4K { &[0, 2] } else { &[0] };
+        for b in out.chunks_mut(size) {
+            for &at in scales {
+                b[at..at + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn host_experts_match_dequantized_reference() {
+        let (h, f, n, k, rows) = (256usize, 64usize, 6usize, 4usize, 3usize);
+        let types = [GgmlType::Q4K, GgmlType::Q4K, GgmlType::Q8_0];
+        let shape = [(f, h), (f, h), (h, f)];
+        let bytes: Vec<usize> = (0..3)
+            .map(|j| {
+                let ty = types[j];
+                shape[j].0 * shape[j].1 / ty.block_elems() as usize * ty.block_bytes() as usize
+            })
+            .collect();
+        let data: Vec<Vec<u8>> = (0..3)
+            .map(|j| {
+                blocks(
+                    types[j],
+                    n * bytes[j] / types[j].block_bytes() as usize,
+                    j as u32 + 1,
+                )
+            })
+            .collect();
+        let none = BufferHandle::from_parts(0, 0);
+        let mut s = slot(n, 0);
+        s.at = vec![HOST_BIT | 3, 0, HOST_BIT | 1, HOST_BIT, 1, HOST_BIT | 2];
+        s.cold = [0, 1, 2].map(|j| (none, bytes[j] as u64));
+        s.host = Some([0, 1, 2].map(|j| (data[j].as_ptr() as usize, data[j].len())));
+        let tier = Tier {
+            slots: vec![s],
+            bounce: none,
+            pending: Vec::new(),
+            workers: Workers::new(3),
+            scratch: Mutex::new(Scratch::default()),
+            link: f64::INFINITY,
+            host_rate: AtomicU64::new(f64::INFINITY.to_bits()),
+        };
+        let cut = Cut {
+            at: 0,
+            mid: 0,
+            join: 0,
+            tally: none,
+            pack: none,
+            cpu: none,
+            top_k: k as u32,
+            hidden: h as u32,
+            ffn: f as u32,
+            act: Act::Silu,
+            types,
+        };
+        let ids: Vec<u32> = vec![0, 2, 3, 1, 2, 5, 0, 4, 3, 2, 0, 5];
+        let wts: Vec<f32> = (0..ids.len()).map(|i| 0.1 + 0.05 * i as f32).collect();
+        let x: Vec<f32> = (0..rows * h)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let mut got = vec![0f32; rows * h];
+        tier.cold(&cut, &ids, &wts, &x, &mut got).unwrap();
+        let deq = |j: usize, slot: usize| {
+            let mut v = vec![0f32; shape[j].0 * shape[j].1];
+            dequantize(
+                types[j],
+                &data[j][slot * bytes[j]..(slot + 1) * bytes[j]],
+                &mut v,
+            )
+            .unwrap();
+            v
+        };
+        let mut want = vec![0f32; rows * h];
+        let mut mag = vec![0f32; rows * h];
+        for (i, (&e, &w)) in ids.iter().zip(&wts).enumerate() {
+            let at = tier.slots[0].at[e as usize];
+            if at & HOST_BIT == 0 {
+                continue;
+            }
+            let slot = (at & !HOST_BIT) as usize;
+            let (g, u, d) = (deq(0, slot), deq(1, slot), deq(2, slot));
+            let xr = &x[(i / k) * h..(i / k + 1) * h];
+            let dot = |m: &[f32], r: usize, v: &[f32]| -> f32 {
+                m[r * v.len()..(r + 1) * v.len()]
+                    .iter()
+                    .zip(v)
+                    .map(|(a, b)| a * b)
+                    .sum()
+            };
+            let a: Vec<f32> = (0..f)
+                .map(|r| act(Act::Silu, dot(&g, r, xr)) * dot(&u, r, xr))
+                .collect();
+            for r in 0..h {
+                let v = w * dot(&d, r, &a);
+                let size: f32 = d[r * f..(r + 1) * f]
+                    .iter()
+                    .zip(&a)
+                    .map(|(p, q)| (p * q).abs())
+                    .sum();
+                want[(i / k) * h + r] += v;
+                mag[(i / k) * h + r] += w * size;
+            }
+        }
+        for (i, ((g, w), m)) in got.iter().zip(&want).zip(&mag).enumerate() {
+            assert!(
+                (g - w).abs() <= 1e-2 * m + 1e-4,
+                "value {i}: {g} vs {w} of {m}"
+            );
+        }
+        assert!(want.iter().any(|v| v.abs() > 1e-3));
+    }
 
     fn slot(experts: usize, slots: usize) -> Slot {
         let none = BufferHandle::from_parts(0, 0);

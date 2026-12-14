@@ -791,11 +791,13 @@ pub(super) struct Plan<'a> {
     pub cuts: Vec<Cut>,
 }
 
-/// Host slot experts of one spilled layer, which the host runs once ops up
-/// to `at` are done, while ops up to `join` run the device slot ones. Ops
-/// from `join` add the host sum in `cpu` to the layer output.
+/// Routed experts of one spilled layer past ops up to `at`. Either ops up
+/// to `mid` run the device slot experts while the host runs the host slot
+/// ones, or ops from `mid` to `join` run them all on the device. Ops from
+/// `join` add the host sum in `cpu`, zero in the second case, to the output.
 pub(super) struct Cut {
     pub at: usize,
+    pub mid: usize,
     pub join: usize,
     pub tally: BufferHandle,
     /// The layer's routed ids, their weights and its input rows, in turn.
@@ -1144,23 +1146,32 @@ impl<'a> Plan<'a> {
             self.copy_to(sc.ids, 0, sc.pack, 0, ids);
             self.copy_to(sc.wts, 0, sc.pack, ids, ids);
             self.copy_to(x, 0, sc.pack, 2 * ids, u64::from(n * hidden) * 4);
+            self.launch(
+                mo.group,
+                &[sc.ids, sc.order, sc.pos, sc.start],
+                vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
+                [1, 1, 1],
+            );
+            let held = m.hot.is_some();
             let at = self.ops.len();
-            if m.hot.is_some() {
-                self.launch(
-                    mo.group,
-                    &[sc.ids, sc.order, sc.pos, sc.start],
-                    vec![Scalar::U32(pairs), Scalar::U32(m.experts)],
-                    [1, 1, 1],
-                );
-                self.moe_rows(m, sc, x, out, hidden, ffn, top_k, act, 2);
-            }
+            self.moe_rows(
+                m,
+                sc,
+                x,
+                out,
+                hidden,
+                ffn,
+                top_k,
+                act,
+                if held { 2 } else { 3 },
+            );
+            let mid = self.ops.len();
+            self.moe_rows(m, sc, x, out, hidden, ffn, top_k, act, u32::from(held));
             let join = self.ops.len();
-            match m.hot {
-                Some(_) => self.add(out, sc.cpu, n * hidden),
-                None => self.copy_to(sc.cpu, 0, out, 0, u64::from(n * hidden) * 4),
-            }
+            self.add(out, sc.cpu, n * hidden);
             self.cuts.push(Cut {
                 at,
+                mid,
                 join,
                 tally,
                 pack: sc.pack,
